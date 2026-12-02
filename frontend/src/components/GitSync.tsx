@@ -76,6 +76,16 @@ export function GitSync({ onClose, onSuccess }: Props) {
   // Use a ref to store the current passphrase value for the resolver
   const passphraseRef = useRef<string>('');
   const resolverRef = useRef<((pwd: string | null) => void) | null>(null);
+  const passphraseInputRef = useRef<HTMLInputElement>(null);
+
+  // The passphrase modal is rendered conditionally, and Preact does not
+  // translate the `autoFocus` prop into a real focus() call, so focus it
+  // explicitly whenever the prompt opens (e.g. before a git pull).
+  useEffect(() => {
+    if (showPassphrasePrompt) {
+      passphraseInputRef.current?.focus();
+    }
+  }, [showPassphrasePrompt]);
 
   const fp = session.fingerprint || '';
 
@@ -757,6 +767,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
                   <input
                     class="input"
                     type="password"
+                    ref={passphraseInputRef}
                     placeholder="PGP passphrase"
                     value={passphraseForPat}
                     onInput={(e) => {
@@ -765,7 +776,6 @@ export function GitSync({ onClose, onSuccess }: Props) {
                       passphraseRef.current = val;
                     }}
                     style="width: 100%; margin-bottom: 16px;"
-                    autoFocus
                     autocomplete="one-time-code"
                     name="pgp-passphrase-git-pat"
                     data-lpignore="true"

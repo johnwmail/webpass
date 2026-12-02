@@ -246,7 +246,10 @@ test.describe('Git Sync - Pull Error Handling', () => {
 
     // Passphrase prompt should appear
     await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    
+
+    // The passphrase field must take focus so the user can type immediately.
+    await expect(page.getByPlaceholder('PGP passphrase')).toBeFocused();
+
     // Enter WRONG passphrase
     await page.getByPlaceholder('PGP passphrase').fill('wrong-passphrase-12345');
     await page.getByRole('button', { name: 'OK' }).click();
@@ -404,8 +407,46 @@ test.describe('Git Sync - Push/Pull Workflow', () => {
     expect(errorVisible).toBeFalsy();
   });
 
-  // Note: Conflict tests require manipulating remote git repo directly
-  // The backend conflict detection is tested via server logs:
+  test('settings pull prompt focuses the passphrase field', async ({ page }) => {
+    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
+    test.skip(
+      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
+      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
+    );
+    test.setTimeout(120000);
+
+    // Configure git from the page so the session cookies/CSRF token of the
+    // logged-in browser are reused (an API login would replace the session).
+    // The UI account fingerprint is generated in the browser, so read it from
+    // the exposed session instead of assuming the API test user's fingerprint.
+    const configured = await page.evaluate(async ({ url, pat }) => {
+      const fp = (window as any).__webpass?.session?.fingerprint || '';
+      const match = document.cookie.match(/(?:^|; )webpass_csrf=([^;]*)/);
+      const csrf = match ? decodeURIComponent(match[1]) : '';
+      const res = await fetch(`/api/${fp}/git/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+        body: JSON.stringify({ repo_url: url, encrypted_pat: pat }),
+      });
+      return { fp, status: res.status };
+    }, { url: WEBPASS_REPO_URL, pat: WEBPASS_REPO_PAT });
+    expect(configured.fp).toBeTruthy();
+    expect(configured.status).toBe(200);
+
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
+
+    const pullButton = page.getByRole('button', { name: /Pull/ }).first();
+    await pullButton.waitFor({ timeout: 10000 });
+    await pullButton.click();
+
+    // The inline pull prompt must focus its passphrase field.
+    const passphraseInput = page.getByPlaceholder('Enter your PGP passphrase');
+    await passphraseInput.waitFor({ timeout: 5000 });
+    await expect(passphraseInput).toBeFocused();
+  });
+
+  // Note: Conflict tests require manipulating remote git repo directly  // The backend conflict detection is tested via server logs:
   // - "PULL: REJECTING - local has unpushed changes" when local ahead of remote
   // - "remote has changes, please pull first" when remote ahead of local
   // Manual testing recommended for full conflict scenarios
