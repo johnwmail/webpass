@@ -76,6 +76,15 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [patPassphrase, setPatPassphrase] = useState('');
   const [patAction, setPatAction] = useState<'push' | 'pull' | null>(null);
   const [patLoading, setPatLoading] = useState(false);
+  const patPassphraseInputRef = useRef<HTMLInputElement>(null);
+
+  // Focus the passphrase field when the prompt opens (push/pull). The modal is
+  // mounted on demand, so the browser's autofocus handling is not reliable.
+  useEffect(() => {
+    if (showPassphrasePrompt) {
+      patPassphraseInputRef.current?.focus();
+    }
+  }, [showPassphrasePrompt]);
 
   // Password change state
   const [showPasswordChange, setShowPasswordChange] = useState(false);
@@ -1247,6 +1256,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                 <input
                   class="input"
                   type="password"
+                  ref={patPassphraseInputRef}
                   value={patPassphrase}
                   onInput={(e) => setPatPassphrase((e.target as HTMLInputElement).value)}
                   onKeyDown={(e) => {
@@ -1256,7 +1266,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   }}
                   placeholder="Enter your PGP passphrase"
                   disabled={patLoading}
-                  autofocus
                   autocomplete="one-time-code"
                   name="pgp-passphrase-git"
                   data-lpignore="true"

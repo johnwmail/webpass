@@ -47,6 +47,15 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
   const [loginExpiresAt, setLoginExpiresAt] = useState<number | null>(null);
   const [totpLoading, setTotpLoading] = useState(false);
   const qrRef = useRef<HTMLCanvasElement>(null);
+  // The verification field appears once the QR/secret has loaded; focus it so
+  // the user can type the code straight away.
+  const totpInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (totpUrl && !totpConfirmed && !totpSkipped) {
+      totpInputRef.current?.focus();
+    }
+  }, [totpUrl, totpConfirmed, totpSkipped]);
 
   const [setupApi, setSetupApi] = useState<ApiClient | null>(null);
   const [registrationMode, setRegistrationMode] = useState<'disabled' | 'open' | 'protected' | 'unknown'>('unknown');
@@ -758,6 +767,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                           <input
                             class="input input-mono"
                             type="text"
+                            ref={totpInputRef}
                             value={totpCode}
                             onInput={(e) => {
                               setTotpCode((e.target as HTMLInputElement).value);

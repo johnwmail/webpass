@@ -254,6 +254,8 @@ test.describe('Authentication', () => {
     // 2FA code input should appear
     await page.getByPlaceholder('6-digit code').waitFor({ timeout: 5000 });
     await expect(page.getByPlaceholder('6-digit code')).toBeVisible();
+    // Focus should move to the 2FA field so the code can be typed directly.
+    await expect(page.getByPlaceholder('6-digit code')).toBeFocused();
 
     // Generate a new TOTP code (codes expire every 30 seconds)
     const totpCode2 = totp.generate();

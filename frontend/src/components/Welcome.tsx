@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import type { Account } from '../types';
 import { listAccounts, getAccount, aesDecryptWithFallback, aesEncrypt, saveAccount } from '../lib/storage';
 import { ApiClient } from '../lib/api';
@@ -26,6 +26,18 @@ export function Welcome({ onSetup, onLogin }: Props) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
+
+  // The 2FA fields only appear after the password step succeeds, so focus has
+  // to be moved explicitly; otherwise the cursor stays on the Login button.
+  const totpInputRef = useRef<HTMLInputElement>(null);
+  const recoveryInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!needs2fa || !totpEnabled) return;
+    const input = useRecovery ? recoveryInputRef.current : totpInputRef.current;
+    input?.focus();
+    input?.select();
+  }, [needs2fa, totpEnabled, useRecovery]);
 
   useEffect(() => {
     listAccounts()
@@ -284,6 +296,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
                           <input
                             class="input input-mono"
                             type="text"
+                            ref={recoveryInputRef}
                             value={recoveryCode}
                             onInput={(e) => {
                               setRecoveryCode((e.target as HTMLInputElement).value);
@@ -296,6 +309,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
                           <input
                             class="input input-mono"
                             type="text"
+                            ref={totpInputRef}
                             value={totpCode}
                             onInput={(e) => {
                               setTotpCode((e.target as HTMLInputElement).value);
