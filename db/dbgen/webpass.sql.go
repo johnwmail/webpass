@@ -21,6 +21,27 @@ func (q *Queries) BumpSessionVersion(ctx context.Context, fingerprint string) er
 	return err
 }
 
+const claimTOTPStep = `-- name: ClaimTOTPStep :execrows
+UPDATE users
+SET last_totp_step = ?1
+WHERE fingerprint = ?2 AND last_totp_step < ?1
+`
+
+type ClaimTOTPStepParams struct {
+	Step        int64  `json:"step"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// Atomically records an accepted TOTP step. Zero rows affected means the step
+// (or a later one) was already used, i.e. a replay or a concurrent request.
+func (q *Queries) ClaimTOTPStep(ctx context.Context, arg ClaimTOTPStepParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimTOTPStep, arg.Step, arg.Fingerprint)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const createUser = `-- name: CreateUser :exec
 INSERT INTO users (fingerprint, password_hash, public_key, gpg_id)
 VALUES (?, ?, ?, ?)

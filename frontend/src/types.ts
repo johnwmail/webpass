@@ -7,6 +7,7 @@ export interface Account {
   apiUrlSalt: string;       // base64
   apiUrlIv: string;         // base64
   label?: string;           // optional friendly name
+  signEntries?: boolean;    // sign new/edited entries with the PGP key (this device)
 }
 
 // Entry metadata from API

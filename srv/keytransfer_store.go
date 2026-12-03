@@ -1,6 +1,7 @@
 package srv
 
 import (
+	"crypto/subtle"
 	"encoding/hex"
 	"sync"
 	"time"
@@ -22,12 +23,15 @@ type keyTransferStore struct {
 type keyTransfer struct {
 	Fingerprint string
 	TokenHash   []byte
-	Envelope    []byte
-	Challenge   string
-	CreatedAt   time.Time
-	ExpiresAt   time.Time
-	CreatedIP   string
-	UserAgent   string
+	// ApprovalHash is SHA-256 of a secret that never leaves the source device;
+	// approve/deny must present the matching secret.
+	ApprovalHash []byte
+	Envelope     []byte
+	Challenge    string
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	CreatedIP    string
+	UserAgent    string
 
 	RequestedAt        *time.Time
 	RequestedIP        string
@@ -104,20 +108,21 @@ func (st *keyTransferStore) deleteForUserLocked(fp string) {
 }
 
 // Create stores a new transfer, replacing any previous one for the account.
-func (st *keyTransferStore) Create(fp string, tokenHash, envelope []byte, challenge, ip, ua string) *keyTransfer {
+func (st *keyTransferStore) Create(fp string, tokenHash, approvalHash, envelope []byte, challenge, ip, ua string) *keyTransfer {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.deleteForUserLocked(fp)
 	now := time.Now()
 	t := &keyTransfer{
-		Fingerprint: fp,
-		TokenHash:   append([]byte(nil), tokenHash...),
-		Envelope:    append([]byte(nil), envelope...),
-		Challenge:   challenge,
-		CreatedAt:   now,
-		ExpiresAt:   now.Add(st.ttl),
-		CreatedIP:   ip,
-		UserAgent:   ua,
+		Fingerprint:  fp,
+		TokenHash:    append([]byte(nil), tokenHash...),
+		ApprovalHash: append([]byte(nil), approvalHash...),
+		Envelope:     append([]byte(nil), envelope...),
+		Challenge:    challenge,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(st.ttl),
+		CreatedIP:    ip,
+		UserAgent:    ua,
 	}
 	st.byToken[tokenKey(t.TokenHash)] = t
 	st.byFingerprint[fp] = t
@@ -147,13 +152,17 @@ func (st *keyTransferStore) Request(fp string, tokenHash []byte, ip, ua, proof s
 	return true
 }
 
+func approvalMatches(t *keyTransfer, approvalHash []byte) bool {
+	return subtle.ConstantTimeCompare(t.ApprovalHash, approvalHash) == 1
+}
+
 // Approve marks the transfer approved. The source device verifies the proof
-// locally before calling this.
-func (st *keyTransferStore) Approve(fp string) bool {
+// locally before calling this and must present its approval secret hash.
+func (st *keyTransferStore) Approve(fp string, approvalHash []byte) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	t := st.byFingerprint[fp]
-	if t == nil || !st.activeLocked(t, time.Now()) || t.DeniedAt != nil || t.UsedAt != nil {
+	if t == nil || !approvalMatches(t, approvalHash) || !st.activeLocked(t, time.Now()) || t.DeniedAt != nil || t.UsedAt != nil {
 		return false
 	}
 	if t.ApprovedAt != nil {
@@ -168,11 +177,11 @@ func (st *keyTransferStore) Approve(fp string) bool {
 }
 
 // Deny rejects the transfer and clears the ciphertext.
-func (st *keyTransferStore) Deny(fp string) bool {
+func (st *keyTransferStore) Deny(fp string, approvalHash []byte) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	t := st.byFingerprint[fp]
-	if t == nil || !st.activeLocked(t, time.Now()) {
+	if t == nil || !approvalMatches(t, approvalHash) || !st.activeLocked(t, time.Now()) {
 		return false
 	}
 	if t.DeniedAt != nil {
@@ -203,11 +212,12 @@ func (st *keyTransferStore) Claim(fp string, tokenHash []byte) ([]byte, bool) {
 }
 
 // Fetch returns a copy of the ciphertext for local pairing-code verification.
-func (st *keyTransferStore) Fetch(fp string) ([]byte, string, bool) {
+// The one-time link token must match.
+func (st *keyTransferStore) Fetch(fp string, tokenHash []byte) ([]byte, string, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	t := st.byFingerprint[fp]
-	if t == nil || !st.activeLocked(t, time.Now()) || len(t.Envelope) == 0 {
+	if t == nil || subtle.ConstantTimeCompare(t.TokenHash, tokenHash) != 1 || !st.activeLocked(t, time.Now()) || len(t.Envelope) == 0 {
 		return nil, "", false
 	}
 	return append([]byte(nil), t.Envelope...), t.Challenge, true

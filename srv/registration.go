@@ -23,6 +23,36 @@ type RegistrationService struct {
 	enabled     bool
 	lastCode    string
 	lastRotated time.Time
+
+	// failures is a global budget of failed code guesses. Per-IP rate limits
+	// do not stop a distributed attacker from enumerating the 6-digit code, so
+	// once the budget is spent every attempt is rejected until it decays.
+	failures *RateLimiter
+}
+
+const (
+	defaultRegistrationMaxFailures = 30
+	registrationFailureWindow      = time.Hour
+	registrationFailureKey         = "registration-code"
+)
+
+// registrationMaxFailures reads REGISTRATION_MAX_FAILURES (1-1000, default 30)
+// failed guesses allowed per hour across all clients.
+func registrationMaxFailures() int {
+	raw := strings.TrimSpace(os.Getenv("REGISTRATION_MAX_FAILURES"))
+	if raw == "" {
+		return defaultRegistrationMaxFailures
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= 1000 {
+		return v
+	}
+	slog.Warn("invalid REGISTRATION_MAX_FAILURES, using default", "value", raw, "default", defaultRegistrationMaxFailures)
+	return defaultRegistrationMaxFailures
+}
+
+// Locked reports whether the global failed-guess budget is exhausted.
+func (rs *RegistrationService) Locked() bool {
+	return rs != nil && rs.failures != nil && !rs.failures.IsAllowed(registrationFailureKey)
 }
 
 // NewRegistrationService creates a new RegistrationService from environment variables.
@@ -69,6 +99,7 @@ func NewRegistrationService() *RegistrationService {
 		algorithm: algorithm,
 		codeFile:  codeFile,
 		enabled:   enabled,
+		failures:  newRateLimiter(registrationMaxFailures(), registrationFailureWindow),
 	}
 
 	// Log registration mode
@@ -123,6 +154,9 @@ func (rs *RegistrationService) ValidateCode(code string) bool {
 		Algorithm: rs.algorithm,
 	})
 
+	if !valid && rs.failures != nil {
+		rs.failures.Allow(registrationFailureKey)
+	}
 	return valid
 }
 

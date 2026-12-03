@@ -10,3 +10,6 @@ LIMIT ?;
 
 -- name: DeleteAuditLog :exec
 DELETE FROM audit_log WHERE fingerprint = ?;
+
+-- name: DeleteAuditLogBefore :execrows
+DELETE FROM audit_log WHERE created_at < ?;

@@ -77,3 +77,10 @@ WHERE fingerprint = ?;
 UPDATE users
 SET last_totp_step = ?
 WHERE fingerprint = ?;
+
+-- name: ClaimTOTPStep :execrows
+-- Atomically records an accepted TOTP step. Zero rows affected means the step
+-- (or a later one) was already used, i.e. a replay or a concurrent request.
+UPDATE users
+SET last_totp_step = sqlc.arg(step)
+WHERE fingerprint = sqlc.arg(fingerprint) AND last_totp_step < sqlc.arg(step);

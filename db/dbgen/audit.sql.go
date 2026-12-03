@@ -7,6 +7,7 @@ package dbgen
 
 import (
 	"context"
+	"time"
 )
 
 const deleteAuditLog = `-- name: DeleteAuditLog :exec
@@ -16,6 +17,18 @@ DELETE FROM audit_log WHERE fingerprint = ?
 func (q *Queries) DeleteAuditLog(ctx context.Context, fingerprint string) error {
 	_, err := q.db.ExecContext(ctx, deleteAuditLog, fingerprint)
 	return err
+}
+
+const deleteAuditLogBefore = `-- name: DeleteAuditLogBefore :execrows
+DELETE FROM audit_log WHERE created_at < ?
+`
+
+func (q *Queries) DeleteAuditLogBefore(ctx context.Context, createdAt time.Time) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteAuditLogBefore, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const insertAuditLog = `-- name: InsertAuditLog :exec

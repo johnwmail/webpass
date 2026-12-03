@@ -1,0 +1,14 @@
+# Cloudflare Pages response headers (copied into dist/ by Vite).
+#
+# The Go server sets equivalent headers itself; this file gives the same
+# protection when the SPA is served from Cloudflare Pages instead. The only
+# difference is connect-src: the Pages build talks to a server the user picks
+# at runtime, so https: (and loopback http: for local development) is allowed.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), clipboard-write=(self)
+  Cross-Origin-Opener-Policy: same-origin
+  Strict-Transport-Security: max-age=31536000

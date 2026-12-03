@@ -136,6 +136,14 @@ jobs:
       - name: Build frontend
         run: cd frontend && npm run build
 
+      - name: Production bundle must not expose test hooks
+        run: |
+          if grep -rq '__webpass' frontend/dist; then
+            echo "window.__webpass leaked into the production bundle (VITE_E2E must only be set for E2E builds)" >&2
+            exit 1
+          fi
+          test -f frontend/dist/_headers
+
       - name: Build backend
         run: go build -o webpass-server ./cmd/srv
 

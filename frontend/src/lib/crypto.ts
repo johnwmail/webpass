@@ -79,6 +79,26 @@ export async function decryptPrivateKey(
   return openpgp.decryptKey({ privateKey, passphrase });
 }
 
+export type KeyProtection = 'argon2' | 'iterated' | 'unprotected';
+
+/** How the (armored) private key is protected at rest. Does not decrypt it. */
+export async function getKeyProtection(keyData: string): Promise<KeyProtection> {
+  const openpgp = await getOpenPGP();
+  const key = await openpgp.readPrivateKey({ armoredKey: keyData });
+  if (key.isDecrypted()) return 'unprotected';
+  const s2k = (key as any).keyPacket?.s2k;
+  return s2k?.type === 'argon2' ? 'argon2' : 'iterated';
+}
+
+export interface ChangePassphraseOptions {
+  /**
+   * Protect the key with Argon2id (RFC 9580) instead of iterated-and-salted
+   * S2K. Much more expensive to brute-force offline, but the exported key
+   * cannot be imported by GnuPG older than 2.5 and unlocking needs WebAssembly.
+   */
+  argon2?: boolean;
+}
+
 /**
  * Re-wrap a passphrase-protected private key with a new passphrase.
  *
@@ -88,7 +108,8 @@ export async function decryptPrivateKey(
 export async function changePrivateKeyPassphrase(
   keyData: string,
   oldPassphrase: string,
-  newPassphrase: string
+  newPassphrase: string,
+  options: ChangePassphraseOptions = {}
 ): Promise<string> {
   if (!newPassphrase || newPassphrase.length < 12) {
     throw new Error('New passphrase must be at least 12 characters');
@@ -104,6 +125,9 @@ export async function changePrivateKeyPassphrase(
   const reencrypted = await openpgp.encryptKey({
     privateKey: decrypted,
     passphrase: newPassphrase,
+    ...(options.argon2
+      ? { config: { s2kType: openpgp.enums.s2k.argon2, aeadProtect: true } }
+      : {}),
   });
   const armored = reencrypted.armor();
 
@@ -215,10 +239,17 @@ export async function decryptMessage(
   }
 }
 
-/** Encrypt text with public key → Uint8Array (binary) */
+/**
+ * Encrypt text with public key → Uint8Array (binary).
+ *
+ * With `signingKey` the message is signed first (sign-then-encrypt), so only a
+ * holder of the private key can produce an entry that verifies; the server and
+ * a Git remote only know the public key and cannot forge or swap entries.
+ */
 export async function encryptBinary(
   text: string,
-  publicKeyArmored: string
+  publicKeyArmored: string,
+  signingKey?: PrivateKey
 ): Promise<Uint8Array> {
   const openpgp = await getOpenPGP();
   const publicKey = await openpgp.readKey({ armoredKey: publicKeyArmored });
@@ -226,9 +257,67 @@ export async function encryptBinary(
   const encrypted = await openpgp.encrypt({
     message,
     encryptionKeys: publicKey,
+    ...(signingKey ? { signingKeys: signingKey } : {}),
     format: 'binary',
   });
   return encrypted as Uint8Array;
+}
+
+/** An embedded signature exists but does not verify against the account key. */
+export class InvalidSignatureError extends Error {
+  constructor() {
+    super(
+      'Signature check failed: this entry was not written with your key and may have been ' +
+        'tampered with (for example on the server or in the Git remote).'
+    );
+    this.name = 'InvalidSignatureError';
+  }
+}
+
+export type EntrySignature = 'valid' | 'unsigned';
+
+/**
+ * Decrypt a binary PGP message and verify its embedded signature against the
+ * account's public key. Unsigned messages are returned as `unsigned` (the
+ * caller decides whether that is acceptable); a signature that is present but
+ * does not verify throws {@link InvalidSignatureError}.
+ */
+export async function decryptBinaryVerified(
+  encrypted: Uint8Array,
+  privateKey: PrivateKey,
+  verificationKeyArmored: string
+): Promise<{ text: string; signature: EntrySignature }> {
+  const openpgp = await getOpenPGP();
+  const verificationKey = await openpgp.readKey({ armoredKey: verificationKeyArmored });
+  let result;
+  try {
+    const message = await openpgp.readMessage({ binaryMessage: encrypted });
+    result = await openpgp.decrypt({
+      message,
+      decryptionKeys: privateKey,
+      verificationKeys: verificationKey,
+      format: 'utf8',
+    });
+  } catch (err: any) {
+    if (err.message?.includes('Session key decryption failed')) {
+      throw new WrongKeyError(
+        'This entry was encrypted with a different key. ' +
+        'You need the original private key to decrypt it.'
+      );
+    }
+    throw err;
+  }
+  if (result.signatures.length === 0) {
+    return { text: result.data as string, signature: 'unsigned' };
+  }
+  for (const sig of result.signatures) {
+    try {
+      await sig.verified;
+    } catch {
+      throw new InvalidSignatureError();
+    }
+  }
+  return { text: result.data as string, signature: 'valid' };
 }
 
 /**

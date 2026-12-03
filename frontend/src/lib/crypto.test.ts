@@ -14,6 +14,9 @@ import {
   decryptMessage,
   encryptBinary,
   decryptBinary,
+  decryptBinaryVerified,
+  InvalidSignatureError,
+  getKeyProtection,
   WrongKeyError,
   deriveKey,
   generateSalt,
@@ -333,5 +336,67 @@ describe('changePrivateKeyPassphrase', () => {
     await expect(
       changePrivateKeyPassphrase(kp.privateKey, 'old-passphrase-123', 'short')
     ).rejects.toThrow(/at least 12/);
+  }, 60000);
+});
+
+describe('entry signing (sign-then-encrypt)', () => {
+  let kp: { publicKey: string; privateKey: string; fingerprint: string };
+  let key: Awaited<ReturnType<typeof decryptPrivateKey>>;
+  let other: { publicKey: string; privateKey: string; fingerprint: string };
+  let otherKey: Awaited<ReturnType<typeof decryptPrivateKey>>;
+
+  beforeAll(async () => {
+    kp = await generateKeyPair('sign-pass');
+    key = await decryptPrivateKey(kp.privateKey, 'sign-pass');
+    other = await generateKeyPair('other-pass');
+    otherKey = await decryptPrivateKey(other.privateKey, 'other-pass');
+  }, 60000);
+
+  it('verifies an entry signed with the account key', async () => {
+    const enc = await encryptBinary('hunter2\nnotes', kp.publicKey, key);
+    const res = await decryptBinaryVerified(enc, key, kp.publicKey);
+    expect(res).toEqual({ text: 'hunter2\nnotes', signature: 'valid' });
+  });
+
+  it('reports legacy entries without a signature as unsigned', async () => {
+    const enc = await encryptBinary('hunter2', kp.publicKey);
+    const res = await decryptBinaryVerified(enc, key, kp.publicKey);
+    expect(res).toEqual({ text: 'hunter2', signature: 'unsigned' });
+  });
+
+  it('rejects an entry forged by someone who only knows the public key', async () => {
+    // Anyone (e.g. a malicious server) can encrypt to the public key and sign
+    // with a key of their own; it must not verify as the account's entry.
+    const forged = await encryptBinary('evil-password', kp.publicKey, otherKey);
+    await expect(decryptBinaryVerified(forged, key, kp.publicKey)).rejects.toBeInstanceOf(
+      InvalidSignatureError
+    );
+  });
+
+  it('still maps a wrong decryption key to WrongKeyError / errors', async () => {
+    const enc = await encryptBinary('x', kp.publicKey, key);
+    await expect(decryptBinaryVerified(enc, otherKey, kp.publicKey)).rejects.toThrow();
+  });
+});
+
+describe('Argon2 key protection (opt-in)', () => {
+  it('defaults to iterated S2K and can be switched to Argon2id and back', async () => {
+    const kp = await generateKeyPair('old-passphrase-123');
+    expect(await getKeyProtection(kp.privateKey)).toBe('iterated');
+
+    const argon = await changePrivateKeyPassphrase(
+      kp.privateKey, 'old-passphrase-123', 'new-passphrase-456', { argon2: true }
+    );
+    expect(await getKeyProtection(argon)).toBe('argon2');
+    const unlocked = await decryptPrivateKey(argon, 'new-passphrase-456');
+    expect(unlocked.getFingerprint().toUpperCase()).toBe(kp.fingerprint);
+    await expect(decryptPrivateKey(argon, 'old-passphrase-123')).rejects.toThrow();
+
+    // Entries stay readable: the key material did not change.
+    const enc = await encryptBinary('still-works', kp.publicKey);
+    expect(await decryptBinary(enc, unlocked)).toBe('still-works');
+
+    const back = await changePrivateKeyPassphrase(argon, 'new-passphrase-456', 'third-passphrase-789');
+    expect(await getKeyProtection(back)).toBe('iterated');
   }, 60000);
 });

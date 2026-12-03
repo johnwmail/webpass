@@ -402,12 +402,12 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/key-transfer — create a short-lived key transfer */
-  async createKeyTransfer(envelope: KeyTransferEnvelope): Promise<{ token: string; challenge: string; expires_at: string }> {
+  async createKeyTransfer(envelope: KeyTransferEnvelope, approvalHash: string): Promise<{ token: string; challenge: string; expires_at: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
-      body: JSON.stringify(envelope),
+      body: JSON.stringify({ envelope, approval_hash: approvalHash }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Key transfer failed (${res.status})` }));
@@ -416,11 +416,13 @@ export class ApiClient {
     return res.json();
   }
 
-  /** GET /api/:fp/key-transfer/envelope — fetch ciphertext to verify the pairing code */
-  async fetchKeyTransferEnvelope(): Promise<{ envelope: KeyTransferEnvelope; challenge: string }> {
+  /** POST /api/:fp/key-transfer/envelope — fetch ciphertext (needs the link token) to verify the pairing code */
+  async fetchKeyTransferEnvelope(token: string): Promise<{ envelope: KeyTransferEnvelope; challenge: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/envelope`), {
+      method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ token }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Key transfer fetch failed (${res.status})` }));
@@ -444,12 +446,13 @@ export class ApiClient {
     return res.json();
   }
 
-  /** POST /api/:fp/key-transfer/approve — source device approval */
-  async approveKeyTransfer(): Promise<{ status: string }> {
+  /** POST /api/:fp/key-transfer/approve — source device approval (needs the approval secret) */
+  async approveKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/approve`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ approval_secret: approvalSecret }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Approve failed (${res.status})` }));
@@ -459,11 +462,12 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/key-transfer/deny — source device rejection */
-  async denyKeyTransfer(): Promise<{ status: string }> {
+  async denyKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/deny`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ approval_secret: approvalSecret }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Deny failed (${res.status})` }));

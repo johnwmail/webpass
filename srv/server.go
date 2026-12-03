@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -47,13 +48,16 @@ type Server struct {
 	GitService   *GitService
 	Registration *RegistrationService
 	RateLimiter  *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter   *RateLimiter      // per-account budget for git push/pull
 	KeyTransfers *keyTransferStore // temporary in-memory PGP key transfers
-	hardLimit    time.Duration     // hard limit (max session time)
-	softLimit    time.Duration     // soft limit (browser closed detection)
-	cookieAuth   bool              // whether to use httpOnly cookies instead of localStorage
-	cookieDomain string            // optional cookie domain
-	bcryptCost   int               // bcrypt cost factor for password hashing
-	maxBodyBytes int64             // maximum accepted request body size in bytes
+	bgStop       chan struct{}     // closed on shutdown to stop background loops
+	bgOnce       sync.Once
+	hardLimit    time.Duration // hard limit (max session time)
+	softLimit    time.Duration // soft limit (browser closed detection)
+	cookieAuth   bool          // whether to use httpOnly cookies instead of localStorage
+	cookieDomain string        // optional cookie domain
+	bcryptCost   int           // bcrypt cost factor for password hashing
+	maxBodyBytes int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -67,6 +71,11 @@ type Server struct {
 
 // CloseDB closes the database connection for graceful shutdown.
 func (s *Server) CloseDB() error {
+	s.bgOnce.Do(func() {
+		if s.bgStop != nil {
+			close(s.bgStop)
+		}
+	})
 	if s.KeyTransfers != nil {
 		s.KeyTransfers.Close()
 	}
@@ -186,9 +195,13 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 
 	// Initialize Rate Limiter
 	s.RateLimiter = NewRateLimiter()
+	s.gitLimiter = newRateLimiter(gitSyncRateLimit(), gitSyncRateWindow)
 
 	// Temporary key transfers live in memory only (never written to disk).
 	s.KeyTransfers = NewKeyTransferStore()
+
+	s.bgStop = make(chan struct{})
+	go s.auditPruneLoop(s.bgStop)
 
 	return s, nil
 }
@@ -222,7 +235,7 @@ func (s *Server) Handler() http.Handler {
 	// Temporary, client-encrypted key transfer between devices. Authenticate
 	// first so unauthenticated requests cannot exhaust a victim's budget.
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
-	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/envelope", s.requireAuth(s.handleFetchKeyTransferEnvelope))
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/envelope", s.requireAuth(s.rateLimitMiddleware(s.handleFetchKeyTransferEnvelope)))
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/request", s.requireAuth(s.rateLimitMiddleware(s.handleRequestKeyTransfer)))
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/approve", s.requireAuth(s.rateLimitMiddleware(s.handleApproveKeyTransfer)))
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/deny", s.requireAuth(s.rateLimitMiddleware(s.handleDenyKeyTransfer)))
@@ -237,8 +250,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/{fingerprint}/git/status", s.requireAuth(s.handleGitStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/git/config", s.requireAuth(s.handleGitGetConfig))
 	mux.HandleFunc("POST /api/{fingerprint}/git/config", s.requireAuth(s.handleGitConfig))
-	mux.HandleFunc("POST /api/{fingerprint}/git/push", s.requireAuth(s.handleGitPush))
-	mux.HandleFunc("POST /api/{fingerprint}/git/pull", s.requireAuth(s.handleGitPull))
+	mux.HandleFunc("POST /api/{fingerprint}/git/push", s.requireAuth(s.gitSyncLimit(s.handleGitPush)))
+	mux.HandleFunc("POST /api/{fingerprint}/git/pull", s.requireAuth(s.gitSyncLimit(s.handleGitPull)))
 	mux.HandleFunc("GET /api/{fingerprint}/git/log", s.requireAuth(s.handleGitLog))
 	// SSH known hosts routes
 	mux.HandleFunc("POST /api/{fingerprint}/git/trust-hostkey", s.requireAuth(s.handleTrustHostKey))
@@ -308,6 +321,11 @@ func (s *Server) Handler() http.Handler {
 			}
 			name := strings.TrimPrefix(cleaned, "/")
 			if !fs.ValidPath(name) {
+				http.NotFound(w, r)
+				return
+			}
+			// Deployment metadata that lives in dist/ but is not part of the app.
+			if name == "_headers" || name == ".gitkeep" {
 				http.NotFound(w, r)
 				return
 			}
@@ -391,6 +409,11 @@ func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, staticFS
 func (s *Server) httpsRedirectMiddleware(next http.Handler) http.Handler {
 	if !envBool("REQUIRE_HTTPS") {
 		return next
+	}
+	if strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")) == "" {
+		slog.Warn("REQUIRE_HTTPS is set but TRUSTED_PROXIES is empty: X-Forwarded-Proto is ignored, " +
+			"so every non-localhost request that is not terminated by this process is rejected. " +
+			"Behind a reverse proxy, set TRUSTED_PROXIES to the proxy address.")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHTTPSRequest(r) || isLocalRequestHost(r.Host) {
@@ -479,7 +502,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		// Content Security Policy - restrict resource loading
 		// Note: worker-src must include 'self' and blob: for OpenPGP.js web workers
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		// Prevent browsers from applying XSS filtering
 		w.Header().Set("X-XSS-Protection", "0")
 		// Permissions Policy - restrict browser features
@@ -780,6 +803,39 @@ func (s *Server) rateLimitWithScope(fixedScope string, next http.HandlerFunc) ht
 	}
 }
 
+const (
+	defaultGitSyncRateLimit = 20
+	gitSyncRateWindow       = 10 * time.Minute
+)
+
+// gitSyncRateLimit reads GIT_SYNC_RATE_LIMIT (1-1000, default 20): the number
+// of push/pull operations one account may start per 10 minutes.
+func gitSyncRateLimit() int {
+	raw := strings.TrimSpace(os.Getenv("GIT_SYNC_RATE_LIMIT"))
+	if raw == "" {
+		return defaultGitSyncRateLimit
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= 1000 {
+		return v
+	}
+	slog.Warn("invalid GIT_SYNC_RATE_LIMIT, using default", "value", raw, "default", defaultGitSyncRateLimit)
+	return defaultGitSyncRateLimit
+}
+
+// gitSyncLimit bounds push/pull per account. Each operation clones a remote
+// repository and holds network, disk and CPU, so even an authenticated user
+// must not be able to start them in a tight loop. Every request counts,
+// successful or not. Wrap it inside requireAuth.
+func (s *Server) gitSyncLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.gitLimiter.Allow("git:" + r.PathValue("fingerprint")) {
+			http.Error(w, "too many sync requests, please try again later", http.StatusTooManyRequests)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // rateLimitIPKey groups IPv6 clients by /64, the usual allocation for a
 // single host or site; per-address IPv6 limits are trivially bypassed.
 func rateLimitIPKey(ip string) string {
@@ -838,6 +894,8 @@ func rateLimitScope(path string) string {
 		return "login2fa"
 	case strings.HasSuffix(path, "/login/recovery"):
 		return "recovery"
+	case strings.HasSuffix(path, "/key-transfer/envelope"):
+		return "keytransferfetch"
 	case strings.HasSuffix(path, "/key-transfer/request"):
 		return "keytransferrequest"
 	case strings.HasSuffix(path, "/key-transfer/approve"):
@@ -1020,13 +1078,18 @@ func (s *Server) checkSessionLimits(ctx context.Context, fp string, tokenVersion
 }
 
 // isHTTPSRequest reports whether the request reached us over HTTPS, either
-// directly (TLS) or via a reverse proxy signalling X-Forwarded-Proto.
+// directly (TLS) or via a reverse proxy signalling X-Forwarded-Proto. Like
+// X-Forwarded-For, the header is only honored when the direct peer is listed in
+// TRUSTED_PROXIES; otherwise any client could claim HTTPS.
 func isHTTPSRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	if !isTrustedProxy(ipFromAddr(r.RemoteAddr)) {
+		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
@@ -1191,6 +1254,11 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, "registration code required", http.StatusUnauthorized)
 			return
 		}
+		if s.Registration.Locked() {
+			slog.Warn("registration code locked: too many failed guesses")
+			http.Error(w, "too many failed registration codes, please try again later", http.StatusTooManyRequests)
+			return
+		}
 		if !s.Registration.ValidateCode(code) {
 			slog.Warn("registration rejected: invalid code", "fingerprint", body.Fingerprint)
 			jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
@@ -1309,6 +1377,11 @@ func (s *Server) handleValidateRegistrationCode(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	if s.Registration.Locked() {
+		slog.Warn("registration code locked: too many failed guesses")
+		http.Error(w, "too many failed registration codes, please try again later", http.StatusTooManyRequests)
+		return
+	}
 	if !s.Registration.ValidateCode(body.Code) {
 		slog.Warn("registration validation rejected: invalid code")
 		jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
@@ -1339,7 +1412,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// Perform a dummy bcrypt comparison so unknown accounts take the same
 		// time as wrong passwords (prevents timing-based enumeration).
 		_ = bcrypt.CompareHashAndPassword(s.dummyHash, []byte(body.Password))
-		s.audit(r, fp, "login_failed", "invalid_credentials")
+		// Unknown account: log under the shared "" bucket so unauthenticated
+		// callers cannot create audit keys by inventing fingerprints.
+		s.audit(r, "", "login_failed", "unknown_account")
 		jsonError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
@@ -1412,7 +1487,9 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	user, err := s.Q.GetUser(r.Context(), fp)
 	if err != nil {
 		_ = bcrypt.CompareHashAndPassword(s.dummyHash, []byte(body.Password))
-		s.audit(r, fp, "login_failed", "invalid_credentials")
+		// Unknown account: log under the shared "" bucket so unauthenticated
+		// callers cannot create audit keys by inventing fingerprints.
+		s.audit(r, "", "login_failed", "unknown_account")
 		jsonError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
@@ -1443,18 +1520,26 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Record the accepted step (replay protection). Legacy plaintext secrets
-	// are transparently upgraded to the encrypted format.
-	if strings.HasPrefix(*user.TotpSecret, totpSecretPrefix) {
-		if err := s.Q.UpdateLastTOTPStep(r.Context(), dbgen.UpdateLastTOTPStepParams{
-			LastTotpStep: step,
-			Fingerprint:  fp,
-		}); err != nil {
-			slog.Error("update totp step", "error", err)
-			jsonError(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-	} else {
+	// Claim the accepted step atomically (replay protection). The read above
+	// is not enough: two concurrent requests with the same code could both
+	// pass it, so exactly one UPDATE may win.
+	claimed, err := s.Q.ClaimTOTPStep(r.Context(), dbgen.ClaimTOTPStepParams{
+		Step:        step,
+		Fingerprint: fp,
+	})
+	if err != nil {
+		slog.Error("claim totp step", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if claimed != 1 {
+		s.audit(r, fp, "login_2fa_failed", "replayed_code")
+		jsonError(w, "invalid 2fa code", http.StatusUnauthorized)
+		return
+	}
+
+	// Legacy plaintext secrets are transparently upgraded to the encrypted format.
+	if !strings.HasPrefix(*user.TotpSecret, totpSecretPrefix) {
 		encrypted, encErr := s.Secrets.EncryptString(secret)
 		if encErr != nil {
 			slog.Error("encrypt totp secret", "error", encErr)
@@ -1600,6 +1685,10 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := validateTOTPSecret(body.Secret); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	step, ok := matchTOTPCode(body.Secret, body.Code)
 	if !ok {
 		jsonError(w, "invalid totp code", http.StatusBadRequest)

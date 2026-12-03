@@ -75,6 +75,8 @@ test.describe('Device transfer', () => {
     const link = await linkInput.inputValue();
     expect(link).toContain('#/transfer?');
     expect(link).toContain('t=');
+    // v2: the random link secret rides in the URL fragment (never sent to the server).
+    expect(link.split('#')[1]).toMatch(/&k=[A-Za-z0-9_-]{22}$/);
 
     // Device B: fresh browser context (empty IndexedDB).
     const contextB = await browser.newContext();

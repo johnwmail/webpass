@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -619,6 +620,103 @@ func (g *GitService) cleanupRepoDir(fingerprint string) error {
 	return nil
 }
 
+const (
+	defaultMaxRepoMB     = 512
+	repoSizePollInterval = 200 * time.Millisecond
+)
+
+// maxRepoFiles caps the number of files in a clone (a var so tests can lower it).
+var maxRepoFiles = 100_000
+
+var errRepoTooLarge = errors.New("remote repository is too large")
+
+// maxRepoBytes returns the on-disk budget for one clone (pack + worktree),
+// from GIT_MAX_REPO_MB (16-8192, default 512).
+func maxRepoBytes() int64 {
+	mb := int64(defaultMaxRepoMB)
+	if raw := strings.TrimSpace(os.Getenv("GIT_MAX_REPO_MB")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 16 && v <= 8192 {
+			mb = v
+		} else {
+			slog.Warn("invalid GIT_MAX_REPO_MB, using default", "value", raw, "default", defaultMaxRepoMB)
+		}
+	}
+	return mb << 20
+}
+
+// shallowCloneOptions fetches only the tip of the default branch: history is
+// never needed (pull imports the worktree, push adds a commit on top of the
+// tip), and it bounds both transfer size and time.
+func shallowCloneOptions(url string, auth transport.AuthMethod) *git.CloneOptions {
+	return &git.CloneOptions{
+		URL:          url,
+		Auth:         auth,
+		Depth:        1,
+		SingleBranch: true,
+		Tags:         git.NoTags,
+	}
+}
+
+// repoUsage walks dir and reports whether it exceeds the byte or file budget.
+func repoUsage(dir string, limitBytes int64) (exceeded bool) {
+	var bytes int64
+	files := 0
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		files++
+		if info, err := d.Info(); err == nil {
+			bytes += info.Size()
+		}
+		if bytes > limitBytes || files > maxRepoFiles {
+			exceeded = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return exceeded
+}
+
+// runWithRepoLimit runs fn (a clone) and cancels it as soon as dir grows past
+// limitBytes. go-git has no transfer size cap, so a hostile or huge remote
+// could otherwise fill the disk; polling the destination works for every
+// transport (https, ssh, file).
+func runWithRepoLimit(ctx context.Context, dir string, limitBytes int64, fn func(context.Context) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(repoSizePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if repoUsage(dir, limitBytes) {
+					cancel(errRepoTooLarge)
+					return
+				}
+			}
+		}
+	}()
+
+	err := fn(ctx)
+	close(done)
+	<-stopped
+	// Catch growth between the last poll and completion.
+	if errors.Is(context.Cause(ctx), errRepoTooLarge) || (err == nil && repoUsage(dir, limitBytes)) {
+		return errRepoTooLarge
+	}
+	return err
+}
+
 // prepareSync loads the user's config, re-validates the stored remote URL
 // against the current policy and builds the transport auth.
 func (g *GitService) prepareSync(ctx context.Context, fingerprint, token string) (dbgen.GitConfig, transport.AuthMethod, string, error) {
@@ -666,10 +764,15 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 	}
 
 	slog.Info("[PUSH] Cloning remote to get history", "url", config.RepoUrl)
-	repo, cloneErr := git.PlainCloneContext(ctx, repoDir, false, &git.CloneOptions{
-		URL:  config.RepoUrl,
-		Auth: auth,
+	var repo *git.Repository
+	cloneErr := runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
+		var err error
+		repo, err = git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
+		return err
 	})
+	if errors.Is(cloneErr, errRepoTooLarge) {
+		return nil, cloneErr
+	}
 	if cloneErr != nil {
 		// Only an empty remote may be re-initialized. Any other failure
 		// (network, auth, rate limiting) must not lead to a force-push that
@@ -805,10 +908,13 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	}()
 
-	_, err = git.PlainCloneContext(ctx, repoDir, false, &git.CloneOptions{
-		URL:  config.RepoUrl,
-		Auth: auth,
+	err = runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
+		_, err := git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
+		return err
 	})
+	if errors.Is(err, errRepoTooLarge) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git clone: %w", err)
 	}

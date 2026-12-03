@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { decryptPrivateKey, decryptBinary, encryptBinary, WrongKeyError } from '../lib/crypto';
+import { decryptPrivateKey, decryptBinaryVerified, WrongKeyError, type EntrySignature } from '../lib/crypto';
 import { splitEntryContent } from '../lib/otp';
 import { useClipboard } from './useClipboard';
 import { useKeyLock } from './useKeyLock';
@@ -16,6 +16,10 @@ export interface EntryState {
   confirmDelete: boolean;
   deleteLoading: boolean;
   autoHidden: boolean;
+  /** Result of the signature check for the decrypted entry (null until decrypted). */
+  signature: EntrySignature | null;
+  /** Whether entry signing is enabled on this device (unsigned entries then deserve a warning). */
+  signingEnabled: boolean;
 }
 
 export function useEntry(path: string, onEdit: () => void, onDelete: () => void) {
@@ -29,6 +33,8 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
     confirmDelete: false,
     deleteLoading: false,
     autoHidden: false,
+    signature: null,
+    signingEnabled: false,
   });
 
   const copyTimerRef = useRef<number | null>(null);
@@ -45,21 +51,29 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       const fp = session.fingerprint;
       if (!fp || !session.api) throw new Error('Not logged in');
 
+      const account = await getAccount(fp);
+      if (!account) throw new Error('Account not found');
       let privateKey = session.getCachedPrivateKey();
       if (!privateKey) {
-        const account = await getAccount(fp);
-        if (!account) throw new Error('Account not found');
         privateKey = await decryptPrivateKey(account.privateKey, passphrase);
         session.setCachedPrivateKey(privateKey);
       }
 
       const encrypted = await session.api.getEntry(path);
-      const decrypted = await decryptBinary(encrypted, privateKey);
-      
+      // A signature that is present but does not verify blocks the entry;
+      // missing signatures are reported to the UI.
+      const { text: decrypted, signature } = await decryptBinaryVerified(
+        encrypted,
+        privateKey,
+        account.publicKey
+      );
+
       setState(s => ({
         ...s,
         content: parseEntryContent(decrypted),
         rawContent: decrypted,
+        signature,
+        signingEnabled: !!account.signEntries,
       }));
     } catch (e: any) {
       if (e instanceof WrongKeyError) {
@@ -78,6 +92,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       content: null,
       rawContent: '',
       error: '',
+      signature: null,
     }));
   }, []);
 
@@ -85,7 +100,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
   useKeyLock(() => {
     setState(s => {
       if (!s.content && !s.rawContent) return s;
-      return { ...s, content: null, rawContent: '', autoHidden: false };
+      return { ...s, content: null, rawContent: '', autoHidden: false, signature: null };
     });
   });
 
@@ -103,6 +118,8 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       confirmDelete: false,
       deleteLoading: false,
       autoHidden: false,
+      signature: null,
+      signingEnabled: false,
     });
   }, [path]);
 

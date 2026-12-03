@@ -2154,6 +2154,7 @@ func TestGitCredentialsAreNotCached(t *testing.T) {
 
 func TestCookieAuth_SecureDetectedFromForwardedProto(t *testing.T) {
 	t.Setenv("COOKIE_AUTH_ENABLED", "true")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
@@ -2389,6 +2390,7 @@ func TestSecurityHeaders(t *testing.T) {
 }
 
 func TestHSTSOnlyOverHTTPS(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -2408,6 +2410,7 @@ func TestHSTSOnlyOverHTTPS(t *testing.T) {
 
 func TestRequireHTTPS(t *testing.T) {
 	t.Setenv("REQUIRE_HTTPS", "true")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -2428,7 +2431,7 @@ func TestRequireHTTPS(t *testing.T) {
 		t.Fatalf("expected 403 for plain HTTP API, got %d", resp.StatusCode)
 	}
 
-	// A proxy signalling HTTPS is accepted.
+	// A trusted proxy signalling HTTPS is accepted.
 	req, _ = http.NewRequest("GET", ts.URL+"/api/health", nil)
 	req.Host = "example.com"
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -2677,5 +2680,30 @@ func TestRecoveryCodesPurgedOnAccountDelete(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("expected recovery codes to be purged, found %d", count)
+	}
+}
+
+// X-Forwarded-Proto from a peer that is not a trusted proxy must be ignored,
+// otherwise any client could bypass REQUIRE_HTTPS or trigger HSTS.
+func TestForwardedProtoIgnoredFromUntrustedPeer(t *testing.T) {
+	t.Setenv("REQUIRE_HTTPS", "true")
+	t.Setenv("TRUSTED_PROXIES", "203.0.113.9") // not the test client (127.0.0.1)
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
+	req.Host = "example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for spoofed X-Forwarded-Proto, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("spoofed header must not enable HSTS, got %q", got)
 	}
 }

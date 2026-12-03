@@ -180,6 +180,18 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
 
           <OTPDisplay content={state.rawContent} />
 
+          {state.signature === 'valid' && (
+            <p class="help-text" data-testid="entry-signature" style={{ fontSize: '12px', color: 'var(--success)' }}>
+              ✓ Signed with your key
+            </p>
+          )}
+          {state.signature === 'unsigned' && state.signingEnabled && (
+            <p class="help-text" data-testid="entry-unsigned" style={{ fontSize: '12px', color: 'var(--danger)' }}>
+              ⚠ Not signed — written before signing was enabled, imported, or changed outside WebPass.
+              Use Settings → “Sign all entries” if you trust its contents.
+            </p>
+          )}
+
           <div class="entry-actions">
             <button class="btn btn-sm" onClick={onEdit}>
               <Edit2 size={14} style={{ marginRight: '6px' }} /> Edit
