@@ -95,4 +95,43 @@ test.describe('Change PGP passphrase', () => {
     await page.getByTestId('password-toggle-btn').click();
     await expect(page.getByText('passphrase-secret-123')).toBeVisible({ timeout: 15000 });
   });
+
+  test('can switch the key to Argon2id protection and unlock with it', async ({ page }) => {
+    test.setTimeout(180000);
+    testUser = await generateTestUser();
+    const oldPassphrase = await registerAndLogin(page, testUser);
+    const newPassphrase = `argon2-pgp-pass-${Date.now()}`;
+
+    await page.getByRole('button', { name: 'Entry' }).click();
+    await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('e.g. Email (optional)').fill('Argon');
+    await page.getByPlaceholder('Entry name').fill('secret');
+    await page.getByPlaceholder('Password').fill('argon2-secret-123');
+    await page.getByRole('button', { name: /Save/i }).click();
+    await page.getByText('Argon', { exact: false }).waitFor({ timeout: 30000 });
+
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByRole('heading', { name: 'PGP Key Management' }).waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: /Change PGP Passphrase/i }).click();
+    await expect(page.getByText(/Current: iterated S2K/i)).toBeVisible({ timeout: 5000 });
+    await page.getByTestId('argon2-toggle').check();
+    await page.getByPlaceholder('Enter current PGP passphrase').fill(oldPassphrase);
+    await page.getByPlaceholder('Enter new PGP passphrase (12+ characters)').fill(newPassphrase);
+    await page.getByPlaceholder('Confirm new PGP passphrase').fill(newPassphrase);
+    await page.getByRole('button', { name: /Change Passphrase/i }).click();
+    await page.getByText(/PGP passphrase changed/i).waitFor({ timeout: 30000 });
+
+    await page.getByRole('button', { name: '✕' }).first().click();
+    const unlockButton = page.getByTitle(/PGP key locked/i);
+    await unlockButton.waitFor({ timeout: 10000 });
+    await unlockButton.click();
+    await page.getByPlaceholder('Enter your PGP passphrase').fill(newPassphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    await page.getByTitle(/PGP key unlocked/i).waitFor({ timeout: 30000 });
+
+    await page.getByText('Argon', { exact: false }).click();
+    await page.getByText('secret', { exact: false }).click();
+    await page.getByTestId('password-toggle-btn').click();
+    await expect(page.getByText('argon2-secret-123')).toBeVisible({ timeout: 15000 });
+  });
 });

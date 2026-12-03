@@ -6,8 +6,10 @@ import { MainApp } from './components/MainApp';
 import { TransferRestore } from './components/TransferRestore';
 import { parseTransferHash, type TransferLink } from './lib/keyTransfer';
 
-// Expose session for E2E tests (e.g. to override auto-lock timeout)
-if (typeof window !== 'undefined') {
+// Expose the session ONLY for E2E tests (e.g. to override the auto-lock
+// timeout): build with `VITE_E2E=true`. Production builds never expose it, so
+// injected script cannot reach the unlocked-key session through a global.
+if (typeof window !== 'undefined' && (import.meta.env.VITE_E2E === 'true' || import.meta.env.DEV)) {
   (window as any).__webpass = { session };
 }
 
