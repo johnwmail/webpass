@@ -4,6 +4,7 @@ import { Welcome } from './components/Welcome';
 import { Setup } from './components/Setup';
 import { MainApp } from './components/MainApp';
 import { TransferRestore } from './components/TransferRestore';
+import { parseTransferHash, type TransferLink } from './lib/keyTransfer';
 
 // Expose session for E2E tests (e.g. to override auto-lock timeout)
 if (typeof window !== 'undefined') {
@@ -12,23 +13,11 @@ if (typeof window !== 'undefined') {
 
 type Route = 'welcome' | 'setup' | 'main';
 
-interface TransferParams {
-  apiUrl: string;
-  fingerprint: string;
-  token: string;
-}
+type TransferParams = TransferLink;
 
 function parseTransferParams(): TransferParams | null {
   if (typeof window === 'undefined') return null;
-  const hash = window.location.hash;
-  if (!hash.startsWith('#/transfer')) return null;
-  const queryIndex = hash.indexOf('?');
-  const params = new URLSearchParams(queryIndex >= 0 ? hash.slice(queryIndex + 1) : '');
-  const apiUrl = params.get('api');
-  const fingerprint = params.get('fp');
-  const token = params.get('t');
-  if (!apiUrl || !fingerprint || !token) return null;
-  return { apiUrl, fingerprint, token };
+  return parseTransferHash(window.location.hash, window.location.origin);
 }
 
 function clearTransferHash(): void {

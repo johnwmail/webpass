@@ -184,3 +184,49 @@ export async function computePairingProof(
   );
   return toBase64(new Uint8Array(signature));
 }
+
+/** The pairing code is the only secret protecting the envelope offline. */
+export const MIN_PAIRING_CODE_LENGTH = 8;
+
+export interface TransferLink {
+  apiUrl: string;
+  fingerprint: string;
+  token: string;
+}
+
+const FINGERPRINT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TRANSFER_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Normalize the server URL from a transfer link. Only absolute https URLs
+ * (or http to this page's origin / loopback) without credentials are
+ * accepted; query and fragment are dropped.
+ */
+export function normalizeTransferApiUrl(raw: string, pageOrigin: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.username || u.password) return null;
+  if (u.protocol !== 'https:') {
+    if (u.protocol !== 'http:') return null;
+    if (u.origin !== pageOrigin && !LOOPBACK_HOSTS.has(u.hostname)) return null;
+  }
+  return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+}
+
+/** Parse `#/transfer?api=...&fp=...&t=...`; returns null if anything is malformed. */
+export function parseTransferHash(hash: string, pageOrigin: string): TransferLink | null {
+  if (!hash.startsWith('#/transfer')) return null;
+  const queryIndex = hash.indexOf('?');
+  const params = new URLSearchParams(queryIndex >= 0 ? hash.slice(queryIndex + 1) : '');
+  const fingerprint = params.get('fp') || '';
+  const token = params.get('t') || '';
+  const apiUrl = normalizeTransferApiUrl(params.get('api') || '', pageOrigin);
+  if (!apiUrl || !FINGERPRINT_RE.test(fingerprint) || fingerprint.includes('..')) return null;
+  if (!TRANSFER_TOKEN_RE.test(token)) return null;
+  return { apiUrl, fingerprint, token };
+}

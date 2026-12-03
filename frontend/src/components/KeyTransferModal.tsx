@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import QRCode from 'qrcode';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { encryptKeyTransfer, computePairingProof } from '../lib/keyTransfer';
+import { encryptKeyTransfer, computePairingProof, MIN_PAIRING_CODE_LENGTH } from '../lib/keyTransfer';
 
 interface Props {
   onClose: () => void;
@@ -104,6 +104,10 @@ export function KeyTransferModal({ onClose }: Props) {
     setError('');
     if (!code.trim()) {
       setError('Enter a pairing code');
+      return;
+    }
+    if (code.length < MIN_PAIRING_CODE_LENGTH) {
+      setError(`Pairing code must be at least ${MIN_PAIRING_CODE_LENGTH} characters`);
       return;
     }
     if (code !== confirm) {
@@ -229,6 +233,7 @@ export function KeyTransferModal({ onClose }: Props) {
                   value={code}
                   onInput={(e) => { setCode((e.target as HTMLInputElement).value); setError(''); }}
                   placeholder="Enter a temporary pairing code"
+                  minLength={MIN_PAIRING_CODE_LENGTH}
                   autocomplete="off"
                   autocorrect="off"
                   autocapitalize="off"

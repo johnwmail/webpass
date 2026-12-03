@@ -460,7 +460,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
       // Close settings modal after a short delay to show success message
       setTimeout(() => {
-        session.clear();
         onLock();
       }, 1500);
     } catch (e: any) {
@@ -491,7 +490,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setShowDeletePrompt(null);
       setDeletePassphrase(''); setDeletePassword('');
       setTimeout(() => setSuccess(''), 3000);
-      session.clear();
       onLock();
     } catch (e: any) {
       setError(e.message || 'Delete failed');
@@ -525,7 +523,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setShowDeletePrompt(null);
       setDeletePassphrase(''); setDeletePassword('');
       setTimeout(() => setSuccess(''), 5000);
-      session.clear();
       onLock();
     } catch (e: any) {
       setError(e.message || 'Delete failed');
@@ -533,9 +530,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setDeleteLoading(false);
   };
 
-  // Logout (clear session without deleting account)
+  // Logout (onLock revokes the server session, then clears local state)
   const handleLogout = () => {
-    session.clear();
     onLock();
   };
 

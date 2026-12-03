@@ -5,7 +5,9 @@ import {
   decryptKeyTransfer,
   inspectPrivateKey,
   computePairingProof,
+  parseTransferHash,
   KEY_TRANSFER_ITERATIONS,
+  MIN_PAIRING_CODE_LENGTH,
 } from './keyTransfer';
 
 describe('key transfer envelope', () => {
@@ -83,4 +85,48 @@ describe('pairing proof', () => {
     expect(wrongCode).not.toBe(first);
     expect(wrongChallenge).not.toBe(first);
   }, 60000);
+});
+
+describe('transfer link parsing', () => {
+  const page = 'https://pass.example.com';
+  const token = 'A'.repeat(43);
+  const link = (api: string, fp = 'ABCDEF0123', t = token) =>
+    `#/transfer?api=${encodeURIComponent(api)}&fp=${encodeURIComponent(fp)}&t=${encodeURIComponent(t)}`;
+
+  it('accepts a well-formed link and normalizes the server URL', () => {
+    expect(parseTransferHash(link('https://pass.example.com/api/?x=1#y'), page)).toEqual({
+      apiUrl: 'https://pass.example.com/api',
+      fingerprint: 'ABCDEF0123',
+      token,
+    });
+  });
+
+  it('rejects unsafe server URLs', () => {
+    for (const api of [
+      'javascript:alert(1)',
+      'data:text/html,x',
+      '/relative',
+      'https://user:pw@pass.example.com',
+      'http://pass.example.com', // plain http to a non-loopback host
+      '',
+    ]) {
+      expect(parseTransferHash(link(api), page), api).toBeNull();
+    }
+  });
+
+  it('allows http only for the page origin or loopback', () => {
+    expect(parseTransferHash(link('http://localhost:18080'), page)?.apiUrl).toBe('http://localhost:18080');
+    expect(parseTransferHash(link('http://pass.lan:8080'), 'http://pass.lan:8080')?.apiUrl).toBe('http://pass.lan:8080');
+  });
+
+  it('rejects malformed fingerprints and tokens', () => {
+    expect(parseTransferHash(link(page, '../etc'), page)).toBeNull();
+    expect(parseTransferHash(link(page, 'a/b'), page)).toBeNull();
+    expect(parseTransferHash(link(page, 'ABC', 'short'), page)).toBeNull();
+    expect(parseTransferHash('#/other', page)).toBeNull();
+  });
+
+  it('exposes a minimum pairing code length', () => {
+    expect(MIN_PAIRING_CODE_LENGTH).toBeGreaterThanOrEqual(8);
+  });
 });
