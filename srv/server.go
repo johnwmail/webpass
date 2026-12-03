@@ -324,6 +324,11 @@ func (s *Server) Handler() http.Handler {
 				http.NotFound(w, r)
 				return
 			}
+			// Deployment metadata that lives in dist/ but is not part of the app.
+			if name == "_headers" || name == ".gitkeep" {
+				http.NotFound(w, r)
+				return
+			}
 			info, err := fs.Stat(staticFS, name)
 			if err != nil || info.IsDir() {
 				http.NotFound(w, r)
@@ -497,7 +502,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		// Content Security Policy - restrict resource loading
 		// Note: worker-src must include 'self' and blob: for OpenPGP.js web workers
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		// Prevent browsers from applying XSS filtering
 		w.Header().Set("X-XSS-Protection", "0")
 		// Permissions Policy - restrict browser features
