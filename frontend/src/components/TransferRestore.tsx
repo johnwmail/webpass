@@ -10,6 +10,8 @@ interface Props {
   apiUrl: string;
   fingerprint: string;
   token: string;
+  /** Link secret from the URL fragment (mixed into the key derivation). */
+  secret: string;
   onComplete: () => void;
   onCancel: () => void;
 }
@@ -17,7 +19,7 @@ interface Props {
 type LoginResult = { token?: string; expires_at?: number };
 type Approval = 'idle' | 'pending' | 'approved' | 'denied' | 'expired';
 
-export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCancel }: Props) {
+export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete, onCancel }: Props) {
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -98,10 +100,11 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
     setLoading(true);
     try {
       await fetch(`${apiUrl.replace(/\/+$/, '')}/api/health`, { credentials: 'include' }).catch(() => {});
-      const fetched = await client.fetchKeyTransferEnvelope();
-      const armored = await decryptKeyTransfer(fetched.envelope, pairingCode, fingerprint);
+      const fetched = await client.fetchKeyTransferEnvelope(token);
+      const armored = await decryptKeyTransfer(fetched.envelope, pairingCode, secret, fingerprint);
       const proof = await computePairingProof(
         pairingCode,
+        secret,
         fetched.envelope.salt,
         fetched.challenge,
         fingerprint
