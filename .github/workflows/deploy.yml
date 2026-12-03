@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -42,7 +44,7 @@ jobs:
           FRONTEND_BUILD_TIME: ${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}
 
       - name: Install Wrangler CLI
-        run: npm install -g wrangler
+        run: npm install -g wrangler@4.170.0
 
       - name: Check if Pages project exists
         id: check-project

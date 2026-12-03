@@ -375,10 +375,8 @@ All endpoints require JWT authentication except where noted.
 | GET    | `/api/{fingerprint}/git/status`   | JWT   | Get git sync status                              |
 | GET    | `/api/{fingerprint}/git/config`   | JWT   | Get git configuration                            |
 | POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
-| POST   | `/api/{fingerprint}/git/session`  | JWT   | Set git token for current session                |
-| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (force overwrite)          |
-| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (fresh clone)            |
-| POST   | `/api/{fingerprint}/git/toggle-sync` | JWT | Enable/disable git sync                          |
+| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in request body)    |
+| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in request body)  |
 | GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
 
 ### System

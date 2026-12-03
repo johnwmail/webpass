@@ -117,6 +117,9 @@ TLS termination and forwarding:
 ip4="192.0.2.10"
 
 http protocol "webpassproto" {
+	# Pass the real client address and scheme; replaces any client-sent value.
+	match request header set "X-Forwarded-For" value "$REMOTE_ADDR"
+	match request header set "X-Forwarded-Proto" value "https"
 	tcp { nodelay }
 }
 
@@ -130,7 +133,11 @@ table <webpass> { 127.0.0.1 }
 ```
 
 Enable it with `rcctl enable relayd && rcctl start relayd` (TLS certificates are
-provisioned separately, e.g. with `acme-client`). Session cookies are always
+provisioned separately, e.g. with `acme-client`). Set `TRUSTED_PROXIES=127.0.0.1`
+in `/etc/webpass.env` so WebPass uses the forwarded client address; without it
+every request appears to come from relayd and all clients share one rate-limit
+budget. Block port 8080 from outside with `pf` so clients must go through
+relayd. Session cookies are always
 marked `Secure`, so cookie-based auth requires HTTPS; set `CORS_ORIGINS` in
 `/etc/webpass.env` if needed and restart the service. WebPass does not do its
 own TLS.
