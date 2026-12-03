@@ -35,11 +35,28 @@ const minJWTSecretBytes = 32
 // insecureJWTSecrets are well-known example values that must never be used.
 var insecureJWTSecrets = map[string]bool{
 	"change-me-to-random-32-byte-hex":     true,
+	"change-me-to-a-random-32-byte-hex":   true,
 	"your-random-32-byte-hex-string-here": true,
 	"your-secret-key":                     true,
 	"test":                                true,
 	"secret":                              true,
 	"changeme":                            true,
+}
+
+// insecureJWTSecretMarkers catch edited variants of placeholder values.
+var insecureJWTSecretMarkers = []string{"change-me", "changeme", "your-", "replace-me", "example"}
+
+func isInsecureJWTSecret(raw string) bool {
+	lower := strings.ToLower(raw)
+	if insecureJWTSecrets[lower] {
+		return true
+	}
+	for _, marker := range insecureJWTSecretMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadJWTSecret validates a configured JWT secret, or generates an ephemeral
@@ -59,7 +76,7 @@ func loadJWTSecret(raw string) ([]byte, error) {
 		return nil, fmt.Errorf("JWT_SECRET must be at least %d bytes (got %d); generate one with: openssl rand -hex 32",
 			minJWTSecretBytes, len(raw))
 	}
-	if insecureJWTSecrets[strings.ToLower(raw)] {
+	if isInsecureJWTSecret(raw) {
 		return nil, fmt.Errorf("JWT_SECRET is set to an example/placeholder value; generate one with: openssl rand -hex 32")
 	}
 	return []byte(raw), nil

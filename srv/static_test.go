@@ -13,6 +13,8 @@ func TestStaticFilesDoNotFallbackToIndex(t *testing.T) {
 	staticFS := fstest.MapFS{
 		"index.html":    &fstest.MapFile{Data: []byte(testIndexHTML)},
 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log(1)\n")},
+		"_headers":      &fstest.MapFile{Data: []byte("/*\n  X-Test: 1\n")},
+		".gitkeep":      &fstest.MapFile{},
 	}
 	s := &Server{StaticFS: staticFS, Version: "v0.7.1", Commit: "abc1234", BuildTime: "2026-11-09T00:00:00Z", PGPKeyTimeoutSeconds: 30}
 	ts := httptest.NewServer(s.Handler())
@@ -54,7 +56,7 @@ func TestStaticFilesDoNotFallbackToIndex(t *testing.T) {
 		}
 	})
 
-	for _, path := range []string{"/wp-admin/css", "/assets/missing.js", "/assets", "/assets/", "/index.html/"} {
+	for _, path := range []string{"/wp-admin/css", "/assets/missing.js", "/assets", "/assets/", "/index.html/", "/_headers", "/.gitkeep"} {
 		t.Run("missing "+path, func(t *testing.T) {
 			resp, err := http.Get(ts.URL + path)
 			if err != nil {

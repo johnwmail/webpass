@@ -20,6 +20,8 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
 - **Account management** — Clear local data or permanently delete account with passphrase confirmation
+- **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected
+- **Argon2id key protection (optional)** — stronger at-rest protection for the private key
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
 - **PGP key auto-lock** — Decrypted PGP key auto-locks after 30s of inactivity
 - **Rate limiting** — Sliding window rate limiting on authentication endpoints (5 attempts / 15 min default)
@@ -57,7 +59,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 | Backend  | Go 1.26 + SQLite (pure-Go, no CGO)     |
 | Git      | go-git (pure Go, no Git CLI needed)    |
 | Auth     | bcrypt + JWT (5-min) + TOTP (2FA)      |
-| Testing  | Playwright (81 E2E tests) + Vitest     |
+| Testing  | Playwright (88 E2E tests) + Vitest     |
 | Deploy   | Single binary (embedded SPA) / Docker  |
 
 ## 🚀 Quick Start
@@ -163,29 +165,68 @@ and the server is not involved.
   passphrase. Re-export the private key and update them, or use device transfer.
 - Cancel any active device transfer first.
 - The key is locked after the change; unlock it again with the new passphrase.
+- **Optional Argon2id**: tick *Protect the key with Argon2id* to use the RFC 9580
+  Argon2id string-to-key instead of iterated-and-salted S2K. It is far more
+  expensive to brute-force offline (matters for exported `.asc` backups and
+  your browser's IndexedDB). Trade-off: exported private keys need GnuPG 2.5+
+  (or another RFC 9580 tool) to be imported, and unlocking needs WebAssembly
+  (the CSP allows `'wasm-unsafe-eval'` for this). Untick it and change the
+  passphrase again to go back; entries and the fingerprint never change.
+
+### Entry signing (integrity)
+
+Entries are encrypted to your **public** key, which the server and a Git remote
+also know. Without a signature they could swap an entry for one they crafted
+and WebPass could not tell. With **Settings → Entry Signing → Sign new and
+edited entries**, each saved entry is signed with your private key
+(sign-then-encrypt) and the signature is verified whenever an entry is opened.
+
+- Opt-in and per device; nothing changes until you enable it. Saving an entry
+  then asks for your PGP passphrase when the key is locked.
+- A signature that is present but invalid **blocks** the entry ("Signature check
+  failed…"), whether or not signing is enabled.
+- With signing enabled, entries without a signature (created earlier, imported,
+  or changed outside WebPass) show a warning. **Sign all entries** signs every
+  entry that is not signed yet; entries that fail to decrypt or verify are
+  skipped and listed.
+- Signed entries remain normal OpenPGP messages: `gpg`/`pass` can still decrypt
+  them (and `gpg` will verify the signature).
 
 ### Transfer an account to a new device
 
 1. On the old device open **Settings → Device Transfer**, enter a temporary
    pairing code twice and press **Create 15-minute link**.
 2. On the new device scan the QR code or open the displayed link, log in, and
-   enter the **same pairing code**. The client downloads the ciphertext and
-   verifies the pairing code locally; it then sends a pairing-code proof.
+   enter the **same pairing code**. The client downloads the ciphertext (the
+   link's one-time token is required) and verifies the pairing code locally;
+   it then sends a pairing-code proof.
 3. The old device shows the requesting device's **IP and User-Agent** and only
    enables **Approve** after verifying the proof locally. Press **Approve** (or
    **Deny**).
 4. The encrypted private key is imported. You will be asked for your PGP
    passphrase only when you unlock an entry on the new device.
 
-The pairing code is chosen by you and **never sent to the server**. The client
-encrypts the already passphrase-protected private key with a PBKDF2/AES-GCM
-outer layer, and the server keeps the ciphertext **in memory only** for 15
-minutes (single-use, fingerprint-bound). It is **never written to
-disk**; a server restart invalidates active transfers, so generate a new
-link if that happens. The new device proves it knows the pairing code with an
-HMAC proof; the old device verifies it and decides whether to approve. The
-server never sees the pairing code or the PGP passphrase. Treat the link as
-sensitive: it is single-use and expires after 15 minutes.
+Protocol v2 uses three secrets, none of which the server ever sees:
+
+- the **pairing code** you choose (typed on both devices);
+- a random **link secret** carried in the link's URL fragment (`#/transfer?…&k=…`;
+  browsers never send fragments to servers). It is mixed into the key
+  derivation, so the pairing code cannot be brute-forced offline from the
+  ciphertext the server holds;
+- an **approval secret** that stays in the old device's tab. Only its SHA-256 is
+  uploaded, and approve/deny must present it, so another logged-in session
+  cannot approve a pending request.
+
+The already passphrase-protected private key is wrapped with PBKDF2-SHA256
+(600k) → HKDF-SHA256 into separate AES-256-GCM and HMAC keys. The server keeps
+the ciphertext **in memory only** for 15 minutes (single-use,
+fingerprint-bound); it is **never written to disk** and a server restart
+invalidates active transfers. Treat the link as sensitive: it contains the
+one-time token and the link secret.
+
+> **Compatibility:** v2 is not compatible with v1 links/envelopes. Update both
+> the server and every client (including a Cloudflare Pages frontend), then
+> create a new link.
 
 ##  Deployment
 
@@ -198,7 +239,7 @@ docker build -t webpass:latest .
 # Run container
 docker run -d \
   --name webpass \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v webpass-data:/data \
   -e JWT_SECRET="$(openssl rand -hex 32)" \
   --read-only \
@@ -216,6 +257,20 @@ cp .env.example .env
 # Start
 docker compose up -d
 ```
+
+The compose file publishes the port on **127.0.0.1 only**: put a TLS reverse
+proxy in front of it and set `TRUSTED_PROXIES` to the proxy's address. For a
+quick LAN test set `BIND_ADDRESS=0.0.0.0` (and optionally `HOST_PORT`) in `.env`
+— the app itself speaks plain HTTP, so do not expose it that way on the
+internet.
+
+### Cloudflare Pages (frontend only)
+
+`frontend/public/_headers` is copied into the build and gives a Pages
+deployment the same CSP and security headers as the Go server (the only
+difference is `connect-src`, which allows `https:` because the server URL is
+chosen at runtime). Build with `npm run build` (never with `VITE_E2E`, see
+Testing).
 
 ### OpenBSD
 
@@ -242,6 +297,30 @@ never remove or rename. Upgrading from older versions (e.g. `v0.4.6`) to latest 
 binary will fail to scan rows if new columns were added. To downgrade, restore both
 the binary and the database from backup.
 
+### Upgrading from v0.10.x
+
+Server and frontend are upgraded together (the embedded SPA always matches the
+binary; keep a separate Cloudflare Pages frontend on the same release). Data,
+accounts, entries, passwords, 2FA and Git sync configuration are untouched, and
+there is no new database migration. Things to check:
+
+| Change | Who is affected | What to do |
+| ------ | --------------- | ---------- |
+| Device transfer protocol v2 | Active transfers / old links | Create a new link; v1 links are rejected (they only live 15 minutes anyway) |
+| `X-Forwarded-Proto` only trusted from `TRUSTED_PROXIES` | `REQUIRE_HTTPS` or cookie-auth behind a proxy **without** `TRUSTED_PROXIES` | Set `TRUSTED_PROXIES` to the proxy address (a startup warning tells you) |
+| `docker-compose.yml` binds `127.0.0.1` | Direct LAN access to the published port | Use a reverse proxy, or set `BIND_ADDRESS=0.0.0.0` |
+| Git clones are shallow and size-limited | Remotes larger than 512 MiB | Raise `GIT_MAX_REPO_MB` |
+| Push/pull budget (20 / 10 min / account) | Scripted sync | Raise `GIT_SYNC_RATE_LIMIT` |
+| Audit log pruning (90 days / 5000 rows per account) | Anyone keeping older audit rows | Raise `AUDIT_RETENTION_DAYS` / `AUDIT_MAX_ROWS_PER_ACCOUNT` |
+| Registration code lock-out | Many failed guesses (30/hour, all clients) | Wait, or raise `REGISTRATION_MAX_FAILURES` |
+| Entry signing, Argon2id | Nobody unless enabled | Opt-in under Settings |
+
+Rollback to v0.10.x needs no database restore for this release, but v2
+transfers and signed entries created meanwhile are not understood by the old
+client (signed entries still decrypt with it; the signature is just ignored).
+A key switched to Argon2id cannot be unlocked by the old client (its CSP blocks
+WebAssembly): switch it back to iterated S2K before rolling back.
+
 ### Security Hardening
 
 The container runs with:
@@ -264,7 +343,7 @@ cd frontend && npm test
 
 ### E2E Tests (Playwright)
 
-81 browser-based integration tests across 5 phases:
+88 browser-based integration tests across 5 phases:
 
 ```bash
 # Run comprehensive test suite
@@ -285,10 +364,19 @@ npx playwright show-report
 
 **Test Coverage:**
 - Phase 1: Rate limit tests (3 tests)
-- Phase 2: All tests in Protected mode (62 tests)
+- Phase 2: All other tests in Protected mode (69 tests)
 - Phase 3: Registration tests in Open mode (6 tests)
 - Phase 4: Registration tests in Protected mode (8 tests)
 - Phase 5: Registration tests in Disabled mode (2 tests)
+
+### Test builds vs production builds
+
+A few specs reach into the app through `window.__webpass`. That hook only
+exists in builds made with `VITE_E2E=true`, which `playwright-e2e-test.sh` and
+the *Integration Tests* workflow set. Release, Docker and Cloudflare Pages
+builds never set it, and CI fails if `__webpass` appears in the production
+bundle. When running `npx playwright test` by hand, build first with
+`cd frontend && VITE_E2E=true npm run build`.
 
 ### Git Sync Test Configuration
 
@@ -328,11 +416,11 @@ All endpoints require JWT authentication except where noted.
 
 | Method | Path                                        | Auth | Description                                      |
 | ------ | ------------------------------------------- | ---- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/key-transfer`           | JWT  | Create a 15-minute, single-use key transfer      |
-| GET    | `/api/{fingerprint}/key-transfer/envelope`  | JWT  | Fetch ciphertext to verify the pairing code      |
+| POST   | `/api/{fingerprint}/key-transfer`           | JWT  | Create a 15-minute transfer (`envelope`, `approval_hash`) |
+| POST   | `/api/{fingerprint}/key-transfer/envelope`  | JWT  | Fetch ciphertext (body: one-time link `token`)   |
 | POST   | `/api/{fingerprint}/key-transfer/request`   | JWT  | Send the pairing-code proof and request approval |
-| POST   | `/api/{fingerprint}/key-transfer/approve`   | JWT  | Approve the requesting device                    |
-| POST   | `/api/{fingerprint}/key-transfer/deny`      | JWT  | Deny the requesting device                       |
+| POST   | `/api/{fingerprint}/key-transfer/approve`   | JWT  | Approve the requesting device (`approval_secret`) |
+| POST   | `/api/{fingerprint}/key-transfer/deny`      | JWT  | Deny the requesting device (`approval_secret`)   |
 | POST   | `/api/{fingerprint}/key-transfer/redeem`    | JWT  | Redeem after approval (single-use)               |
 | DELETE | `/api/{fingerprint}/key-transfer`           | JWT  | Revoke the active transfer                       |
 | GET    | `/api/{fingerprint}/key-transfer/status`    | JWT  | Status, requesting IP/User-Agent and proof       |
@@ -375,10 +463,8 @@ All endpoints require JWT authentication except where noted.
 | GET    | `/api/{fingerprint}/git/status`   | JWT   | Get git sync status                              |
 | GET    | `/api/{fingerprint}/git/config`   | JWT   | Get git configuration                            |
 | POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
-| POST   | `/api/{fingerprint}/git/session`  | JWT   | Set git token for current session                |
-| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (force overwrite)          |
-| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (fresh clone)            |
-| POST   | `/api/{fingerprint}/git/toggle-sync` | JWT | Enable/disable git sync                          |
+| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in request body)    |
+| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in request body)  |
 | GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
 
 ### System
@@ -403,8 +489,13 @@ All endpoints require JWT authentication except where noted.
 - **2FA recovery codes** — 10 one-time codes generated when 2FA is enabled; hashes stored, reusable codes consumed atomically
 - **Passkeys / WebAuthn** — Face ID, Touch ID and security keys as a second factor; password is still required first, TOTP and recovery codes remain as fallback
 - **PGP passphrase rotation** — client-side re-wrap of the same key; fingerprint/entries/server unchanged; other devices and exported backups must be updated
-- **Encrypted device transfer** — temporary pairing code (client-side only) wraps the passphrase-protected key; the ciphertext is held **in server memory only** for 15 minutes (never written to disk); single-use link/QR; the target device proves the code with an HMAC proof; the source device verifies it and shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code or PGP passphrase
-- **TOTP secrets encrypted at rest** — AES-256-GCM via `DATA_ENCRYPTION_KEY` (or an auto-generated key file), with replay protection
+- **Encrypted device transfer (v2)** — pairing code + random link secret (URL fragment) derive the keys client-side (PBKDF2 → HKDF); the ciphertext is held **in server memory only** for 15 minutes (never written to disk) and is only released to the holder of the one-time link token; single-use link/QR; the target device proves the code with an HMAC proof; approve/deny need a secret only the source device holds; the source device shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code, link secret or PGP passphrase
+- **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry
+- **Trusted proxy model** — `X-Forwarded-For`/`X-Real-IP` and `X-Forwarded-Proto` are honoured only from `TRUSTED_PROXIES`; `REQUIRE_HTTPS` without it logs a warning
+- **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)
+- **Registration code lock-out** — a global failed-guess budget (`REGISTRATION_MAX_FAILURES`/hour) stops distributed enumeration of the 6-digit code
+- **No test hooks in production** — `window.__webpass` only exists in `VITE_E2E` builds; CI fails if it appears in the production bundle
+- **TOTP secrets encrypted at rest** — AES-256-GCM via `DATA_ENCRYPTION_KEY` (or an auto-generated key file), with atomic replay protection and a 16-byte minimum secret
 - **Password policy** — minimum 12 characters, max 72 bytes (bcrypt limit), enforced server-side
 - **Local key derivation** — PBKDF2-HMAC-SHA256 with 600k iterations; legacy 100k records are transparently upgraded on login
 - **Security headers** — HSTS on HTTPS, `Cache-Control: no-store` for API responses, COOP/CORP, strict CSP
@@ -440,10 +531,14 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `DB_PATH`      | No       | Path to SQLite database (default: `/data/db/db.sqlite3`) |
 | `STATIC_DIR`   | No       | Serve frontend from this dir instead of embedded assets (dev only) |
 | `CORS_ORIGINS` | No       | Comma-separated allowed origins (unset = same-origin only) |
-| `TRUSTED_PROXIES` | No    | Proxy IPs/CIDRs allowed to supply `X-Forwarded-For` |
+| `TRUSTED_PROXIES` | No    | Proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto` |
 | `MAX_REQUEST_BODY_BYTES` | No | Max request body size (default: 8 MiB) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | No | Allow git sync to private/LAN remotes (default: false) |
 | `GIT_ALLOWED_HOSTS` | No | Comma-separated git host allowlist (subdomains included) |
+| `GIT_MAX_REPO_MB` | No | Max size of a cloned remote in MiB (default: 512, range 16-8192; clones are also capped at 100,000 files) |
+| `GIT_SYNC_RATE_LIMIT` | No | Push/pull operations per account per 10 minutes (default: 20, range 1-1000) |
+| `AUDIT_RETENTION_DAYS` | No | Keep audit rows this long (default: 90, range 1-3650) |
+| `AUDIT_MAX_ROWS_PER_ACCOUNT` | No | Newest audit rows kept per account (default: 5000, range 100-1000000) |
 | `REQUIRE_HTTPS` | No | Reject plain-HTTP API calls and redirect pages to HTTPS (localhost exempt) |
 | `OPENBSD_PLEDGE_PROMISES` | No | OpenBSD only: override pledge promises (default `stdio rpath wpath cpath inet dns unix flock fattr`) |
 | `OPENBSD_UNVEIL_EXTRA_PATHS` | No | OpenBSD only: extra unveil paths (`path[:rwc]`, comma-separated) |
@@ -471,6 +566,7 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `REGISTRATION_TOTP_PERIOD` | `3600` | Code validity period in seconds (15-86400) |
 | `REGISTRATION_TOTP_ALGO` | `SHA1` | Hash algorithm (SHA1/SHA256/SHA512) |
 | `REGISTRATION_CODE_FILE` | `/data/registration_code.txt` | Path to write current code |
+| `REGISTRATION_MAX_FAILURES` | `30` | Failed code guesses allowed per hour across all clients before registration answers 429 (1-1000) |
 
 **Registration Modes:**
 
@@ -488,6 +584,7 @@ One-way overwrite sync with fresh clone/export:
 - **Push**: Local → Remote (export local DB, force-push to remote)
 - **No merge conflicts** — Last write wins
 - **Fresh operations** — Local git repo is temporary, cleaned before/after each operation
+- **Bounded** — clones are shallow (`depth 1`, single branch, no tags), cancelled once they exceed `GIT_MAX_REPO_MB` / 100,000 files, and push/pull share a per-account budget (`GIT_SYNC_RATE_LIMIT`); the remote's history is still extended, never rewritten, by a push
 - **Per-user configuration** — Each user has their own repo URL
 - **Two authentication methods**:
   - **HTTPS** — PGP-encrypted Personal Access Token

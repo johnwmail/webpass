@@ -305,8 +305,6 @@ export function GitSync({ onClose, onSuccess }: Props) {
         }
       }
 
-      // Set session token
-      await session.api.setGitSession(token);
       pendingTokenRef.current = token;
 
       // Push
@@ -398,7 +396,6 @@ export function GitSync({ onClose, onSuccess }: Props) {
         }
       }
 
-      await session.api.setGitSession(token);
       pendingTokenRef.current = token;
 
       const result = await session.api.gitPull(token);

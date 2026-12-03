@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { decryptPrivateKey, decryptBinary, encryptBinary, WrongKeyError } from '../lib/crypto';
+import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, WrongKeyError, type PrivateKey } from '../lib/crypto';
 import { parseOTPURI, getTOTPErrorHint, splitEntryContent, buildEntryContent } from '../lib/otp';
 import { PassphrasePrompt } from './PassphrasePrompt';
 import { ReencryptDialog } from './ReencryptDialog';
@@ -24,6 +24,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
   const [notes, setNotes] = useState('');
   const [showGenerator, setShowGenerator] = useState(false);
   const [showPassphrasePrompt, setShowPassphrasePrompt] = useState(false);
+  const [showSignPrompt, setShowSignPrompt] = useState(false);
   const [showReencryptDialog, setShowReencryptDialog] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -58,7 +59,11 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       }
 
       const encrypted = await session.api.getEntry(editPath!);
-      const decrypted = await decryptBinary(encrypted, privateKey);
+      const account = await getAccount(fp);
+      if (!account) throw new Error('Account not found');
+      // A present-but-invalid signature blocks editing; unsigned is fine here
+      // (saving re-signs the entry when signing is enabled).
+      const { text: decrypted } = await decryptBinaryVerified(encrypted, privateKey, account.publicKey);
       const parsed = splitEntryContent(decrypted);
       setPassword(parsed.password);
       setOtpUri(parsed.otpUri);
@@ -89,7 +94,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
     }
   }, [editPath, handleDecryptForEdit]);
 
-  const handleSave = async () => {
+  const handleSave = async (passphrase?: string) => {
     setSaving(true);
     setError('');
     try {
@@ -109,7 +114,23 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       // server never sees the TOTP secret.
       const content = buildEntryContent(password, notes, trimmedOtpUri);
 
-      const encrypted = await encryptBinary(content, account.publicKey);
+      // With entry signing enabled the PGP key is needed to sign the entry;
+      // ask for the passphrase if the key is locked.
+      let signingKey: PrivateKey | undefined;
+      if (account.signEntries) {
+        signingKey = session.getCachedPrivateKey() ?? undefined;
+        if (!signingKey) {
+          if (!passphrase) {
+            setShowSignPrompt(true);
+            setSaving(false);
+            return;
+          }
+          signingKey = await decryptPrivateKey(account.privateKey, passphrase);
+          session.setCachedPrivateKey(signingKey);
+        }
+      }
+
+      const encrypted = await encryptBinary(content, account.publicKey, signingKey);
       const fullPath = folder ? `${folder.replace(/\/+$/, '')}/${name}` : name;
 
       if (editPath && editPath !== fullPath) {
@@ -146,6 +167,18 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
           message="Enter passphrase to decrypt entry for editing."
           onSubmit={handleDecryptForEdit}
           onCancel={() => setShowPassphrasePrompt(false)}
+        />
+      )}
+
+      {showSignPrompt && (
+        <PassphrasePrompt
+          title="Sign entry"
+          message="Entry signing is on. Enter your PGP passphrase to sign this entry."
+          onSubmit={(p) => {
+            setShowSignPrompt(false);
+            void handleSave(p);
+          }}
+          onCancel={() => setShowSignPrompt(false)}
         />
       )}
 

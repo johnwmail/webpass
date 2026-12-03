@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,10 +28,31 @@ func TestLoadJWTSecret(t *testing.T) {
 	t.Run("placeholder is rejected", func(t *testing.T) {
 		for _, v := range []string{
 			"change-me-to-random-32-byte-hex",
+			"change-me-to-a-random-32-byte-hex",
 			"your-random-32-byte-hex-string-here",
+			"CHANGE-ME-please-use-a-real-secret-value",
+			"replace-me-with-openssl-rand-hex-32-output",
 		} {
 			if _, err := loadJWTSecret(v); err == nil {
 				t.Fatalf("expected placeholder %q to be rejected", v)
+			}
+		}
+	})
+
+	t.Run("shipped example env files are rejected", func(t *testing.T) {
+		for _, file := range []string{"../../.env.example", "../../openbsd/webpass.env.example"} {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatalf("read %s: %v", file, err)
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				value, ok := strings.CutPrefix(strings.TrimSpace(line), "JWT_SECRET=")
+				if !ok || value == "" {
+					continue
+				}
+				if _, err := loadJWTSecret(value); err == nil {
+					t.Errorf("%s: example JWT_SECRET %q must be rejected", file, value)
+				}
 			}
 		}
 	})

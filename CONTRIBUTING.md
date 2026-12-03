@@ -64,12 +64,12 @@ Feature suggestions are welcome! Please provide:
 - Include tests for new functionality
 - Update documentation if needed
 - Keep changes focused and atomic
-- Ensure CI passes (all 26 E2E tests must pass)
+- Ensure CI passes (all E2E tests must pass)
 
 **Testing Requirements:**
 - Backend: `go test ./...` must pass
 - Frontend unit: `npm test` must pass
-- E2E tests: `./frontend/playwright-e2e-test.sh` must pass (26 tests)
+- E2E tests: `./frontend/playwright-e2e-test.sh` must pass
 - Linters: `golangci-lint run` and `npm run lint` must pass
 - Type check: `npm run typecheck` must pass
 
@@ -127,7 +127,9 @@ npm run typecheck
 # Run all E2E tests
 ./frontend/playwright-e2e-test.sh
 
-# Or use npx directly
+# Or use npx directly (build the E2E flavour first: a few specs need
+# window.__webpass, which only exists when VITE_E2E=true)
+VITE_E2E=true npm run build
 npx playwright test
 
 # Run specific tests
@@ -145,9 +147,9 @@ npx playwright show-report
 ```
 
 **Note:** The E2E test script (`playwright-e2e-test.sh`) automatically:
-- Builds the frontend
+- Builds the frontend (E2E flavour, `VITE_E2E=true`)
 - Starts the backend server
-- Runs all 26 tests
+- Runs all tests
 - Cleans up on exit
 
 ### Database

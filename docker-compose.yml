@@ -47,8 +47,11 @@ services:
       - REGISTRATION_CODE_FILE=/data/registration_code.txt
     container_name: webpass
     restart: unless-stopped
+    # Published on loopback only by default: put a TLS reverse proxy in front
+    # (and set TRUSTED_PROXIES). To expose the port directly (LAN testing),
+    # set BIND_ADDRESS=0.0.0.0 in .env - the app itself speaks plain HTTP.
     ports:
-      - "8080:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8080}:8080"
     volumes:
       - webpass-data:/data
     read_only: true

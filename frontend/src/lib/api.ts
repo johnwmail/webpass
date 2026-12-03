@@ -402,12 +402,12 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/key-transfer — create a short-lived key transfer */
-  async createKeyTransfer(envelope: KeyTransferEnvelope): Promise<{ token: string; challenge: string; expires_at: string }> {
+  async createKeyTransfer(envelope: KeyTransferEnvelope, approvalHash: string): Promise<{ token: string; challenge: string; expires_at: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
-      body: JSON.stringify(envelope),
+      body: JSON.stringify({ envelope, approval_hash: approvalHash }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Key transfer failed (${res.status})` }));
@@ -416,11 +416,13 @@ export class ApiClient {
     return res.json();
   }
 
-  /** GET /api/:fp/key-transfer/envelope — fetch ciphertext to verify the pairing code */
-  async fetchKeyTransferEnvelope(): Promise<{ envelope: KeyTransferEnvelope; challenge: string }> {
+  /** POST /api/:fp/key-transfer/envelope — fetch ciphertext (needs the link token) to verify the pairing code */
+  async fetchKeyTransferEnvelope(token: string): Promise<{ envelope: KeyTransferEnvelope; challenge: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/envelope`), {
+      method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ token }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Key transfer fetch failed (${res.status})` }));
@@ -444,12 +446,13 @@ export class ApiClient {
     return res.json();
   }
 
-  /** POST /api/:fp/key-transfer/approve — source device approval */
-  async approveKeyTransfer(): Promise<{ status: string }> {
+  /** POST /api/:fp/key-transfer/approve — source device approval (needs the approval secret) */
+  async approveKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/approve`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ approval_secret: approvalSecret }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Approve failed (${res.status})` }));
@@ -459,11 +462,12 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/key-transfer/deny — source device rejection */
-  async denyKeyTransfer(): Promise<{ status: string }> {
+  async denyKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/deny`), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include',
+      body: JSON.stringify({ approval_secret: approvalSecret }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Deny failed (${res.status})` }));
@@ -548,10 +552,16 @@ export class ApiClient {
     return data.entries || [];
   }
 
+  /** Encode each segment so names containing '#', '?' or '%' stay in the path. */
+  private entryURL(path: string): string {
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    return this.url(`/api/${this.fingerprint}/entries/${encoded}`);
+  }
+
   /** GET /api/:fp/entries/:path — returns raw binary blob */
   async getEntry(path: string): Promise<Uint8Array> {
     const res = await fetch(
-      this.url(`/api/${this.fingerprint}/entries/${path}`),
+      this.entryURL(path),
       {
         headers: this.headers(),
         credentials: 'include',
@@ -565,7 +575,7 @@ export class ApiClient {
   /** PUT /api/:fp/entries/:path */
   async putEntry(path: string, content: Uint8Array): Promise<void> {
     const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/entries/${path}`),
+      this.entryURL(path),
       {
         method: 'PUT',
         headers: {
@@ -582,7 +592,7 @@ export class ApiClient {
   /** DELETE /api/:fp/entries/:path */
   async deleteEntry(path: string): Promise<void> {
     const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/entries/${path}`),
+      this.entryURL(path),
       {
         method: 'DELETE',
         headers: this.headers(),
@@ -793,26 +803,8 @@ export class ApiClient {
     return res.json();
   }
 
-  /** POST /api/:fp/git/session — set git token for this session */
-  async setGitSession(token: string): Promise<{ status: string }> {
-    const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/git/session`),
-      {
-        method: 'POST',
-        headers: this.headers(),
-        credentials: 'include',
-        body: JSON.stringify({ token }),
-      }
-    );
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Request failed' }));
-      throw new Error(err.error || `Git session failed (${res.status})`);
-    }
-    return res.json();
-  }
-
   /** POST /api/:fp/git/push */
-  async gitPush(token?: string): Promise<{
+  async gitPush(token: string): Promise<{
     status: string;
     operation: string;
     message: string;
@@ -844,7 +836,7 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/git/pull */
-  async gitPull(token?: string): Promise<{
+  async gitPull(token: string): Promise<{
     status: string;
     operation: string;
     entries_changed?: number;
@@ -873,23 +865,6 @@ export class ApiClient {
       throw new Error(data.error || `Git pull failed (${res.status})`);
     }
     return data;
-  }
-
-  /** POST /api/:fp/git/toggle-sync — deprecated */
-  async toggleGitSync(): Promise<{ status: string }> {
-    const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/git/toggle-sync`),
-      {
-        method: 'POST',
-        headers: this.headers(),
-        credentials: 'include',
-      }
-    );
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Request failed' }));
-      throw new Error(err.error || `Toggle sync failed (${res.status})`);
-    }
-    return res.json();
   }
 
   /** GET /api/:fp/git/log */

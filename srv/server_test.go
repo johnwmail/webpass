@@ -880,15 +880,16 @@ func TestDeleteAccount(t *testing.T) {
 	resp = doReq(t, ts, "POST", "/api/del1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusUnauthorized)
 
-	// Verify entries are deleted (should return empty list)
+	// The old token must stop working once the account is gone
 	resp = doReq(t, ts, "GET", "/api/del1/entries", "", token)
-	expectStatus(t, resp, http.StatusOK) // Token still valid, but entries are gone
-	var listResp struct {
-		Entries []struct{ Path string } `json:"entries"`
+	expectStatus(t, resp, http.StatusUnauthorized)
+
+	paths, err := s.Q.ListEntries(context.Background(), "del1")
+	if err != nil {
+		t.Fatalf("list entries: %v", err)
 	}
-	decodeJSON(t, resp, &listResp)
-	if len(listResp.Entries) != 0 {
-		t.Fatalf("expected 0 entries after delete, got %d", len(listResp.Entries))
+	if len(paths) != 0 {
+		t.Fatalf("expected 0 entries after delete, got %d", len(paths))
 	}
 }
 
@@ -2123,37 +2124,37 @@ func TestCookieAuth_CSRFNotBypassedByBearerHeader(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-func TestLogout_ClearsGitSessionToken(t *testing.T) {
+func TestGitCredentialsAreNotCached(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"logoutgit1"}`, "")
+	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"nogitcache1"}`, "")
 	expectStatus(t, resp, http.StatusCreated)
 	_ = resp.Body.Close()
 
-	resp = doReq(t, ts, "POST", "/api/logoutgit1/login", `{"password":"password1234"}`, "")
+	resp = doReq(t, ts, "POST", "/api/nogitcache1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
 	var lr map[string]string
 	decodeJSON(t, resp, &lr)
 	token := lr["token"]
 
-	s.GitService.SetSessionToken("logoutgit1", "plaintext-pat")
-	if _, ok := s.GitService.getSessionToken("logoutgit1"); !ok {
-		t.Fatal("expected cached git token before logout")
-	}
-
-	resp = doReq(t, ts, "POST", "/api/logout", "", token)
-	expectStatus(t, resp, http.StatusOK)
+	// The old session-cache endpoint no longer exists.
+	resp = doReq(t, ts, "POST", "/api/nogitcache1/git/session", `{"token":"plaintext-pat"}`, token)
+	expectStatus(t, resp, http.StatusNotFound)
 	_ = resp.Body.Close()
 
-	if _, ok := s.GitService.getSessionToken("logoutgit1"); ok {
-		t.Fatal("cached git token should be cleared on logout")
+	// Push/pull require the credential in the request itself.
+	for _, op := range []string{"push", "pull"} {
+		resp = doReq(t, ts, "POST", "/api/nogitcache1/git/"+op, `{}`, token)
+		expectStatus(t, resp, http.StatusBadRequest)
+		_ = resp.Body.Close()
 	}
 }
 
 func TestCookieAuth_SecureDetectedFromForwardedProto(t *testing.T) {
 	t.Setenv("COOKIE_AUTH_ENABLED", "true")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
@@ -2389,6 +2390,7 @@ func TestSecurityHeaders(t *testing.T) {
 }
 
 func TestHSTSOnlyOverHTTPS(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -2408,6 +2410,7 @@ func TestHSTSOnlyOverHTTPS(t *testing.T) {
 
 func TestRequireHTTPS(t *testing.T) {
 	t.Setenv("REQUIRE_HTTPS", "true")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -2428,7 +2431,7 @@ func TestRequireHTTPS(t *testing.T) {
 		t.Fatalf("expected 403 for plain HTTP API, got %d", resp.StatusCode)
 	}
 
-	// A proxy signalling HTTPS is accepted.
+	// A trusted proxy signalling HTTPS is accepted.
 	req, _ = http.NewRequest("GET", ts.URL+"/api/health", nil)
 	req.Host = "example.com"
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -2677,5 +2680,30 @@ func TestRecoveryCodesPurgedOnAccountDelete(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("expected recovery codes to be purged, found %d", count)
+	}
+}
+
+// X-Forwarded-Proto from a peer that is not a trusted proxy must be ignored,
+// otherwise any client could bypass REQUIRE_HTTPS or trigger HSTS.
+func TestForwardedProtoIgnoredFromUntrustedPeer(t *testing.T) {
+	t.Setenv("REQUIRE_HTTPS", "true")
+	t.Setenv("TRUSTED_PROXIES", "203.0.113.9") // not the test client (127.0.0.1)
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
+	req.Host = "example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for spoofed X-Forwarded-Proto, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("spoofed header must not enable HSTS, got %q", got)
 	}
 }

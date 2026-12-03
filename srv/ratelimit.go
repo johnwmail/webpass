@@ -48,8 +48,12 @@ func NewRateLimiter() *RateLimiter {
 		}
 	}
 
-	window := time.Duration(windowMin) * time.Minute
+	return newRateLimiter(limit, time.Duration(windowMin)*time.Minute)
+}
 
+// newRateLimiter creates a limiter with an explicit budget, independent of the
+// RATE_LIMIT_* environment variables.
+func newRateLimiter(limit int, window time.Duration) *RateLimiter {
 	rl := &RateLimiter{
 		requests: make(map[string][]time.Time),
 		limit:    limit,

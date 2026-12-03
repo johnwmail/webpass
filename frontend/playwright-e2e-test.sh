@@ -128,8 +128,8 @@ cd "$FRONTEND_DIR"
 npm ci
 
 # Build frontend
-log_info "Building frontend..."
-npm run build
+log_info "Building frontend (E2E flavour: exposes window.__webpass)..."
+VITE_E2E=true npm run build
 
 # Return to root directory
 cd "$ROOT_DIR"

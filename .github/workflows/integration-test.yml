@@ -51,8 +51,10 @@ jobs:
       - name: Install frontend dependencies
         run: cd frontend && npm ci
 
-      - name: Build frontend
-        run: cd frontend && npm run build
+      # VITE_E2E exposes window.__webpass for a few specs; production builds
+      # (release, Docker, Cloudflare Pages) never set it.
+      - name: Build frontend (E2E flavour)
+        run: cd frontend && VITE_E2E=true npm run build
 
       # Hermetic Git remote for git-sync E2E tests. go-git supports the
       # file:// transport, so no external Gitea/GitHub server or PAT is

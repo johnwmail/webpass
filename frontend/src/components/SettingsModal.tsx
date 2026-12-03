@@ -1,12 +1,13 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, deleteAccount as deleteAccountFromDB, saveAccount, aesDecryptWithFallback, aesEncrypt } from '../lib/storage';
-import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase } from '../lib/crypto';
+import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, getKeyProtection, type KeyProtection } from '../lib/crypto';
 import { startRegistration } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
 import { GitSync } from './GitSync';
 import { ImportDialog } from './ImportDialog';
 import { KeyTransferModal } from './KeyTransferModal';
+import { SigningSettings } from './SigningSettings';
 import { VERSION as FRONTEND_VERSION, COMMIT as FRONTEND_COMMIT, BUILD_TIME as FRONTEND_BUILD_TIME } from '../lib/version';
 
 interface Props {
@@ -95,6 +96,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   // PGP passphrase change state
   const [showPgpPassphraseChange, setShowPgpPassphraseChange] = useState(false);
+  const [useArgon2, setUseArgon2] = useState(false);
+  const [keyProtection, setKeyProtection] = useState<KeyProtection | null>(null);
   const [currentPgpPassphrase, setCurrentPgpPassphrase] = useState('');
   const [newPgpPassphrase, setNewPgpPassphrase] = useState('');
   const [confirmPgpPassphrase, setConfirmPgpPassphrase] = useState('');
@@ -358,6 +361,20 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setPasskeyLoading(false);
   };
 
+  useEffect(() => {
+    const fp = session.fingerprint;
+    if (!fp) return;
+    getAccount(fp)
+      .then((a) => (a ? getKeyProtection(a.privateKey) : null))
+      .then((p) => {
+        if (p) {
+          setKeyProtection(p);
+          setUseArgon2(p === 'argon2');
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const handleChangePgpPassphrase = async () => {
     setPgpPassphraseError('');
     if (!currentPgpPassphrase || !newPgpPassphrase || !confirmPgpPassphrase) {
@@ -384,7 +401,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       const newKey = await changePrivateKeyPassphrase(
         account.privateKey,
         currentPgpPassphrase,
-        newPgpPassphrase
+        newPgpPassphrase,
+        { argon2: useArgon2 }
       );
       await saveAccount({ ...account, privateKey: newKey });
       session.clearPrivateKey();
@@ -392,6 +410,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setCurrentPgpPassphrase('');
       setNewPgpPassphrase('');
       setConfirmPgpPassphrase('');
+      setKeyProtection(useArgon2 ? 'argon2' : 'iterated');
       setSuccess('PGP passphrase changed. Other devices and exported backups still use the old passphrase — re-export and update them.');
       setTimeout(() => setSuccess(''), 8000);
     } catch (e: any) {
@@ -460,7 +479,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
       // Close settings modal after a short delay to show success message
       setTimeout(() => {
-        session.clear();
         onLock();
       }, 1500);
     } catch (e: any) {
@@ -491,7 +509,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setShowDeletePrompt(null);
       setDeletePassphrase(''); setDeletePassword('');
       setTimeout(() => setSuccess(''), 3000);
-      session.clear();
       onLock();
     } catch (e: any) {
       setError(e.message || 'Delete failed');
@@ -525,7 +542,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setShowDeletePrompt(null);
       setDeletePassphrase(''); setDeletePassword('');
       setTimeout(() => setSuccess(''), 5000);
-      session.clear();
       onLock();
     } catch (e: any) {
       setError(e.message || 'Delete failed');
@@ -533,9 +549,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setDeleteLoading(false);
   };
 
-  // Logout (clear session without deleting account)
+  // Logout (onLock revokes the server session, then clears local state)
   const handleLogout = () => {
-    session.clear();
     onLock();
   };
 
@@ -752,6 +767,20 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   backups still use the old passphrase — re-export and update them.
                   Cancel any active device transfer first.
                 </p>
+                <label style="display: flex; gap: 8px; align-items: flex-start; font-size: 12px;">
+                  <input
+                    type="checkbox"
+                    data-testid="argon2-toggle"
+                    checked={useArgon2}
+                    onChange={(e) => setUseArgon2((e.target as HTMLInputElement).checked)}
+                    disabled={pgpPassphraseLoading}
+                  />
+                  <span>
+                    Protect the key with Argon2id (much harder to brute-force offline). Exported
+                    private keys then need GnuPG 2.5+ or another RFC 9580 tool.
+                    {keyProtection && ` Current: ${keyProtection === 'argon2' ? 'Argon2id' : 'iterated S2K'}.`}
+                  </span>
+                </label>
                 <div class="field">
                   <label class="label">Current PGP Passphrase</label>
                   <input
@@ -823,6 +852,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
               </div>
             )}
           </div>
+
+          <SigningSettings />
 
           {/* Device transfer */}
           <div class="settings-section">

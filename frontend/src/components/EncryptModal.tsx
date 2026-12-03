@@ -4,6 +4,7 @@ import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
 import { Lock, Unlock, Copy, Check, Shield, User } from 'lucide-preact';
 import { useKeyLock } from '../hooks/useKeyLock';
+import { copySecret } from '../hooks/useClipboard';
 interface Props {
   onClose: () => void;
 }
@@ -78,9 +79,13 @@ export function EncryptModal({ onClose }: Props) {
     setDecrypting(false);
   };
 
-  const copyOutput = async (text: string) => {
+  const copyOutput = async (text: string, secret: boolean) => {
     try {
-      await navigator.clipboard.writeText(text);
+      if (secret) {
+        if (!(await copySecret(text, 45000))) return;
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch { /* ignore */ }
@@ -184,7 +189,7 @@ export function EncryptModal({ onClose }: Props) {
                     readOnly
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '10px' }}>
-                    <button class="btn btn-sm" onClick={() => copyOutput(encryptedOutput)}>
+                    <button class="btn btn-sm" onClick={() => copyOutput(encryptedOutput, false)}>
                       {copied ? <><Check size={14} style={{ marginRight: '6px', color: 'var(--success)' }} /> Copied</> : <><Copy size={14} style={{ marginRight: '6px' }} /> Copy</>}
                     </button>
                   </div>
@@ -247,7 +252,7 @@ export function EncryptModal({ onClose }: Props) {
                     readOnly
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '10px' }}>
-                    <button class="btn btn-sm" onClick={() => copyOutput(decryptedOutput)}>
+                    <button class="btn btn-sm" onClick={() => copyOutput(decryptedOutput, true)}>
                       {copied ? <><Check size={14} style={{ marginRight: '6px', color: 'var(--success)' }} /> Copied</> : <><Copy size={14} style={{ marginRight: '6px' }} /> Copy</>}
                     </button>
                   </div>

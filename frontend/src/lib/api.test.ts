@@ -83,6 +83,12 @@ describe('ApiClient', () => {
       const url = (clientNoApi as any).url('/api');
       expect(url).toBe('http://localhost:8080/api');
     });
+
+    it('should encode entry path segments but keep folder separators', () => {
+      client.fingerprint = 'fp';
+      const url = (client as any).entryURL('Bank/a#b?c%d e');
+      expect(url).toBe('http://localhost:8080/api/fp/entries/Bank/a%23b%3Fc%25d%20e');
+    });
   });
 
   describe('public API methods exist', () => {

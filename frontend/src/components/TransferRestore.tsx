@@ -10,6 +10,8 @@ interface Props {
   apiUrl: string;
   fingerprint: string;
   token: string;
+  /** Link secret from the URL fragment (mixed into the key derivation). */
+  secret: string;
   onComplete: () => void;
   onCancel: () => void;
 }
@@ -17,7 +19,7 @@ interface Props {
 type LoginResult = { token?: string; expires_at?: number };
 type Approval = 'idle' | 'pending' | 'approved' | 'denied' | 'expired';
 
-export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCancel }: Props) {
+export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete, onCancel }: Props) {
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
@@ -33,6 +35,11 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const restoringRef = useRef(false);
+  // The link decides where the login password is sent, so a server on another
+  // origin must be confirmed explicitly.
+  const serverUrl = new URL(apiUrl);
+  const crossOrigin = serverUrl.origin !== window.location.origin;
+  const [serverConfirmed, setServerConfirmed] = useState(!crossOrigin);
 
   const finishLogin = (api: ApiClient, result: LoginResult) => {
     api.token = result.token || null;
@@ -45,6 +52,7 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
 
   const handleLogin = async (e: Event) => {
     e.preventDefault();
+    if (!serverConfirmed) return;
     setError('');
     setLoading(true);
     try {
@@ -92,10 +100,11 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
     setLoading(true);
     try {
       await fetch(`${apiUrl.replace(/\/+$/, '')}/api/health`, { credentials: 'include' }).catch(() => {});
-      const fetched = await client.fetchKeyTransferEnvelope();
-      const armored = await decryptKeyTransfer(fetched.envelope, pairingCode, fingerprint);
+      const fetched = await client.fetchKeyTransferEnvelope(token);
+      const armored = await decryptKeyTransfer(fetched.envelope, pairingCode, secret, fingerprint);
       const proof = await computePairingProof(
         pairingCode,
+        secret,
         fetched.envelope.salt,
         fetched.challenge,
         fingerprint
@@ -223,6 +232,20 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
               <span class="fp" style="word-break: break-all;">{fingerprint}</span>
             </div>
             <p class="help-text" style="margin-top: 8px;">Server: {apiUrl}</p>
+            {crossOrigin && (
+              <label class="help-text" style="display: flex; gap: 8px; align-items: flex-start; margin-top: 8px; color: var(--danger);">
+                <input
+                  type="checkbox"
+                  checked={serverConfirmed}
+                  onChange={(e) => setServerConfirmed((e.target as HTMLInputElement).checked)}
+                  disabled={step !== 'login' || loading}
+                />
+                <span>
+                  This link sends your login password to <strong>{serverUrl.host}</strong>, not to
+                  this site. Only continue if that is your WebPass server.
+                </span>
+              </label>
+            )}
           </div>
 
           {step === 'login' ? (
@@ -287,7 +310,7 @@ export function TransferRestore({ apiUrl, fingerprint, token, onComplete, onCanc
                   type="submit"
                   class="btn btn-primary"
                   style="flex: 1;"
-                  disabled={loading || !password || (needs2fa && (useRecovery ? !recoveryCode : !totpCode))}
+                  disabled={loading || !serverConfirmed || !password || (needs2fa && (useRecovery ? !recoveryCode : !totpCode))}
                 >
                   {loading ? <><span class="spinner" /> Please wait...</> : needs2fa ? 'Verify' : 'Continue'}
                 </button>

@@ -1,14 +1,23 @@
 import { getPrivateKeyInfo } from './crypto';
 
 /**
- * Client-encrypted PGP key transfer envelope.
+ * Client-encrypted PGP key transfer envelope (protocol v2).
  *
  * The private key is already protected by the PGP passphrase; this module adds
- * an outer layer keyed by a pairing code that the user types on both devices.
- * Neither the pairing code nor the PGP passphrase is ever sent to the server.
+ * an outer layer. Its key is derived from TWO secrets:
+ *   - the pairing code the user types on both devices (low entropy), and
+ *   - a random link secret carried in the URL fragment of the transfer link
+ *     (high entropy; browsers never send fragments to servers).
+ * so a server operator (or anyone who copies the ciphertext) cannot brute-force
+ * the pairing code offline. PBKDF2 output is split with HKDF into separate
+ * encryption and proof keys. Neither secret, nor the PGP passphrase, is ever
+ * sent to the server.
+ *
+ * A third secret, the approval secret, stays on the source device; only its
+ * SHA-256 is uploaded, and approve/deny must present it.
  */
 export interface KeyTransferEnvelope {
-  version: 1;
+  version: 2;
   kdf: 'pbkdf2-sha256';
   iterations: number;
   salt: string;
@@ -17,11 +26,17 @@ export interface KeyTransferEnvelope {
   fingerprint: string;
 }
 
-export const KEY_TRANSFER_VERSION = 1;
+export const KEY_TRANSFER_VERSION = 2;
 export const KEY_TRANSFER_KDF = 'pbkdf2-sha256';
 export const KEY_TRANSFER_ITERATIONS = 600000;
 const SALT_BYTES = 16;
 const NONCE_BYTES = 12;
+const LINK_SECRET_BYTES = 16;
+const APPROVAL_SECRET_BYTES = 32;
+const LINK_SECRET_RE = /^[A-Za-z0-9_-]{22}$/;
+
+const INFO_ENCRYPT = 'webpass-key-transfer-v2 encrypt';
+const INFO_PROOF = 'webpass-key-transfer-v2 proof';
 
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -36,49 +51,100 @@ function fromBase64(value: string): Uint8Array {
   return bytes;
 }
 
-function additionalData(fingerprint: string): Uint8Array<ArrayBuffer> {
-  return new TextEncoder().encode(`webpass-key-transfer-v1:${fingerprint}`);
+function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function deriveKey(
+/** Random link secret (22 URL-safe chars) placed in the link's URL fragment. */
+export function generateLinkSecret(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(LINK_SECRET_BYTES)));
+}
+
+/** Random approval secret; never leaves the source device (only its hash does). */
+export function generateApprovalSecret(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(APPROVAL_SECRET_BYTES)));
+}
+
+/** Base64 SHA-256 of the approval secret, as uploaded when creating a transfer. */
+export async function hashApprovalSecret(secret: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+  return toBase64(new Uint8Array(digest));
+}
+
+function additionalData(fingerprint: string): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(`webpass-key-transfer-v2:${fingerprint}`);
+}
+
+function assertLinkSecret(linkSecret: string): void {
+  if (!LINK_SECRET_RE.test(linkSecret)) throw new Error('Invalid transfer link');
+}
+
+interface TransferKeys {
+  encryption: CryptoKey;
+  proof: CryptoKey;
+}
+
+/**
+ * PBKDF2(pairing code + link secret) -> HKDF -> independent AES-GCM and HMAC
+ * keys, so the proof key is never the encryption key.
+ */
+async function deriveKeys(
   pairingCode: string,
+  linkSecret: string,
   salt: Uint8Array,
   iterations: number
-): Promise<CryptoKey> {
+): Promise<TransferKeys> {
+  assertLinkSecret(linkSecret);
   const material = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(pairingCode),
+    new TextEncoder().encode(`${pairingCode}\u0000${linkSecret}`),
     'PBKDF2',
     false,
-    ['deriveKey']
+    ['deriveBits']
   );
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt.buffer as ArrayBuffer,
-      iterations,
-      hash: 'SHA-256',
-    },
+  const master = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations, hash: 'SHA-256' },
     material,
+    256
+  );
+  const hkdf = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
+  const derive = (info: string) => ({
+    name: 'HKDF',
+    hash: 'SHA-256',
+    salt: salt.buffer as ArrayBuffer,
+    info: new TextEncoder().encode(info),
+  });
+  const encryption = await crypto.subtle.deriveKey(
+    derive(INFO_ENCRYPT),
+    hkdf,
     { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt']
   );
+  const proof = await crypto.subtle.deriveKey(
+    derive(INFO_PROOF),
+    hkdf,
+    { name: 'HMAC', hash: 'SHA-256', length: 256 },
+    false,
+    ['sign']
+  );
+  return { encryption, proof };
 }
 
-/** Encrypt the armored, passphrase-protected private key with the pairing code. */
+/** Encrypt the armored, passphrase-protected private key. */
 export async function encryptKeyTransfer(
   privateKeyArmored: string,
   pairingCode: string,
+  linkSecret: string,
   fingerprint: string
 ): Promise<KeyTransferEnvelope> {
   if (!pairingCode) throw new Error('Pairing code is required');
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
-  const key = await deriveKey(pairingCode, salt, KEY_TRANSFER_ITERATIONS);
+  const keys = await deriveKeys(pairingCode, linkSecret, salt, KEY_TRANSFER_ITERATIONS);
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv: nonce.buffer as ArrayBuffer, additionalData: additionalData(fingerprint) },
-    key,
+    keys.encryption,
     new TextEncoder().encode(privateKeyArmored)
   );
   return {
@@ -96,10 +162,11 @@ export async function encryptKeyTransfer(
 export async function decryptKeyTransfer(
   envelope: KeyTransferEnvelope,
   pairingCode: string,
+  linkSecret: string,
   fingerprint: string
 ): Promise<string> {
   if (envelope.version !== KEY_TRANSFER_VERSION) {
-    throw new Error('Unsupported transfer envelope version');
+    throw new Error('Unsupported transfer envelope version. Update both devices and create a new link.');
   }
   if (envelope.kdf !== KEY_TRANSFER_KDF) {
     throw new Error('Unsupported transfer encryption');
@@ -118,10 +185,10 @@ export async function decryptKeyTransfer(
     throw new Error('Invalid transfer envelope');
   }
 
-  const key = await deriveKey(pairingCode, salt, envelope.iterations);
+  const keys = await deriveKeys(pairingCode, linkSecret, salt, envelope.iterations);
   const plaintext = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: nonce.buffer as ArrayBuffer, additionalData: additionalData(fingerprint) },
-    key,
+    keys.encryption,
     ciphertext.buffer as ArrayBuffer
   );
   const armoredPrivateKey = new TextDecoder().decode(plaintext);
@@ -141,46 +208,74 @@ export async function inspectPrivateKey(
 }
 
 /**
- * Compute the pairing-code proof. The target device sends it with the approval
- * request; the source device verifies it locally with the same pairing code.
- * The server only relays the proof and never learns the pairing code.
+ * Compute the pairing proof (HMAC with the dedicated proof key). The target
+ * device sends it with the approval request; the source device verifies it
+ * locally with the same pairing code and link secret. The server only relays
+ * the proof and never learns either secret.
  */
 export async function computePairingProof(
   pairingCode: string,
+  linkSecret: string,
   saltBase64: string,
   challenge: string,
   fingerprint: string
 ): Promise<string> {
   const salt = fromBase64(saltBase64);
   if (salt.length !== SALT_BYTES) throw new Error('Invalid pairing salt');
-  const material = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(pairingCode),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: salt.buffer as ArrayBuffer,
-      iterations: KEY_TRANSFER_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    material,
-    256
-  );
-  const hmacKey = await crypto.subtle.importKey(
-    'raw',
-    bits,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const keys = await deriveKeys(pairingCode, linkSecret, salt, KEY_TRANSFER_ITERATIONS);
   const signature = await crypto.subtle.sign(
     'HMAC',
-    hmacKey,
+    keys.proof,
     new TextEncoder().encode(`${challenge}:${fingerprint}`)
   );
   return toBase64(new Uint8Array(signature));
+}
+
+/** Pairing code minimum; it is combined with the high-entropy link secret. */
+export const MIN_PAIRING_CODE_LENGTH = 8;
+
+export interface TransferLink {
+  apiUrl: string;
+  fingerprint: string;
+  token: string;
+  /** Random link secret from the URL fragment (never sent to the server). */
+  secret: string;
+}
+
+const FINGERPRINT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TRANSFER_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Normalize the server URL from a transfer link. Only absolute https URLs
+ * (or http to this page's origin / loopback) without credentials are
+ * accepted; query and fragment are dropped.
+ */
+export function normalizeTransferApiUrl(raw: string, pageOrigin: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.username || u.password) return null;
+  if (u.protocol !== 'https:') {
+    if (u.protocol !== 'http:') return null;
+    if (u.origin !== pageOrigin && !LOOPBACK_HOSTS.has(u.hostname)) return null;
+  }
+  return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+}
+
+/** Parse `#/transfer?api=...&fp=...&t=...&k=...`; returns null if anything is malformed. */
+export function parseTransferHash(hash: string, pageOrigin: string): TransferLink | null {
+  if (!hash.startsWith('#/transfer')) return null;
+  const queryIndex = hash.indexOf('?');
+  const params = new URLSearchParams(queryIndex >= 0 ? hash.slice(queryIndex + 1) : '');
+  const fingerprint = params.get('fp') || '';
+  const token = params.get('t') || '';
+  const secret = params.get('k') || '';
+  const apiUrl = normalizeTransferApiUrl(params.get('api') || '', pageOrigin);
+  if (!apiUrl || !FINGERPRINT_RE.test(fingerprint) || fingerprint.includes('..')) return null;
+  if (!TRANSFER_TOKEN_RE.test(token) || !LINK_SECRET_RE.test(secret)) return null;
+  return { apiUrl, fingerprint, token, secret };
 }

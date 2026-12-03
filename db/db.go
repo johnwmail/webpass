@@ -31,22 +31,22 @@ func Open(path string) (*sql.DB, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", withConnPragmas(path))
 	if err != nil {
 		return nil, err
 	}
-	pragmas := []string{
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA journal_mode=wal;",
-		"PRAGMA busy_timeout=1000;",
-		"PRAGMA trusted_schema=OFF;",
-		"PRAGMA secure_delete=ON;",
+	if isMemoryPath(path) {
+		// Each connection to ":memory:" is a separate, empty database, so the
+		// pool must never open a second one or close the first.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxLifetime(0)
+		db.SetConnMaxIdleTime(0)
 	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("exec %s: %w", p, err)
-		}
+	// journal_mode is persistent in the database file, so once is enough.
+	if _, err := db.Exec("PRAGMA journal_mode=wal;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("exec PRAGMA journal_mode: %w", err)
 	}
 
 	// The database contains password hashes and (encrypted) secrets; keep it
@@ -59,6 +59,31 @@ func Open(path string) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// connPragmas are per-connection settings. They go in the DSN so the driver
+// applies them to every pooled connection; a one-off Exec only reaches one.
+var connPragmas = []string{
+	"busy_timeout(5000)",
+	"foreign_keys(1)",
+	"secure_delete(1)",
+	"trusted_schema(0)",
+}
+
+func withConnPragmas(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	var b strings.Builder
+	b.WriteString(path)
+	for _, p := range connPragmas {
+		b.WriteString(sep)
+		b.WriteString("_pragma=")
+		b.WriteString(p)
+		sep = "&"
+	}
+	return b.String()
 }
 
 func isMemoryPath(path string) bool {

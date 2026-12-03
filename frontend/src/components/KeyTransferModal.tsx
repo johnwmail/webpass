@@ -2,7 +2,14 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import QRCode from 'qrcode';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { encryptKeyTransfer, computePairingProof } from '../lib/keyTransfer';
+import {
+  encryptKeyTransfer,
+  computePairingProof,
+  generateLinkSecret,
+  generateApprovalSecret,
+  hashApprovalSecret,
+  MIN_PAIRING_CODE_LENGTH,
+} from '../lib/keyTransfer';
 
 interface Props {
   onClose: () => void;
@@ -43,6 +50,8 @@ export function KeyTransferModal({ onClose }: Props) {
   const [copied, setCopied] = useState(false);
   const qrRef = useRef<HTMLCanvasElement>(null);
   const pairingCodeRef = useRef('');
+  const linkSecretRef = useRef('');
+  const approvalSecretRef = useRef('');
   const envelopeSaltRef = useRef('');
   const challengeRef = useRef('');
   const lastProofRef = useRef('');
@@ -83,6 +92,7 @@ export function KeyTransferModal({ onClose }: Props) {
         if (!fp) throw new Error('Not logged in');
         const expected = await computePairingProof(
           pairingCodeRef.current,
+          linkSecretRef.current,
           envelopeSaltRef.current,
           st.challenge || challengeRef.current,
           fp
@@ -106,6 +116,10 @@ export function KeyTransferModal({ onClose }: Props) {
       setError('Enter a pairing code');
       return;
     }
+    if (code.length < MIN_PAIRING_CODE_LENGTH) {
+      setError(`Pairing code must be at least ${MIN_PAIRING_CODE_LENGTH} characters`);
+      return;
+    }
     if (code !== confirm) {
       setError('Pairing codes do not match');
       return;
@@ -119,13 +133,20 @@ export function KeyTransferModal({ onClose }: Props) {
     try {
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
-      const envelope = await encryptKeyTransfer(account.privateKey, code, fp);
-      const res = await session.api.createKeyTransfer(envelope);
-      const link = `${window.location.origin}/#/transfer?api=${encodeURIComponent(session.api.baseUrl)}&fp=${encodeURIComponent(fp)}&t=${encodeURIComponent(res.token)}`;
+      // The link secret rides in the URL fragment (never sent to a server) and
+      // is mixed into the key derivation; the approval secret stays in this tab
+      // and only its hash is uploaded.
+      const linkSecret = generateLinkSecret();
+      const approvalSecret = generateApprovalSecret();
+      const envelope = await encryptKeyTransfer(account.privateKey, code, linkSecret, fp);
+      const res = await session.api.createKeyTransfer(envelope, await hashApprovalSecret(approvalSecret));
+      const link = `${window.location.origin}/#/transfer?api=${encodeURIComponent(session.api.baseUrl)}&fp=${encodeURIComponent(fp)}&t=${encodeURIComponent(res.token)}&k=${linkSecret}`;
       const parsed = Date.parse(res.expires_at);
       // Keep the pairing code in memory only; it is used to verify the
       // target device's proof. It is never displayed or sent to the server.
       pairingCodeRef.current = code;
+      linkSecretRef.current = linkSecret;
+      approvalSecretRef.current = approvalSecret;
       envelopeSaltRef.current = envelope.salt;
       challengeRef.current = res.challenge;
       lastProofRef.current = '';
@@ -149,7 +170,7 @@ export function KeyTransferModal({ onClose }: Props) {
     setApprovalLoading(true);
     setError('');
     try {
-      await session.api?.approveKeyTransfer();
+      await session.api?.approveKeyTransfer(approvalSecretRef.current);
     } catch (e: any) {
       setError(e.message || 'Approve failed');
     }
@@ -160,7 +181,7 @@ export function KeyTransferModal({ onClose }: Props) {
     setApprovalLoading(true);
     setError('');
     try {
-      await session.api?.denyKeyTransfer();
+      await session.api?.denyKeyTransfer(approvalSecretRef.current);
       setStatusInfo((s) => (s ? { ...s, denied: true, active: false } : s));
     } catch (e: any) {
       setError(e.message || 'Deny failed');
@@ -195,6 +216,8 @@ export function KeyTransferModal({ onClose }: Props) {
     setRemaining(0);
     setError('');
     pairingCodeRef.current = '';
+    linkSecretRef.current = '';
+    approvalSecretRef.current = '';
     envelopeSaltRef.current = '';
     challengeRef.current = '';
     lastProofRef.current = '';
@@ -229,6 +252,7 @@ export function KeyTransferModal({ onClose }: Props) {
                   value={code}
                   onInput={(e) => { setCode((e.target as HTMLInputElement).value); setError(''); }}
                   placeholder="Enter a temporary pairing code"
+                  minLength={MIN_PAIRING_CODE_LENGTH}
                   autocomplete="off"
                   autocorrect="off"
                   autocapitalize="off"

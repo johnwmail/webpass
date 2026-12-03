@@ -7,18 +7,22 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
+	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
 	httptransport "github.com/go-git/go-git/v5/plumbing/transport/http"
 	gossh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 	"golang.org/x/crypto/ssh"
@@ -55,18 +59,11 @@ func (e *HostKeyChangedError) Error() string {
 
 // GitService handles git operations for password store sync
 type GitService struct {
-	mu       sync.Mutex
-	dbPath   string
-	db       *sql.DB
-	q        *dbgen.Queries
-	repoRoot string                  // base directory for .password-store repos
-	tokens   map[string]SessionToken // fingerprint -> session token cache
-}
-
-// SessionToken represents a cached git token
-type SessionToken struct {
-	Token     string
-	ExpiresAt time.Time
+	dbPath    string
+	db        *sql.DB
+	q         *dbgen.Queries
+	repoRoot  string   // base directory for .password-store repos
+	repoLocks sync.Map // fingerprint -> *sync.Mutex guarding that user's repo dir
 }
 
 // SyncStatus represents the current sync status
@@ -91,13 +88,78 @@ type PullResult struct {
 
 // NewGitService creates a new GitService
 func NewGitService(dbPath string, database *sql.DB, q *dbgen.Queries, repoRoot string) *GitService {
+	installGitHTTPTransport()
 	return &GitService{
 		dbPath:   dbPath,
 		db:       database,
 		q:        q,
 		repoRoot: repoRoot,
-		tokens:   make(map[string]SessionToken),
 	}
+}
+
+// lockRepo serializes git operations for one user without blocking others.
+func (g *GitService) lockRepo(fingerprint string) func() {
+	m, _ := g.repoLocks.LoadOrStore(fingerprint, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// ---------------------------------------------------------------------------
+// Network transport (connect-time SSRF checks and timeouts)
+// ---------------------------------------------------------------------------
+
+var installGitHTTPTransportOnce sync.Once
+
+// installGitHTTPTransport replaces go-git's default HTTP(S) client with one
+// that checks every address it actually connects to. This covers DNS
+// rebinding and redirects to internal hosts, which a check of the configured
+// URL alone cannot.
+func installGitHTTPTransport() {
+	installGitHTTPTransportOnce.Do(func() {
+		gitTransport := httptransport.NewClient(newGitHTTPClient())
+		gitclient.InstallProtocol("https", gitTransport)
+		gitclient.InstallProtocol("http", gitTransport)
+	})
+}
+
+func newGitHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   gitDialControl,
+	}
+	return &http.Client{Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}}
+}
+
+// gitDialControl rejects connections to disallowed addresses at connect time.
+// A configured HTTP(S) proxy on a private address also needs
+// GIT_ALLOW_PRIVATE_NETWORKS.
+func gitDialControl(_, address string, _ syscall.RawConn) error {
+	return checkRemoteAddr(address)
+}
+
+func checkRemoteAddr(address string) error {
+	if envBool("GIT_ALLOW_PRIVATE_NETWORKS") {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || isDisallowedRepoIP(ip) {
+		return fmt.Errorf("git remote address %s is not allowed", host)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -142,13 +204,50 @@ func hostMatchesAny(host string, allowed []string) bool {
 	return false
 }
 
+// extraDisallowedRepoNets are non-public ranges not covered by net.IP helpers.
+var extraDisallowedRepoNets = func() []*net.IPNet {
+	var nets []*net.IPNet
+	for _, cidr := range []string{
+		"100.64.0.0/10", // carrier-grade NAT (also some cloud metadata, Tailscale)
+		"192.0.0.0/24",  // IETF protocol assignments
+		"198.18.0.0/15", // benchmarking
+		"240.0.0.0/4",   // reserved
+		"64:ff9b::/96",  // NAT64 (can map to private IPv4)
+		"64:ff9b:1::/48",
+		"2002::/16", // 6to4 (can embed private IPv4)
+	} {
+		_, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(err)
+		}
+		nets = append(nets, n)
+	}
+	return nets
+}()
+
 // isDisallowedRepoIP reports whether an address belongs to a range that should
 // not be reachable through user-controlled git remotes (loopback, private,
-// link-local, metadata endpoints, multicast, unspecified).
+// link-local, metadata endpoints, multicast, unspecified, reserved).
 func isDisallowedRepoIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil && v4.Equal(net.IPv4bcast) {
+		return true
+	}
+	for _, n := range extraDisallowedRepoNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
+
+// repoHostPattern restricts scp-like hosts to plain DNS names or IPv4
+// literals, so go-git cannot reinterpret the URL as a local path.
+var repoHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$`)
 
 func checkRepoHost(host string, allowPrivate bool) error {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
@@ -173,8 +272,9 @@ func checkRepoHost(host string, allowPrivate bool) error {
 	}
 
 	// Resolve names so that e.g. "evil.example" pointing at 127.0.0.1 is
-	// rejected too. Fail open on lookup errors: an unresolvable host cannot be
-	// cloned anyway, and this keeps tests/offline installs working.
+	// rejected early with a clear error. Lookup errors are not fatal here:
+	// the connect-time checks (gitDialControl / knownHostsCallback) still
+	// reject private addresses, and this keeps tests/offline installs working.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -203,6 +303,10 @@ func validateRepoURL(raw string) (string, error) {
 	allowPrivate := envBool("GIT_ALLOW_PRIVATE_NETWORKS")
 	allowHTTP := envBool("GIT_ALLOW_INSECURE_HTTP")
 
+	if strings.ContainsAny(raw, " \t\r\n\\") {
+		return "", fmt.Errorf("invalid repo URL")
+	}
+
 	// scp-like syntax: git@host:path
 	if !strings.Contains(raw, "://") {
 		at := strings.Index(raw, "@")
@@ -211,7 +315,13 @@ func validateRepoURL(raw string) (string, error) {
 			return "", fmt.Errorf("unsupported repo URL; use https://, ssh:// or git@host:path")
 		}
 		host := raw[at+1 : colon]
+		if !repoHostPattern.MatchString(host) {
+			return "", fmt.Errorf("invalid repo host")
+		}
 		if err := checkRepoHost(host, allowPrivate); err != nil {
+			return "", err
+		}
+		if err := checkGitEndpoint(raw, host, "ssh"); err != nil {
 			return "", err
 		}
 		return raw, nil
@@ -219,7 +329,8 @@ func validateRepoURL(raw string) (string, error) {
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid repo URL: %w", err)
+		// url.Parse errors echo the input, which may contain a token.
+		return "", fmt.Errorf("invalid repo URL")
 	}
 
 	scheme := strings.ToLower(u.Scheme)
@@ -259,7 +370,27 @@ func validateRepoURL(raw string) (string, error) {
 	if err := checkRepoHost(host, allowPrivate); err != nil {
 		return "", err
 	}
+	protocol := scheme
+	if scheme == "git+ssh" {
+		protocol = "ssh"
+	}
+	if err := checkGitEndpoint(raw, host, protocol); err != nil {
+		return "", err
+	}
 	return raw, nil
+}
+
+// checkGitEndpoint verifies that go-git parses the URL the same way the
+// validator did (protocol and host), so it cannot fall back to a local path.
+func checkGitEndpoint(raw, host, protocol string) error {
+	ep, err := transport.NewEndpoint(raw)
+	if err != nil {
+		return fmt.Errorf("invalid repo URL")
+	}
+	if ep.Protocol != protocol || !strings.EqualFold(ep.Host, host) {
+		return fmt.Errorf("unsupported repo URL")
+	}
+	return nil
 }
 
 func validateGitBranch(branch string) error {
@@ -279,9 +410,6 @@ func validateGitBranch(branch string) error {
 
 // Configure sets up git sync for a user
 func (g *GitService) Configure(ctx context.Context, fingerprint, repoURL, encryptedPAT, encryptedSSHKey, authType, branch string) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	repoURL, err := validateRepoURL(repoURL)
 	if err != nil {
 		return err
@@ -306,44 +434,6 @@ func (g *GitService) Configure(ctx context.Context, fingerprint, repoURL, encryp
 
 	slog.Info("git sync configured", "fingerprint", fingerprint, "repo", repoURL, "branch", branch, "auth", authType)
 	return nil
-}
-
-// SetSessionToken caches a plaintext token for the current session
-func (g *GitService) SetSessionToken(fingerprint, token string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := time.Now()
-	for fp, st := range g.tokens {
-		if now.After(st.ExpiresAt) {
-			delete(g.tokens, fp)
-		}
-	}
-	g.tokens[fingerprint] = SessionToken{
-		Token:     token,
-		ExpiresAt: now.Add(5 * time.Minute),
-	}
-}
-
-// ClearSessionToken drops any cached token for a user (called on logout).
-func (g *GitService) ClearSessionToken(fingerprint string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.tokens, fingerprint)
-}
-
-// getSessionToken retrieves a cached token if still valid
-func (g *GitService) getSessionToken(fingerprint string) (string, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	st, ok := g.tokens[fingerprint]
-	if !ok {
-		return "", false
-	}
-	if time.Now().After(st.ExpiresAt) {
-		delete(g.tokens, fingerprint)
-		return "", false
-	}
-	return st.Token, true
 }
 
 // GetStatus returns current sync status
@@ -372,12 +462,21 @@ func (g *GitService) GetStatus(ctx context.Context, fingerprint string) (*SyncSt
 // Known Hosts Management
 // ---------------------------------------------------------------------------
 
+// sshFingerprintPattern matches ssh.FingerprintSHA256 output.
+var sshFingerprintPattern = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)
+
 // TrustHostKey stores a trusted host key fingerprint
 func (g *GitService) TrustHostKey(ctx context.Context, fingerprint, hostname, hostKeyFingerprint string) error {
+	if !sshFingerprintPattern.MatchString(hostKeyFingerprint) {
+		return fmt.Errorf("invalid host key fingerprint")
+	}
 	// Strip port if present for storage
 	host, _, err := net.SplitHostPort(hostname)
 	if err != nil {
 		host = hostname
+	}
+	if host == "" || len(host) > 253 {
+		return fmt.Errorf("invalid hostname")
 	}
 	return g.q.UpsertKnownHost(ctx, dbgen.UpsertKnownHostParams{
 		Fingerprint:        fingerprint,
@@ -415,7 +514,7 @@ func (g *GitService) authFor(ctx context.Context, fingerprint, token, authType s
 		}
 		// Set up TOFU host key callback
 		publicKeys.HostKeyCallback = g.knownHostsCallback(ctx, fingerprint)
-		return publicKeys, nil
+		return sshAuthWithTimeout{publicKeys}, nil
 	default:
 		return &httptransport.BasicAuth{
 			Username: "token",
@@ -424,9 +523,30 @@ func (g *GitService) authFor(ctx context.Context, fingerprint, token, authType s
 	}
 }
 
+// sshAuthWithTimeout bounds the SSH connect and handshake time.
+type sshAuthWithTimeout struct {
+	*gossh.PublicKeys
+}
+
+func (a sshAuthWithTimeout) ClientConfig() (*ssh.ClientConfig, error) {
+	cfg, err := a.PublicKeys.ClientConfig()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Timeout = 30 * time.Second
+	return cfg, nil
+}
+
 // knownHostsCallback returns an ssh.HostKeyCallback that checks the DB for known hosts.
+// It runs before any credentials are sent, so it also enforces the
+// connect-time address policy for SSH remotes.
 func (g *GitService) knownHostsCallback(ctx context.Context, fingerprint string) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		if remote != nil {
+			if err := checkRemoteAddr(remote.String()); err != nil {
+				return err
+			}
+		}
 		fp := ssh.FingerprintSHA256(key)
 
 		host, _, err := net.SplitHostPort(hostname)
@@ -470,6 +590,23 @@ func (g *GitService) knownHostsCallback(ctx context.Context, fingerprint string)
 // It mirrors the 1 MB per-entry limit enforced by the HTTP import/put handlers.
 const maxEntrySize = 1 << 20
 
+// readRegularFile reads a small file from a checked-out repository. Symlinks
+// and special files are refused: a malicious remote could otherwise point
+// e.g. ".gpg-id" at a server file and have it pushed back to the remote.
+func readRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s is too large", filepath.Base(path))
+	}
+	return os.ReadFile(path)
+}
+
 // cleanupRepoDir deletes the fingerprint directory completely
 func (g *GitService) cleanupRepoDir(fingerprint string) error {
 	repoDir, err := g.repoDir(fingerprint)
@@ -483,45 +620,167 @@ func (g *GitService) cleanupRepoDir(fingerprint string) error {
 	return nil
 }
 
-// Push exports local DB to git and force-pushes to remote (one-way sync)
-func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*PullResult, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+const (
+	defaultMaxRepoMB     = 512
+	repoSizePollInterval = 200 * time.Millisecond
+)
 
+// maxRepoFiles caps the number of files in a clone (a var so tests can lower it).
+var maxRepoFiles = 100_000
+
+var errRepoTooLarge = errors.New("remote repository is too large")
+
+// maxRepoBytes returns the on-disk budget for one clone (pack + worktree),
+// from GIT_MAX_REPO_MB (16-8192, default 512).
+func maxRepoBytes() int64 {
+	mb := int64(defaultMaxRepoMB)
+	if raw := strings.TrimSpace(os.Getenv("GIT_MAX_REPO_MB")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 16 && v <= 8192 {
+			mb = v
+		} else {
+			slog.Warn("invalid GIT_MAX_REPO_MB, using default", "value", raw, "default", defaultMaxRepoMB)
+		}
+	}
+	return mb << 20
+}
+
+// shallowCloneOptions fetches only the tip of the default branch: history is
+// never needed (pull imports the worktree, push adds a commit on top of the
+// tip), and it bounds both transfer size and time.
+func shallowCloneOptions(url string, auth transport.AuthMethod) *git.CloneOptions {
+	return &git.CloneOptions{
+		URL:          url,
+		Auth:         auth,
+		Depth:        1,
+		SingleBranch: true,
+		Tags:         git.NoTags,
+	}
+}
+
+// repoUsage walks dir and reports whether it exceeds the byte or file budget.
+func repoUsage(dir string, limitBytes int64) (exceeded bool) {
+	var bytes int64
+	files := 0
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		files++
+		if info, err := d.Info(); err == nil {
+			bytes += info.Size()
+		}
+		if bytes > limitBytes || files > maxRepoFiles {
+			exceeded = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return exceeded
+}
+
+// runWithRepoLimit runs fn (a clone) and cancels it as soon as dir grows past
+// limitBytes. go-git has no transfer size cap, so a hostile or huge remote
+// could otherwise fill the disk; polling the destination works for every
+// transport (https, ssh, file).
+func runWithRepoLimit(ctx context.Context, dir string, limitBytes int64, fn func(context.Context) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(repoSizePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if repoUsage(dir, limitBytes) {
+					cancel(errRepoTooLarge)
+					return
+				}
+			}
+		}
+	}()
+
+	err := fn(ctx)
+	close(done)
+	<-stopped
+	// Catch growth between the last poll and completion.
+	if errors.Is(context.Cause(ctx), errRepoTooLarge) || (err == nil && repoUsage(dir, limitBytes)) {
+		return errRepoTooLarge
+	}
+	return err
+}
+
+// prepareSync loads the user's config, re-validates the stored remote URL
+// against the current policy and builds the transport auth.
+func (g *GitService) prepareSync(ctx context.Context, fingerprint, token string) (dbgen.GitConfig, transport.AuthMethod, string, error) {
 	config, err := g.q.GetGitConfig(ctx, fingerprint)
 	if err != nil {
-		return nil, fmt.Errorf("get config: %w", err)
+		return config, nil, "", fmt.Errorf("get config: %w", err)
 	}
 	if token == "" {
-		return nil, errors.New("git token required")
+		return config, nil, "", errors.New("git token required")
 	}
-
+	if _, err := validateRepoURL(config.RepoUrl); err != nil {
+		return config, nil, "", fmt.Errorf("stored repo URL is no longer allowed: %w", err)
+	}
 	auth, err := g.authFor(ctx, fingerprint, token, config.AuthType)
 	if err != nil {
-		return nil, fmt.Errorf("auth setup: %w", err)
+		return config, nil, "", fmt.Errorf("auth setup: %w", err)
 	}
-
 	repoDir, err := g.repoDir(fingerprint)
+	if err != nil {
+		return config, nil, "", err
+	}
+	if err := g.cleanupRepoDir(fingerprint); err != nil {
+		return config, nil, "", err
+	}
+	return config, auth, repoDir, nil
+}
+
+// Push exports local DB to git and force-pushes to remote (one-way sync)
+func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*PullResult, error) {
+	defer g.lockRepo(fingerprint)()
+
+	slog.Info("[PUSH] Starting git push", "fingerprint", fingerprint)
+	config, auth, repoDir, err := g.prepareSync(ctx, fingerprint, token)
 	if err != nil {
 		return nil, err
 	}
-
-	slog.Info("[PUSH] Starting git push", "fingerprint", fingerprint)
-	if err := g.cleanupRepoDir(fingerprint); err != nil {
-		return nil, err
-	}
+	defer func() {
+		if err := g.cleanupRepoDir(fingerprint); err != nil {
+			slog.Warn("[PUSH] cleanup failed", "fingerprint", fingerprint, "error", err)
+		}
+	}()
 
 	if err := os.MkdirAll(repoDir, 0700); err != nil {
 		return nil, fmt.Errorf("create dir: %w", err)
 	}
 
 	slog.Info("[PUSH] Cloning remote to get history", "url", config.RepoUrl)
-	repo, cloneErr := git.PlainClone(repoDir, false, &git.CloneOptions{
-		URL:  config.RepoUrl,
-		Auth: auth,
+	var repo *git.Repository
+	cloneErr := runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
+		var err error
+		repo, err = git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
+		return err
 	})
+	if errors.Is(cloneErr, errRepoTooLarge) {
+		return nil, cloneErr
+	}
 	if cloneErr != nil {
-		slog.Info("[PUSH] Remote empty, initializing fresh repo", "error", cloneErr)
+		// Only an empty remote may be re-initialized. Any other failure
+		// (network, auth, rate limiting) must not lead to a force-push that
+		// replaces the remote history.
+		if !errors.Is(cloneErr, transport.ErrEmptyRemoteRepository) {
+			return nil, fmt.Errorf("git clone: %w", cloneErr)
+		}
+		slog.Info("[PUSH] Remote empty, initializing fresh repo")
 		repo, err = git.PlainInit(repoDir, false)
 		if err != nil {
 			return nil, fmt.Errorf("git init: %w", err)
@@ -599,7 +858,7 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 	branchName := headRef.Name().Short()
 
 	refSpec := gitconfig.RefSpec(fmt.Sprintf("+refs/heads/%s:refs/heads/%s", branchName, branchName))
-	pushErr := remote.Push(&git.PushOptions{
+	pushErr := remote.PushContext(ctx, &git.PushOptions{
 		RemoteName: "origin",
 		Auth:       auth,
 		RefSpecs:   []gitconfig.RefSpec{refSpec},
@@ -613,10 +872,6 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	} else {
 		slog.Info("[PUSH] Pushed --force", "branch", branchName)
-	}
-
-	if err := g.cleanupRepoDir(fingerprint); err != nil {
-		return nil, err
 	}
 
 	entriesChanged := int64(count)
@@ -640,42 +895,31 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 
 // Pull clones remote and imports to local DB (one-way sync)
 func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*PullResult, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	config, err := g.q.GetGitConfig(ctx, fingerprint)
-	if err != nil {
-		return nil, fmt.Errorf("get config: %w", err)
-	}
-	if token == "" {
-		return nil, errors.New("git token required")
-	}
-
-	auth, err := g.authFor(ctx, fingerprint, token, config.AuthType)
-	if err != nil {
-		return nil, fmt.Errorf("auth setup: %w", err)
-	}
-
-	repoDir, err := g.repoDir(fingerprint)
-	if err != nil {
-		return nil, err
-	}
+	defer g.lockRepo(fingerprint)()
 
 	slog.Info("[PULL] Starting git pull", "fingerprint", fingerprint)
-	if err := g.cleanupRepoDir(fingerprint); err != nil {
+	config, auth, repoDir, err := g.prepareSync(ctx, fingerprint, token)
+	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err := g.cleanupRepoDir(fingerprint); err != nil {
+			slog.Warn("[PULL] cleanup failed", "fingerprint", fingerprint, "error", err)
+		}
+	}()
 
-	_, err = git.PlainClone(repoDir, false, &git.CloneOptions{
-		URL:  config.RepoUrl,
-		Auth: auth,
+	err = runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
+		_, err := git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
+		return err
 	})
+	if errors.Is(err, errRepoTooLarge) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git clone: %w", err)
 	}
 
-	gpgIDPath := filepath.Join(repoDir, ".gpg-id")
-	if gpgIDData, err := os.ReadFile(gpgIDPath); err == nil {
+	if gpgIDData, err := readRegularFile(filepath.Join(repoDir, ".gpg-id"), 4096); err == nil {
 		gpgIDStr := strings.TrimSpace(string(gpgIDData))
 		if gpgIDStr == "" || len(gpgIDStr) > 255 || strings.ContainsAny(gpgIDStr, "\r\n\x00") {
 			slog.Warn("[PULL] Ignoring invalid .gpg-id", "fingerprint", fingerprint)
@@ -690,10 +934,6 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*Pull
 	count, err := g.syncDatabase(ctx, fingerprint, repoDir)
 	if err != nil {
 		return nil, fmt.Errorf("sync database: %w", err)
-	}
-
-	if err := g.cleanupRepoDir(fingerprint); err != nil {
-		return nil, err
 	}
 
 	entriesChanged := int64(count)

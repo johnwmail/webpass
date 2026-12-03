@@ -24,10 +24,12 @@ WebPass is a zero-knowledge password manager with:
 │   ├── queries/        # sqlc query definitions
 │   └── dbgen/          # Generated Go code (sqlc output)
 ├── frontend/
+│   ├── public/_headers # Cloudflare Pages CSP/security headers
 │   ├── src/            # Preact components + logic
-│   │   ├── lib/keyTransfer.ts        # Pairing-code envelope crypto
+│   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
 │   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
-│   │   └── components/TransferRestore.tsx   # New device restore UI
+│   │   ├── components/TransferRestore.tsx   # New device restore UI
+│   │   └── components/SigningSettings.tsx   # Entry signing toggle + sign-all
 │   ├── index.html
 │   ├── embed.go        # //go:embed all:dist — embeds built SPA into the binary
 │   ├── dist/           # Vite build output (gitignored; .gitkeep placeholder committed)
@@ -92,12 +94,16 @@ npm run typecheck
 | `DISABLE_FRONTEND`| Disable frontend serving (`1`/`true` to disable, even if `STATIC_DIR` exists) |
 | `PORT`            | HTTP listen port (default: `8080`; Playwright E2E tests use `18080`) |
 | `CORS_ORIGINS`    | Comma-separated allowed origins. Unset = same-origin only (secure default) |
-| `TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; forwarded headers are only honored from these |
+| `TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` are only honored from these |
 | `MAX_REQUEST_BODY_BYTES` | Max request body size in bytes (default: 8 MiB, range: 1–64 MiB) |
 | `GIT_ALLOW_LOCAL_REPOS` | Allow `file://` git remotes (default: false; tests/dev only) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | Allow git remotes on private/LAN addresses (default: false) |
 | `GIT_ALLOW_INSECURE_HTTP` | Allow `http://` git remotes (default: false) |
 | `GIT_ALLOWED_HOSTS` | Optional comma-separated git host allowlist (matches subdomains) |
+| `GIT_MAX_REPO_MB` | Max size of a cloned remote in MiB (default: 512, range 16-8192; also capped at 100,000 files) |
+| `GIT_SYNC_RATE_LIMIT` | Git push/pull operations per account per 10 minutes (default: 20, range 1-1000) |
+| `AUDIT_RETENTION_DAYS` | Audit log retention in days (default: 90, range 1-3650) |
+| `AUDIT_MAX_ROWS_PER_ACCOUNT` | Newest audit rows kept per account (default: 5000, range 100-1000000) |
 | `REQUIRE_HTTPS` | Force HTTPS for non-localhost requests (API 403, pages 308 redirect) |
 | `OPENBSD_PLEDGE_PROMISES` | OpenBSD only: override pledge promises (default `stdio rpath wpath cpath inet dns unix flock fattr`) |
 | `OPENBSD_UNVEIL_EXTRA_PATHS` | OpenBSD only: extra unveil paths (`path[:rwc]`, comma-separated) |
@@ -139,6 +145,7 @@ Secure user registration with TOTP-based verification. See [REGISTRATION.md](REG
 | `REGISTRATION_TOTP_PERIOD` | `3600` | Code validity period (15-86400s, default: 1 hour) |
 | `REGISTRATION_TOTP_ALGO` | `SHA1` | Hash algorithm (SHA1/SHA256/SHA512) |
 | `REGISTRATION_CODE_FILE` | `/data/registration_code.txt` | Path to write current code |
+| `REGISTRATION_MAX_FAILURES` | `30` | Global failed code guesses per hour before registration returns 429 (1-1000) |
 
 **Registration Modes:**
 
@@ -188,36 +195,67 @@ Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 
-## Device Transfer (encrypted key handoff)
+## Device Transfer (encrypted key handoff, protocol v2)
 
 Temporary, client-encrypted PGP key transfer between devices:
 
 - Source device: the user enters a **pairing code** (masked, never displayed,
-  never sent to the server). The client encrypts the already
-  passphrase-protected private key with PBKDF2-SHA256 (600k) + AES-256-GCM and
-  uploads the envelope.
+ never sent to the server). The client also generates a random **link secret**
+ (16 bytes, URL fragment of the link/QR, never sent to the server) and a random
+ **approval secret** (kept in the source tab; only its SHA-256 is uploaded).
+ The already passphrase-protected private key is encrypted with
+ PBKDF2-SHA256 (600k, input = pairing code + link secret) → HKDF-SHA256 into
+ separate AES-256-GCM (encryption) and HMAC (pairing proof) keys, and the
+ envelope (`version: 2`) is uploaded with `approval_hash`.
 - The server keeps the ciphertext **in memory only** for **15 minutes**, bound
-  to the account fingerprint, and clears it on redeem/expiry/deny. It is never
-  written to disk; a server restart invalidates active transfers.
-  (Migration 015 drops the old `key_transfers` table.) It never sees the pairing
-  code or the PGP passphrase.
+ to the account fingerprint, and clears it on redeem/expiry/deny. It is never
+ written to disk; a server restart invalidates active transfers.
+ (Migration 015 drops the old `key_transfers` table.) It never sees the pairing
+ code, link secret, approval secret or PGP passphrase.
 - The source device displays a QR code **and** the link (for desktops without a
-  camera). The target device logs in, enters the same pairing code, downloads
-  the envelope and **verifies the code locally**.
+ camera). The target device logs in, enters the same pairing code, **fetches
+ the envelope with the one-time link token** (a bare login is not enough),
+ and **verifies the code locally**.
 - The target device sends an HMAC **pairing proof**; the source device verifies
-  it locally, shows the requesting **IP / User-Agent / time**, and only then
-  enables **Approve**. The source can **Deny**.
+ it locally, shows the requesting **IP / User-Agent / time**, and only then
+ enables **Approve**. Approve/Deny must present the **approval secret**, so
+ another session of the same account cannot approve. Revoke (`DELETE`) stays
+ open to any session of the account.
 - After approval the target device redeems (single-use) and imports the key.
-  The PGP passphrase is only requested when unlocking entries.
+ The PGP passphrase is only requested when unlocking entries.
+- v1 envelopes/links (no `k=` fragment, flat create body, `GET …/envelope`) are
+ rejected. Code: `srv/keytransfer*.go`, `frontend/src/lib/keyTransfer.ts`.
 
-Endpoints: `POST /api/{fp}/key-transfer`,
-`GET /api/{fp}/key-transfer/envelope`,
+Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
+`POST /api/{fp}/key-transfer/envelope` (`{token}`),
 `POST /api/{fp}/key-transfer/request`,
-`POST /api/{fp}/key-transfer/approve`,
-`POST /api/{fp}/key-transfer/deny`,
+`POST /api/{fp}/key-transfer/approve` (`{approval_secret}`),
+`POST /api/{fp}/key-transfer/deny` (`{approval_secret}`),
 `POST /api/{fp}/key-transfer/redeem`,
 `DELETE /api/{fp}/key-transfer`,
 `GET /api/{fp}/key-transfer/status`.
+
+## Entry Signing (opt-in integrity)
+
+- Entries are encrypted to the public key, which the server and a Git remote
+ also know. `Account.signEntries` (IndexedDB, per device) makes the client
+ sign-then-encrypt (`encryptBinary(text, publicKey, signingKey)`).
+- `decryptBinaryVerified()` returns `valid` / `unsigned`; a present-but-invalid
+ signature throws `InvalidSignatureError` and blocks the entry (always, even if
+ signing is off). Unsigned entries only warn when signing is enabled.
+- Saving with signing on needs the unlocked key (passphrase prompt otherwise).
+ Settings → Entry Signing (`SigningSettings.tsx`) has the toggle and
+ "Sign all entries" (skips already signed/undecryptable entries).
+- The server is unchanged: signatures live inside the encrypted blob. Tests:
+ `frontend/src/lib/crypto.test.ts`, `frontend/tests/e2e/signing.spec.ts`.
+
+## Argon2id key protection (opt-in)
+
+Settings → Change PGP Passphrase has an Argon2id checkbox
+(`changePrivateKeyPassphrase(..., { argon2: true })`, AEAD-protected, RFC 9580).
+`getKeyProtection()` reports the current mode. Needs WebAssembly, so the CSP
+(`srv/server.go` and `frontend/public/_headers`) includes `'wasm-unsafe-eval'`.
+Exported keys need GnuPG 2.5+.
 
 ## PGP Passphrase Change
 
@@ -238,6 +276,8 @@ client-side re-wrap:
 ## Security Rules
 
 - Never log passwords, tokens, or encrypted content
+- Only trust forwarded headers (`X-Forwarded-*`) from `TRUSTED_PROXIES`
+- Never expose test hooks (`window.__webpass`) in production builds (`VITE_E2E` only)
 - Never send private keys to server
 - Always validate JWT fingerprint matches request path
 - CORS must be configured for production origins
@@ -260,7 +300,7 @@ Before committing Go code changes:
 
 Before committing frontend changes:
 
-- [ ] Frontend builds: `cd frontend && npm run build`
+- [ ] Frontend builds: `cd frontend && npm run build` (and `grep -r __webpass frontend/dist` finds nothing)
 - [ ] Type check passes: `cd frontend && npm run typecheck`
 - [ ] Playwright E2E tests pass: `cd frontend && npx playwright test`
 
@@ -279,6 +319,10 @@ cd frontend
 npm install -D @playwright/test
 npx playwright install chromium
 
+# Build the E2E flavour of the SPA (exposes window.__webpass for a few specs).
+# Production builds must NOT set VITE_E2E; CI fails if __webpass is in dist.
+VITE_E2E=true npm run build
+
 # Run all tests (server starts automatically on port 18080)
 npx playwright test
 
@@ -292,4 +336,4 @@ npx playwright test -g "login"
 npx playwright show-report
 ```
 
-See [PLAYWRIGHT.md](PLAYWRIGHT.md) for full documentation.
+`./playwright-e2e-test.sh` (in `frontend/`) runs every phase the way CI does.
