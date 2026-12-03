@@ -3,10 +3,14 @@ package srv
 import (
 	"bytes"
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/johnwmail/webpass/db/dbgen"
 )
@@ -21,9 +25,6 @@ func TestGitServiceNew(t *testing.T) {
 
 	if gs.repoRoot != repoRoot {
 		t.Errorf("expected repoRoot %s, got %s", repoRoot, gs.repoRoot)
-	}
-	if gs.tokens == nil {
-		t.Error("expected tokens map to be initialized")
 	}
 }
 
@@ -100,46 +101,6 @@ func TestGitServiceConfigureUpdate(t *testing.T) {
 	}
 	if config.RepoUrl != repoURL2 {
 		t.Errorf("expected repo URL %s, got %s", repoURL2, config.RepoUrl)
-	}
-}
-
-func TestGitServiceSetSessionToken(t *testing.T) {
-	s := newTestServer(t)
-
-	fingerprint := "test-fp-3"
-	token := "test-token-123"
-
-	// Set session token
-	s.GitService.SetSessionToken(fingerprint, token)
-
-	// Retrieve token
-	retrieved, ok := s.GitService.getSessionToken(fingerprint)
-	if !ok {
-		t.Fatal("expected to retrieve session token")
-	}
-	if retrieved != token {
-		t.Errorf("expected token %s, got %s", token, retrieved)
-	}
-}
-
-func TestGitServiceSessionTokenExpiry(t *testing.T) {
-	s := newTestServer(t)
-
-	fingerprint := "test-fp-4"
-	token := "test-token-456"
-
-	// Manually set an expired token
-	s.GitService.mu.Lock()
-	s.GitService.tokens[fingerprint] = SessionToken{
-		Token:     token,
-		ExpiresAt: time.Now().Add(-1 * time.Second), // Already expired
-	}
-	s.GitService.mu.Unlock()
-
-	// Try to retrieve
-	_, ok := s.GitService.getSessionToken(fingerprint)
-	if ok {
-		t.Error("expected expired token to be invalid")
 	}
 }
 
@@ -393,7 +354,7 @@ func TestGitServiceTrustHostKeyWithPort(t *testing.T) {
 	}
 
 	// Trust with host:port — should strip port
-	err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com:22", "SHA256:test")
+	err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com:22", testHostKeyFP("test"))
 	if err != nil {
 		t.Fatalf("failed to trust host key: %v", err)
 	}
@@ -426,10 +387,10 @@ func TestGitServiceDeleteTrustedHost(t *testing.T) {
 	}
 
 	// Trust a host
-	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", "SHA256:fp1"); err != nil {
+	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", testHostKeyFP("fp1")); err != nil {
 		t.Fatalf("failed to trust host key: %v", err)
 	}
-	if err := s.GitService.TrustHostKey(ctx, fingerprint, "gitlab.com", "SHA256:fp2"); err != nil {
+	if err := s.GitService.TrustHostKey(ctx, fingerprint, "gitlab.com", testHostKeyFP("fp2")); err != nil {
 		t.Fatalf("failed to trust host key: %v", err)
 	}
 
@@ -465,12 +426,12 @@ func TestGitServiceUpdateTrustedHostKey(t *testing.T) {
 	}
 
 	// Trust with initial key
-	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", "SHA256:oldfp"); err != nil {
+	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", testHostKeyFP("oldfp")); err != nil {
 		t.Fatalf("failed to trust host key: %v", err)
 	}
 
 	// Update with new key (same host)
-	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", "SHA256:newfp"); err != nil {
+	if err := s.GitService.TrustHostKey(ctx, fingerprint, "github.com", testHostKeyFP("newfp")); err != nil {
 		t.Fatalf("failed to update host key: %v", err)
 	}
 
@@ -481,7 +442,7 @@ func TestGitServiceUpdateTrustedHostKey(t *testing.T) {
 	if len(hosts) != 1 {
 		t.Fatalf("expected 1 trusted host, got %d", len(hosts))
 	}
-	if hosts[0].HostKeyFingerprint != "SHA256:newfp" {
+	if hosts[0].HostKeyFingerprint != testHostKeyFP("newfp") {
 		t.Errorf("expected updated fingerprint, got %s", hosts[0].HostKeyFingerprint)
 	}
 }
@@ -696,16 +657,135 @@ func TestGitServiceConfigureRejectsUnsafeURL(t *testing.T) {
 	}
 }
 
-func TestGitServiceClearSessionToken(t *testing.T) {
-	s := newTestServer(t)
-	fp := "clear-token-fp"
-	s.GitService.SetSessionToken(fp, "plaintext-pat")
-	if _, ok := s.GitService.getSessionToken(fp); !ok {
-		t.Fatal("expected token to be cached")
+func TestValidateRepoURLRejectsLocalPathTricks(t *testing.T) {
+	t.Setenv("GIT_ALLOW_LOCAL_REPOS", "false")
+	t.Setenv("GIT_ALLOW_PRIVATE_NETWORKS", "false")
+
+	for _, raw := range []string{
+		// go-git treats these as local paths, not scp-like remotes.
+		"x@/../../../../data/git-repos/victim/evil/z:/..",
+		"git@/tmp/repo:x",
+		"git@host/with/slash:repo.git",
+		`git@host\x:repo.git`,
+		"git@-oProxyCommand=x:repo.git",
+		"git@ho st:repo.git",
+		"https://github.com/user/\nrepo.git",
+	} {
+		if _, err := validateRepoURL(raw); err == nil {
+			t.Errorf("expected %q to be rejected", raw)
+		}
 	}
-	s.GitService.ClearSessionToken(fp)
-	if _, ok := s.GitService.getSessionToken(fp); ok {
-		t.Fatal("expected token to be cleared")
+}
+
+func TestIsDisallowedRepoIP(t *testing.T) {
+	for _, raw := range []string{
+		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+		"100.100.100.200", "100.64.0.1", "198.18.0.1", "240.0.0.1", "255.255.255.255",
+		"0.0.0.0", "::1", "fe80::1", "fc00::1", "64:ff9b::a00:1", "::ffff:127.0.0.1",
+	} {
+		if !isDisallowedRepoIP(net.ParseIP(raw)) {
+			t.Errorf("expected %s to be disallowed", raw)
+		}
+	}
+	for _, raw := range []string{"203.0.113.10", "140.82.112.3", "2606:4700::1111"} {
+		if isDisallowedRepoIP(net.ParseIP(raw)) {
+			t.Errorf("expected %s to be allowed", raw)
+		}
+	}
+}
+
+func TestCheckRemoteAddr(t *testing.T) {
+	t.Setenv("GIT_ALLOW_PRIVATE_NETWORKS", "false")
+	if err := checkRemoteAddr("127.0.0.1:443"); err == nil {
+		t.Error("expected loopback connection to be rejected")
+	}
+	if err := checkRemoteAddr("[::1]:22"); err == nil {
+		t.Error("expected IPv6 loopback connection to be rejected")
+	}
+	if err := checkRemoteAddr("203.0.113.10:443"); err != nil {
+		t.Errorf("expected public address to be allowed, got %v", err)
+	}
+
+	t.Setenv("GIT_ALLOW_PRIVATE_NETWORKS", "true")
+	if err := checkRemoteAddr("127.0.0.1:443"); err != nil {
+		t.Errorf("expected opt-in to allow loopback, got %v", err)
+	}
+}
+
+func TestGitHTTPTransportRejectsPrivateAddressAtConnect(t *testing.T) {
+	t.Setenv("GIT_ALLOW_PRIVATE_NETWORKS", "false")
+	t.Setenv("GIT_ALLOW_INSECURE_HTTP", "true")
+
+	var hits atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer remote.Close()
+
+	// Whatever a name resolves to at connect time (DNS rebinding, redirects),
+	// the git HTTP client must refuse to reach a loopback address.
+	client := newGitHTTPClient()
+	resp, err := client.Get(remote.URL + "/info/refs")
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected connection to loopback to be refused")
+	}
+	if hits.Load() != 0 {
+		t.Fatal("remote must not be contacted")
+	}
+
+	t.Setenv("GIT_ALLOW_PRIVATE_NETWORKS", "true")
+	resp, err = client.Get(remote.URL + "/info/refs")
+	if err != nil {
+		t.Fatalf("expected opt-in to allow loopback, got %v", err)
+	}
+	_ = resp.Body.Close()
+	if hits.Load() != 1 {
+		t.Fatalf("expected one request, got %d", hits.Load())
+	}
+}
+
+// testHostKeyFP returns a well-formed SHA256 host key fingerprint for tests.
+func testHostKeyFP(seed string) string {
+	return "SHA256:" + (seed + strings.Repeat("A", 43))[:43]
+}
+
+func TestTrustHostKeyValidatesFingerprint(t *testing.T) {
+	s := newTestServer(t)
+	ctx := context.Background()
+	fp := "hostkey-fp"
+	mustCreateUser(t, s, fp)
+
+	for _, bad := range []string{"", "nope", "SHA256:short", "MD5:aa:bb", "SHA256:" + strings.Repeat("A", 44)} {
+		if err := s.GitService.TrustHostKey(ctx, fp, "github.com", bad); err == nil {
+			t.Errorf("expected fingerprint %q to be rejected", bad)
+		}
+	}
+	good := "SHA256:" + strings.Repeat("A", 43)
+	if err := s.GitService.TrustHostKey(ctx, fp, "github.com:22", good); err != nil {
+		t.Fatalf("expected valid fingerprint to be accepted: %v", err)
+	}
+}
+
+func TestReadRegularFileRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret.key")
+	if err := os.WriteFile(secret, []byte("top-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, ".gpg-id")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+	if _, err := readRegularFile(link, 4096); err == nil {
+		t.Fatal("expected symlinked .gpg-id to be refused")
+	}
+	if data, err := readRegularFile(secret, 4096); err != nil || string(data) != "top-secret" {
+		t.Fatalf("expected regular file to be read, got %q, %v", data, err)
+	}
+	if _, err := readRegularFile(secret, 4); err == nil {
+		t.Fatal("expected oversized file to be refused")
 	}
 }
 

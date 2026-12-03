@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,8 +42,66 @@ func TestOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to check busy_timeout pragma: %v", err)
 	}
-	if busyTimeout != 1000 {
-		t.Errorf("expected busy_timeout=1000, got %d", busyTimeout)
+	if busyTimeout != 5000 {
+		t.Errorf("expected busy_timeout=5000, got %d", busyTimeout)
+	}
+}
+
+func TestOpenAppliesPragmasToEveryConnection(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.sqlite3"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+	// Hold several connections at once so the pool has to open new ones.
+	var conns []*sql.Conn
+	for i := 0; i < 3; i++ {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		for pragma, want := range map[string]int{"foreign_keys": 1, "secure_delete": 1, "trusted_schema": 0, "busy_timeout": 5000} {
+			var got int
+			if err := c.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil {
+				t.Fatalf("conn %d: PRAGMA %s: %v", i, pragma, err)
+			}
+			if got != want {
+				t.Errorf("conn %d: %s = %d, want %d", i, pragma, got, want)
+			}
+		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// Concurrent requests must all see the migrated schema of an in-memory DB.
+func TestOpenMemorySharesOneDatabase(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+
+	errs := make(chan error, 20)
+	for i := 0; i < cap(errs); i++ {
+		go func() {
+			var n int
+			errs <- db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n)
+		}()
+	}
+	for i := 0; i < cap(errs); i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("query on pooled connection: %v", err)
+		}
 	}
 }
 

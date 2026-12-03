@@ -108,6 +108,11 @@ func (s *Server) storeWebAuthnChallenge(ctx context.Context, fp, purpose string,
 	if expires.IsZero() {
 		expires = time.Now().Add(webauthnChallengeTTL)
 	}
+	// Store UTC: the expiry is compared with SQLite's CURRENT_TIMESTAMP (UTC)
+	// as text, so a local-time value would be wrong by the zone offset.
+	expires = expires.UTC()
+	// Also let the library enforce the expiry when the session is validated.
+	session.Expires = expires
 	data, err := json.Marshal(session)
 	if err != nil {
 		return "", err
@@ -461,6 +466,14 @@ func (s *Server) handleLoginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		slog.Warn("webauthn login failed", "fingerprint", fp, "error", err)
 		s.audit(r, fp, "login_webauthn_failed", "verification_failed")
+		jsonError(w, "passkey verification failed", http.StatusUnauthorized)
+		return
+	}
+	// A signature counter that did not increase indicates a cloned
+	// authenticator. Authenticators that always report 0 never set this.
+	if cred.Authenticator.CloneWarning {
+		slog.Warn("webauthn clone warning", "fingerprint", fp)
+		s.audit(r, fp, "login_webauthn_failed", "clone_warning")
 		jsonError(w, "passkey verification failed", http.StatusUnauthorized)
 		return
 	}

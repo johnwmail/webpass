@@ -193,12 +193,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 	return s, nil
 }
 
-// Serve starts the HTTP server.
-func (s *Server) Serve(addr string) error {
-	slog.Info("starting server", "addr", addr)
-	return http.ListenAndServe(addr, s.Handler())
-}
-
 // Handler returns the root http.Handler with CORS and routing.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -217,20 +211,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/{fingerprint}/login/recovery", s.rateLimitMiddleware(s.handleLoginRecovery))
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 
-	// Authenticated routes (no rate limiting - already protected by JWT)
-	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.handleTOTPSetup))
-	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.handleTOTPConfirm))
-	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/begin", s.requireAuth(s.handleWebAuthnRegisterBegin))
+	// Authenticated routes. Endpoints that re-check the current password are
+	// additionally limited (failures only) so a stolen session cannot guess it.
+	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.reauthRateLimit(s.handleTOTPSetup)))
+	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.reauthRateLimit(s.handleTOTPConfirm)))
+	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnRegisterBegin)))
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/finish", s.requireAuth(s.handleWebAuthnRegisterFinish))
 	mux.HandleFunc("GET /api/{fingerprint}/webauthn/credentials", s.requireAuth(s.handleListWebAuthnCredentials))
-	mux.HandleFunc("DELETE /api/{fingerprint}/webauthn/credentials/{id}", s.requireAuth(s.handleDeleteWebAuthnCredential))
-	// Temporary, client-encrypted key transfer between devices.
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.rateLimitMiddleware(s.requireAuth(s.handleCreateKeyTransfer)))
+	mux.HandleFunc("DELETE /api/{fingerprint}/webauthn/credentials/{id}", s.requireAuth(s.reauthRateLimit(s.handleDeleteWebAuthnCredential)))
+	// Temporary, client-encrypted key transfer between devices. Authenticate
+	// first so unauthenticated requests cannot exhaust a victim's budget.
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
 	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/envelope", s.requireAuth(s.handleFetchKeyTransferEnvelope))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/request", s.rateLimitMiddleware(s.requireAuth(s.handleRequestKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/approve", s.rateLimitMiddleware(s.requireAuth(s.handleApproveKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/deny", s.rateLimitMiddleware(s.requireAuth(s.handleDenyKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/redeem", s.rateLimitMiddleware(s.requireAuth(s.handleRedeemKeyTransfer)))
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/request", s.requireAuth(s.rateLimitMiddleware(s.handleRequestKeyTransfer)))
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/approve", s.requireAuth(s.rateLimitMiddleware(s.handleApproveKeyTransfer)))
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/deny", s.requireAuth(s.rateLimitMiddleware(s.handleDenyKeyTransfer)))
+	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/redeem", s.requireAuth(s.rateLimitMiddleware(s.handleRedeemKeyTransfer)))
 	mux.HandleFunc("DELETE /api/{fingerprint}/key-transfer", s.requireAuth(s.handleRevokeKeyTransfer))
 	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/status", s.requireAuth(s.handleKeyTransferStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/entries", s.requireAuth(s.handleListEntries))
@@ -241,10 +237,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/{fingerprint}/git/status", s.requireAuth(s.handleGitStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/git/config", s.requireAuth(s.handleGitGetConfig))
 	mux.HandleFunc("POST /api/{fingerprint}/git/config", s.requireAuth(s.handleGitConfig))
-	mux.HandleFunc("POST /api/{fingerprint}/git/session", s.requireAuth(s.handleGitSession))
 	mux.HandleFunc("POST /api/{fingerprint}/git/push", s.requireAuth(s.handleGitPush))
 	mux.HandleFunc("POST /api/{fingerprint}/git/pull", s.requireAuth(s.handleGitPull))
-	mux.HandleFunc("POST /api/{fingerprint}/git/toggle-sync", s.requireAuth(s.handleGitToggleSync))
 	mux.HandleFunc("GET /api/{fingerprint}/git/log", s.requireAuth(s.handleGitLog))
 	// SSH known hosts routes
 	mux.HandleFunc("POST /api/{fingerprint}/git/trust-hostkey", s.requireAuth(s.handleTrustHostKey))
@@ -256,10 +250,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/{fingerprint}/entries/{path...}", s.requireAuth(s.handleDeleteEntry))
 
 	// Account deletion
-	mux.HandleFunc("DELETE /api/{fingerprint}/account", s.requireAuth(s.handleDeleteAccount))
+	mux.HandleFunc("DELETE /api/{fingerprint}/account", s.requireAuth(s.reauthRateLimit(s.handleDeleteAccount)))
 
 	// Password change
-	mux.HandleFunc("POST /api/{fingerprint}/password", s.requireAuth(s.handleChangePassword))
+	mux.HandleFunc("POST /api/{fingerprint}/password", s.requireAuth(s.reauthRateLimit(s.handleChangePassword)))
 
 	// Revoke all sessions (password/2FA changes also do this automatically)
 	mux.HandleFunc("POST /api/{fingerprint}/sessions/revoke", s.requireAuth(s.handleRevokeSessions))
@@ -561,16 +555,8 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Paths exempt from CSRF validation (authentication endpoints where user isn't logged in yet)
-		path := r.URL.Path
-		if path == "/api" || // POST /api (create user)
-			path == "/api/logout" || // POST /api/logout
-			path == "/api/registration/validate" || // POST /api/registration/validate
-			strings.HasSuffix(path, "/login") || // POST /api/{fingerprint}/login
-			strings.HasSuffix(path, "/login/2fa") || // POST /api/{fingerprint}/login/2fa
-			strings.HasSuffix(path, "/login/recovery") || // POST /api/{fingerprint}/login/recovery
-			strings.HasSuffix(path, "/login/webauthn/begin") || // POST /api/{fingerprint}/login/webauthn/begin
-			strings.HasSuffix(path, "/login/webauthn/finish") { // POST /api/{fingerprint}/login/webauthn/finish
+		// Authentication endpoints where the user isn't logged in yet.
+		if isCSRFExempt(r.Method, r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -614,6 +600,22 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// csrfExemptLoginPath matches POST /api/{fingerprint}/login and its 2FA,
+// recovery and passkey steps exactly, so e.g. an entry named ".../login" is
+// not exempt.
+var csrfExemptLoginPath = regexp.MustCompile(`^/api/[^/]+/login(/2fa|/recovery|/webauthn/begin|/webauthn/finish)?$`)
+
+func isCSRFExempt(method, path string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch path {
+	case "/api", "/api/logout", "/api/registration/validate":
+		return true
+	}
+	return csrfExemptLoginPath.MatchString(path)
 }
 
 // compareTokenSecure performs constant-time comparison to prevent timing attacks
@@ -703,21 +705,47 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 // slows distributed password guessing against one account, while the IP limit
 // protects registration and prevents a single source from spraying many users.
 func (s *Server) rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ip := getClientIP(r)
-		scope := rateLimitScope(r.URL.Path)
-		var fpKey string
-		keys := make([]string, 0, 2)
-		if fp := r.PathValue("fingerprint"); fp != "" {
-			fpKey = scope + ":fp:" + fp
-			keys = append(keys, fpKey)
-		}
-		ipKey := scope + ":ip:" + ip
-		keys = append(keys, ipKey)
+	return s.rateLimitWithScope("", next)
+}
 
-		for _, key := range keys {
-			if !s.RateLimiter.Allow(key) {
-				// Rate limiter already logs the rejection with details
+// reauthScope budgets failed current-password checks on authenticated
+// endpoints, so a stolen session cannot be used to guess the login password.
+const reauthScope = "reauth"
+
+// reauthRateLimit limits authenticated endpoints that re-verify the current
+// password. Successful checks are refunded, so only failures are counted.
+// Wrap it inside requireAuth so unauthenticated requests cannot drain it.
+func (s *Server) reauthRateLimit(next http.HandlerFunc) http.HandlerFunc {
+	return s.rateLimitWithScope(reauthScope, next)
+}
+
+func (s *Server) rateLimitWithScope(fixedScope string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		fp := r.PathValue("fingerprint")
+		// Reject malformed fingerprints before they become limiter keys, so
+		// arbitrary (up to 1 MiB) path segments cannot grow the limiter map.
+		if fp != "" && validateFingerprint(fp) != nil {
+			jsonError(w, "invalid fingerprint", http.StatusBadRequest)
+			return
+		}
+		scope := fixedScope
+		if scope == "" {
+			scope = rateLimitScope(r.URL.Path)
+		}
+
+		// Check the IP budget first: a source that is already blocked must
+		// not be able to create per-fingerprint entries.
+		ipKey := scope + ":ip:" + rateLimitIPKey(getClientIP(r))
+		if !s.RateLimiter.Allow(ipKey) {
+			// Rate limiter already logs the rejection with details
+			http.Error(w, "too many attempts, please try again later", http.StatusTooManyRequests)
+			return
+		}
+		var fpKey string
+		if fp != "" {
+			fpKey = scope + ":fp:" + fp
+			if !s.RateLimiter.Allow(fpKey) {
+				s.RateLimiter.Release(ipKey)
 				http.Error(w, "too many attempts, please try again later", http.StatusTooManyRequests)
 				return
 			}
@@ -726,17 +754,40 @@ func (s *Server) rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		rec := &statusRecorder{ResponseWriter: w}
 		next(rec, r)
 
-		// A completed login clears the per-account failure budget. The per-IP
-		// budget is only refunded for this request: clearing it on success
-		// would let an attacker with one valid account spray others from the
-		// same address.
-		if rec.status >= 200 && rec.status < 300 && isLoginCompletion(r.URL.Path) {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if status < 200 || status >= 300 {
+			return
+		}
+		switch {
+		case fixedScope == reauthScope:
+			if fpKey != "" {
+				s.RateLimiter.Release(fpKey)
+			}
+			s.RateLimiter.Release(ipKey)
+		case isLoginCompletion(r.URL.Path):
+			// A completed login clears the per-account failure budget. The
+			// per-IP budget is only refunded for this request: clearing it on
+			// success would let an attacker with one valid account spray
+			// others from the same address.
 			if fpKey != "" {
 				s.RateLimiter.Reset(fpKey)
 			}
 			s.RateLimiter.Release(ipKey)
 		}
 	}
+}
+
+// rateLimitIPKey groups IPv6 clients by /64, the usual allocation for a
+// single host or site; per-address IPv6 limits are trivially bypassed.
+func rateLimitIPKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // statusRecorder captures the response status code so the rate limiter can
@@ -928,8 +979,13 @@ func (s *Server) verifyToken(r *http.Request) (string, int64, error) {
 func (s *Server) checkSessionLimits(ctx context.Context, fp string, tokenVersion int64) error {
 	sessionInfo, err := s.Q.GetSessionInfo(ctx, fp)
 	if err != nil {
-		// If user doesn't exist, don't block - let the handler decide
-		return nil
+		// Fail closed: a token for a deleted account (or a DB error) must
+		// not grant access.
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("unauthorized")
+		}
+		slog.Error("session info lookup failed", "error", err)
+		return fmt.Errorf("unauthorized")
 	}
 
 	// A version mismatch means the token was issued before a password / 2FA
@@ -1447,12 +1503,8 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	// Best-effort: drop any cached plaintext git credential for this user.
 	if fp, _, err := s.verifyToken(r); err == nil {
 		s.audit(r, fp, "logout", "")
-		if s.GitService != nil {
-			s.GitService.ClearSessionToken(fp)
-		}
 	}
 
 	s.clearAuthCookie(w, r)
@@ -1622,9 +1674,6 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 
 	// Rotate the session so tokens issued before 2FA was enabled are no longer
 	// valid, while keeping the current device logged in.
-	if s.GitService != nil {
-		s.GitService.ClearSessionToken(fp)
-	}
 	token, err := s.rotateSession(r, fp)
 	if err != nil {
 		slog.Error("rotate session after totp confirm", "error", err)
@@ -1791,9 +1840,20 @@ func (s *Server) handlePutEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, err := io.ReadAll(io.LimitReader(r.Body, 1<<20)) // 1 MB limit
+	// Read one byte past the limit so oversized entries are rejected instead
+	// of being silently truncated (which would corrupt the ciphertext).
+	content, err := io.ReadAll(io.LimitReader(r.Body, maxEntryBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			jsonError(w, "entry too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		jsonError(w, "read body failed", http.StatusBadRequest)
+		return
+	}
+	if len(content) > maxEntryBytes {
+		jsonError(w, "entry too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if len(content) == 0 {
@@ -1946,7 +2006,6 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	// Delete git repo folder if it exists
 	if s.GitService != nil {
-		s.GitService.ClearSessionToken(fp)
 		repoPath, err := s.GitService.repoDir(fp)
 		if err != nil {
 			slog.Warn("delete git repo: refusing unsafe fingerprint", "fingerprint", fp, "error", err)
@@ -2045,9 +2104,6 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if s.GitService != nil {
-		s.GitService.ClearSessionToken(fp)
-	}
 	s.clearAuthCookie(w, r)
 
 	s.audit(r, fp, "password_change", "")
@@ -2070,9 +2126,6 @@ func (s *Server) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 		slog.Error("bump session version", "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
-	}
-	if s.GitService != nil {
-		s.GitService.ClearSessionToken(fp)
 	}
 	s.clearAuthCookie(w, r)
 
@@ -2179,7 +2232,31 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 const (
 	maxImportEntries    = 10000
 	maxImportTotalBytes = int64(100 << 20) // 100 MiB decompressed
+	maxEntryBytes       = 1 << 20          // per-entry ciphertext limit
+	// maxTarStreamBytes also covers tar headers and padding, and bounds the
+	// decompression work for entries that are skipped without being read.
+	maxTarStreamBytes = maxImportTotalBytes + 16<<20
 )
+
+var errImportTooLarge = errors.New("import too large")
+
+// cappedReader fails with errImportTooLarge once more than limit bytes are read.
+type cappedReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, errImportTooLarge
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
 
 // handleImport supports two formats:
 // 1. Content-Type: application/gzip — binary tar.gz (legacy, for WebPass-to-WebPass)
@@ -2262,6 +2339,13 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			})
 			continue
 		}
+		if len(content) > maxEntryBytes {
+			errors = append(errors, map[string]interface{}{
+				"path":  cleanPath,
+				"error": "Entry too large",
+			})
+			continue
+		}
 
 		if err := s.Q.UpsertEntry(r.Context(), dbgen.UpsertEntryParams{
 			Fingerprint: fp,
@@ -2338,7 +2422,7 @@ func (s *Server) handleImportTarGz(w http.ResponseWriter, r *http.Request, fp st
 
 	slog.Info("IMPORT TAR.GZ: importing", "fingerprint", fp)
 
-	tr := tar.NewReader(gr)
+	tr := tar.NewReader(&cappedReader{r: gr, remaining: maxTarStreamBytes})
 	var count int
 	var totalBytes int64
 	for {
@@ -2347,12 +2431,22 @@ func (s *Server) handleImportTarGz(w http.ResponseWriter, r *http.Request, fp st
 			break
 		}
 		if err != nil {
+			if errors.Is(err, errImportTooLarge) {
+				slog.Warn("IMPORT TAR.GZ: decompressed stream exceeds limit", "fingerprint", fp)
+				jsonError(w, "import too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			slog.Error("IMPORT TAR.GZ: tar read failed", "fingerprint", fp, "error", err)
 			jsonError(w, "invalid tar", http.StatusBadRequest)
 			return
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
+		}
+		if hdr.Size > maxEntryBytes {
+			slog.Warn("IMPORT TAR.GZ: entry too large", "fingerprint", fp, "size", hdr.Size)
+			jsonError(w, "entry too large in import", http.StatusRequestEntityTooLarge)
+			return
 		}
 		if count >= maxImportEntries {
 			slog.Warn("IMPORT TAR.GZ: too many entries", "fingerprint", fp)
@@ -2377,8 +2471,12 @@ func (s *Server) handleImportTarGz(w http.ResponseWriter, r *http.Request, fp st
 			continue
 		}
 
-		content, err := io.ReadAll(io.LimitReader(tr, 1<<20))
+		content, err := io.ReadAll(io.LimitReader(tr, maxEntryBytes))
 		if err != nil {
+			if errors.Is(err, errImportTooLarge) {
+				jsonError(w, "import too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			slog.Error("IMPORT TAR.GZ: read entry failed", "fingerprint", fp, "path", cleanPath, "error", err)
 			jsonError(w, "read entry failed", http.StatusBadRequest)
 			return
@@ -2509,27 +2607,6 @@ func (s *Server) handleGitConfig(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]string{"status": "configured"})
 }
 
-// POST /api/{fingerprint}/git/session — set session token (called after login)
-func (s *Server) handleGitSession(w http.ResponseWriter, r *http.Request) {
-	fp := r.PathValue("fingerprint")
-
-	var body struct {
-		Token string `json:"token"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		jsonError(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-
-	if body.Token == "" {
-		jsonError(w, "token required", http.StatusBadRequest)
-		return
-	}
-
-	s.GitService.SetSessionToken(fp, body.Token)
-	jsonOK(w, map[string]string{"status": "ok"})
-}
-
 // POST /api/{fingerprint}/git/push — push to remote
 func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 	fp := r.PathValue("fingerprint")
@@ -2539,14 +2616,10 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	// Try to get token from session cache
+	// The decrypted credential is sent per request and never cached.
 	token := body.Token
 	if token == "" {
-		token, _ = s.GitService.getSessionToken(fp)
-	}
-
-	if token == "" {
-		jsonError(w, "git token required (provide in request or login first)", http.StatusBadRequest)
+		jsonError(w, "git token required", http.StatusBadRequest)
 		return
 	}
 
@@ -2594,14 +2667,10 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	// Try to get token from session cache
+	// The decrypted credential is sent per request and never cached.
 	token := body.Token
 	if token == "" {
-		token, _ = s.GitService.getSessionToken(fp)
-	}
-
-	if token == "" {
-		jsonError(w, "git token required (provide in request or login first)", http.StatusBadRequest)
+		jsonError(w, "git token required", http.StatusBadRequest)
 		return
 	}
 
@@ -2638,12 +2707,6 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonOK(w, result)
-}
-
-// POST /api/{fingerprint}/git/toggle-sync — deprecated, kept for compatibility
-func (s *Server) handleGitToggleSync(w http.ResponseWriter, r *http.Request) {
-	// This endpoint is deprecated - manual sync only
-	jsonOK(w, map[string]string{"status": "deprecated", "message": "manual sync only"})
 }
 
 // GET /api/{fingerprint}/git/log — get sync log
@@ -2708,6 +2771,10 @@ func (s *Server) handleTrustHostKey(w http.ResponseWriter, r *http.Request) {
 
 	if body.Host == "" || body.Fingerprint == "" {
 		jsonError(w, "host and fingerprint required", http.StatusBadRequest)
+		return
+	}
+	if !sshFingerprintPattern.MatchString(body.Fingerprint) || len(body.Host) > 253 {
+		jsonError(w, "invalid host or fingerprint", http.StatusBadRequest)
 		return
 	}
 

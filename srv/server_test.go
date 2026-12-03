@@ -880,15 +880,16 @@ func TestDeleteAccount(t *testing.T) {
 	resp = doReq(t, ts, "POST", "/api/del1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusUnauthorized)
 
-	// Verify entries are deleted (should return empty list)
+	// The old token must stop working once the account is gone
 	resp = doReq(t, ts, "GET", "/api/del1/entries", "", token)
-	expectStatus(t, resp, http.StatusOK) // Token still valid, but entries are gone
-	var listResp struct {
-		Entries []struct{ Path string } `json:"entries"`
+	expectStatus(t, resp, http.StatusUnauthorized)
+
+	paths, err := s.Q.ListEntries(context.Background(), "del1")
+	if err != nil {
+		t.Fatalf("list entries: %v", err)
 	}
-	decodeJSON(t, resp, &listResp)
-	if len(listResp.Entries) != 0 {
-		t.Fatalf("expected 0 entries after delete, got %d", len(listResp.Entries))
+	if len(paths) != 0 {
+		t.Fatalf("expected 0 entries after delete, got %d", len(paths))
 	}
 }
 
@@ -2123,32 +2124,31 @@ func TestCookieAuth_CSRFNotBypassedByBearerHeader(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-func TestLogout_ClearsGitSessionToken(t *testing.T) {
+func TestGitCredentialsAreNotCached(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"logoutgit1"}`, "")
+	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"nogitcache1"}`, "")
 	expectStatus(t, resp, http.StatusCreated)
 	_ = resp.Body.Close()
 
-	resp = doReq(t, ts, "POST", "/api/logoutgit1/login", `{"password":"password1234"}`, "")
+	resp = doReq(t, ts, "POST", "/api/nogitcache1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
 	var lr map[string]string
 	decodeJSON(t, resp, &lr)
 	token := lr["token"]
 
-	s.GitService.SetSessionToken("logoutgit1", "plaintext-pat")
-	if _, ok := s.GitService.getSessionToken("logoutgit1"); !ok {
-		t.Fatal("expected cached git token before logout")
-	}
-
-	resp = doReq(t, ts, "POST", "/api/logout", "", token)
-	expectStatus(t, resp, http.StatusOK)
+	// The old session-cache endpoint no longer exists.
+	resp = doReq(t, ts, "POST", "/api/nogitcache1/git/session", `{"token":"plaintext-pat"}`, token)
+	expectStatus(t, resp, http.StatusNotFound)
 	_ = resp.Body.Close()
 
-	if _, ok := s.GitService.getSessionToken("logoutgit1"); ok {
-		t.Fatal("cached git token should be cleared on logout")
+	// Push/pull require the credential in the request itself.
+	for _, op := range []string{"push", "pull"} {
+		resp = doReq(t, ts, "POST", "/api/nogitcache1/git/"+op, `{}`, token)
+		expectStatus(t, resp, http.StatusBadRequest)
+		_ = resp.Body.Close()
 	}
 }
 
