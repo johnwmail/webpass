@@ -263,6 +263,17 @@ export async function encryptBinary(
   return encrypted as Uint8Array;
 }
 
+/** Strict signing: the entry carries no signature and strict mode blocks it. */
+export class UnsignedEntryError extends Error {
+  constructor() {
+    super(
+      'Blocked by strict signing: this entry is not signed. Run "Sign all entries" ' +
+        'in Settings → Entry Signing to sign it (this works with strict mode on).'
+    );
+    this.name = 'UnsignedEntryError';
+  }
+}
+
 /** An embedded signature exists but does not verify against the account key. */
 export class InvalidSignatureError extends Error {
   constructor() {
@@ -281,11 +292,15 @@ export type EntrySignature = 'valid' | 'unsigned';
  * account's public key. Unsigned messages are returned as `unsigned` (the
  * caller decides whether that is acceptable); a signature that is present but
  * does not verify throws {@link InvalidSignatureError}.
+ *
+ * With `requireSignature` (strict signing) an unsigned message throws
+ * {@link UnsignedEntryError} instead of being returned.
  */
 export async function decryptBinaryVerified(
   encrypted: Uint8Array,
   privateKey: PrivateKey,
-  verificationKeyArmored: string
+  verificationKeyArmored: string,
+  options: { requireSignature?: boolean } = {}
 ): Promise<{ text: string; signature: EntrySignature }> {
   const openpgp = await getOpenPGP();
   const verificationKey = await openpgp.readKey({ armoredKey: verificationKeyArmored });
@@ -308,6 +323,7 @@ export async function decryptBinaryVerified(
     throw err;
   }
   if (result.signatures.length === 0) {
+    if (options.requireSignature) throw new UnsignedEntryError();
     return { text: result.data as string, signature: 'unsigned' };
   }
   for (const sig of result.signatures) {

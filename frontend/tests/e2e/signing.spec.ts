@@ -106,4 +106,57 @@ test.describe('Entry signing', () => {
     await expect(page.getByTestId('entry-signature')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
   });
+
+  test('strict mode refuses unsigned entries, even when swapped in on the server', async ({ page }) => {
+    test.setTimeout(240000);
+    testUser = await generateTestUser();
+    const pgpPassphrase = await registerAndLogin(page, testUser);
+
+    // A legacy entry written while signing is off: unsigned on the server.
+    await createEntry(page, 'Signing', 'gamma-old', 'gamma-secret-789');
+    await page.getByText('Signing', { exact: false }).waitFor({ timeout: 30000 });
+    // Keep the raw (unsigned) blob so we can later put it back on the server.
+    await page.evaluate(async () => {
+      const session = (window as any).__webpass.session;
+      const blob: Uint8Array = await session.api.getEntry('Signing/gamma-old');
+      (window as any).__unsignedBlob = Array.from(blob);
+    });
+
+    // Turn signing on. Strict mode is refused while an entry is still unsigned.
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByRole('heading', { name: 'Entry Signing' }).waitFor({ timeout: 5000 });
+    await page.getByTestId('sign-entries-toggle').check();
+    await expect(page.getByTestId('signing-message')).toContainText(/enabled/i);
+    // Controlled checkbox: it stays unchecked while the passphrase prompt is open.
+    await page.getByTestId('strict-signing-toggle').click();
+    await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    await expect(page.getByText(/Run "Sign all entries" first/)).toBeVisible({ timeout: 30000 });
+    await expect(page.getByTestId('strict-signing-toggle')).not.toBeChecked();
+
+    // Sign everything, then strict mode can be enabled.
+    await page.getByRole('button', { name: 'Sign all entries' }).click();
+    await expect(page.getByTestId('signing-message')).toContainText(/Signed 1 entry/i, { timeout: 30000 });
+    await page.getByTestId('strict-signing-toggle').click();
+    await expect(page.getByTestId('signing-message')).toContainText(/Strict mode on/i, { timeout: 30000 });
+    await expect(page.getByTestId('strict-signing-toggle')).toBeChecked();
+    await page.getByRole('button', { name: '✕' }).first().click();
+
+    // Entries saved under strict mode are signed, and the signed legacy entry still opens.
+    await createEntry(page, 'Signing', 'delta-new', 'delta-secret-012');
+    await page.getByText('New Entry', { exact: false }).waitFor({ state: 'hidden', timeout: 30000 });
+    await openEntry(page, 'gamma-old');
+    await expect(page.getByTestId('entry-signature')).toBeVisible({ timeout: 15000 });
+    await openEntry(page, 'delta-new');
+    await expect(page.getByTestId('entry-signature')).toBeVisible({ timeout: 15000 });
+
+    // Attacker with server access puts back the unsigned copy.
+    await page.evaluate(async () => {
+      const session = (window as any).__webpass.session;
+      await session.api.putEntry('Signing/gamma-old', new Uint8Array((window as any).__unsignedBlob));
+    });
+    await openEntry(page, 'gamma-old');
+    await expect(page.getByText(/Blocked by strict signing/)).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
+  });
 });

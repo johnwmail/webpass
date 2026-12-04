@@ -60,12 +60,14 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       }
 
       const encrypted = await session.api.getEntry(path);
-      // A signature that is present but does not verify blocks the entry;
-      // missing signatures are reported to the UI.
+      // A signature that is present but does not verify blocks the entry.
+      // Missing signatures are reported to the UI, or block the entry when
+      // strict signing is on.
       const { text: decrypted, signature } = await decryptBinaryVerified(
         encrypted,
         privateKey,
-        account.publicKey
+        account.publicKey,
+        { requireSignature: !!account.strictSigning }
       );
 
       setState(s => ({
