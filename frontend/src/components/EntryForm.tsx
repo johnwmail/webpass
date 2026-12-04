@@ -61,9 +61,11 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       const encrypted = await session.api.getEntry(editPath!);
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
-      // A present-but-invalid signature blocks editing; unsigned is fine here
-      // (saving re-signs the entry when signing is enabled).
-      const { text: decrypted } = await decryptBinaryVerified(encrypted, privateKey, account.publicKey);
+      // A present-but-invalid signature blocks editing. Unsigned entries can be
+      // edited (saving re-signs them) unless strict signing blocks them.
+      const { text: decrypted } = await decryptBinaryVerified(encrypted, privateKey, account.publicKey, {
+        requireSignature: !!account.strictSigning,
+      });
       const parsed = splitEntryContent(decrypted);
       setPassword(parsed.password);
       setOtpUri(parsed.otpUri);

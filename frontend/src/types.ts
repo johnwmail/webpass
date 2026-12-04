@@ -8,6 +8,7 @@ export interface Account {
   apiUrlIv: string;         // base64
   label?: string;           // optional friendly name
   signEntries?: boolean;    // sign new/edited entries with the PGP key (this device)
+  strictSigning?: boolean;  // block unsigned entries on open/edit (implies signEntries; this device)
 }
 
 // Entry metadata from API

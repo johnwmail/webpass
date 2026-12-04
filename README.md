@@ -20,7 +20,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
 - **Account management** — Clear local data or permanently delete account with passphrase confirmation
-- **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected
+- **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries
 - **Argon2id key protection (optional)** — stronger at-rest protection for the private key
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
 - **PGP key auto-lock** — Decrypted PGP key auto-locks after 30s of inactivity
@@ -175,20 +175,29 @@ and the server is not involved.
 
 ### Entry signing (integrity)
 
-Entries are encrypted to your **public** key, which the server and a Git remote
-also know. Without a signature they could swap an entry for one they crafted
+Entries are encrypted to your public key, which the server and a Git remote
+also have, so an attacker who controls either could swap in a different entry
 and WebPass could not tell. With **Settings → Entry Signing → Sign new and
 edited entries**, each saved entry is signed with your private key
 (sign-then-encrypt) and the signature is verified whenever an entry is opened.
 
-- Opt-in and per device; nothing changes until you enable it. Saving an entry
-  then asks for your PGP passphrase when the key is locked.
+- Opt-in and per device; nothing changes until you enable it. Saving a signed
+  entry (new or edited) needs your PGP passphrase when the key is locked.
 - A signature that is present but invalid **blocks** the entry ("Signature check
   failed…"), whether or not signing is enabled.
 - With signing enabled, entries without a signature (created earlier, imported,
   or changed outside WebPass) show a warning. **Sign all entries** signs every
   entry that is not signed yet; entries that fail to decrypt or verify are
-  skipped and listed.
+  skipped and listed. Signing all needs your PGP passphrase when the key is
+  locked.
+- **Strict: block unsigned entries** (per device, off by default) refuses to open
+  or edit an entry without a signature, so an attacker cannot downgrade a signed
+  entry to an unsigned copy. Turning it on needs signing enabled and your PGP
+  passphrase (the check decrypts every entry); it is refused while any entry is
+  still unsigned, and the message lists them. Turning signing off also turns
+  strict mode off. "Sign all entries" still works in strict mode.
+- Strict mode is only as strong as the device it is set on: it is stored with the
+  account in this browser's IndexedDB and is not synced to other devices.
 - Signed entries remain normal OpenPGP messages: `gpg`/`pass` can still decrypt
   them (and `gpg` will verify the signature).
 
@@ -313,7 +322,7 @@ there is no new database migration. Things to check:
 | Push/pull budget (20 / 10 min / account) | Scripted sync | Raise `GIT_SYNC_RATE_LIMIT` |
 | Audit log pruning (90 days / 5000 rows per account) | Anyone keeping older audit rows | Raise `AUDIT_RETENTION_DAYS` / `AUDIT_MAX_ROWS_PER_ACCOUNT` |
 | Registration code lock-out | Many failed guesses (30/hour, all clients) | Wait, or raise `REGISTRATION_MAX_FAILURES` |
-| Entry signing, Argon2id | Nobody unless enabled | Opt-in under Settings |
+| Entry signing, strict signing, Argon2id | Nobody unless enabled | Opt-in under Settings |
 
 Rollback to v0.10.x needs no database restore for this release, but v2
 transfers and signed entries created meanwhile are not understood by the old
@@ -490,7 +499,7 @@ All endpoints require JWT authentication except where noted.
 - **Passkeys / WebAuthn** — Face ID, Touch ID and security keys as a second factor; password is still required first, TOTP and recovery codes remain as fallback
 - **PGP passphrase rotation** — client-side re-wrap of the same key; fingerprint/entries/server unchanged; other devices and exported backups must be updated
 - **Encrypted device transfer (v2)** — pairing code + random link secret (URL fragment) derive the keys client-side (PBKDF2 → HKDF); the ciphertext is held **in server memory only** for 15 minutes (never written to disk) and is only released to the holder of the one-time link token; single-use link/QR; the target device proves the code with an HMAC proof; approve/deny need a secret only the source device holds; the source device shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code, link secret or PGP passphrase
-- **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry
+- **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry; optional strict mode also blocks unsigned entries (downgrade protection, per device)
 - **Trusted proxy model** — `X-Forwarded-For`/`X-Real-IP` and `X-Forwarded-Proto` are honoured only from `TRUSTED_PROXIES`; `REQUIRE_HTTPS` without it logs a warning
 - **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)
 - **Registration code lock-out** — a global failed-guess budget (`REGISTRATION_MAX_FAILURES`/hour) stops distributed enumeration of the 6-digit code

@@ -16,6 +16,7 @@ import {
   decryptBinary,
   decryptBinaryVerified,
   InvalidSignatureError,
+  UnsignedEntryError,
   getKeyProtection,
   WrongKeyError,
   deriveKey,
@@ -362,6 +363,19 @@ describe('entry signing (sign-then-encrypt)', () => {
     const enc = await encryptBinary('hunter2', kp.publicKey);
     const res = await decryptBinaryVerified(enc, key, kp.publicKey);
     expect(res).toEqual({ text: 'hunter2', signature: 'unsigned' });
+  });
+
+  it('blocks unsigned entries when a signature is required (strict signing)', async () => {
+    const enc = await encryptBinary('hunter2', kp.publicKey);
+    await expect(
+      decryptBinaryVerified(enc, key, kp.publicKey, { requireSignature: true })
+    ).rejects.toBeInstanceOf(UnsignedEntryError);
+  });
+
+  it('still opens signed entries when a signature is required', async () => {
+    const enc = await encryptBinary('hunter2', kp.publicKey, key);
+    const res = await decryptBinaryVerified(enc, key, kp.publicKey, { requireSignature: true });
+    expect(res).toEqual({ text: 'hunter2', signature: 'valid' });
   });
 
   it('rejects an entry forged by someone who only knows the public key', async () => {

@@ -29,7 +29,7 @@ WebPass is a zero-knowledge password manager with:
 │   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
 │   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
 │   │   ├── components/TransferRestore.tsx   # New device restore UI
-│   │   └── components/SigningSettings.tsx   # Entry signing toggle + sign-all
+│   │   └── components/SigningSettings.tsx   # Entry signing, strict mode + sign-all
 │   ├── index.html
 │   ├── embed.go        # //go:embed all:dist — embeds built SPA into the binary
 │   ├── dist/           # Vite build output (gitignored; .gitkeep placeholder committed)
@@ -240,14 +240,25 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
 - Entries are encrypted to the public key, which the server and a Git remote
  also know. `Account.signEntries` (IndexedDB, per device) makes the client
  sign-then-encrypt (`encryptBinary(text, publicKey, signingKey)`).
-- `decryptBinaryVerified()` returns `valid` / `unsigned`; a present-but-invalid
- signature throws `InvalidSignatureError` and blocks the entry (always, even if
- signing is off). Unsigned entries only warn when signing is enabled.
-- Saving with signing on needs the unlocked key (passphrase prompt otherwise).
- Settings → Entry Signing (`SigningSettings.tsx`) has the toggle and
- "Sign all entries" (skips already signed/undecryptable entries).
+- `decryptBinaryVerified(enc, key, publicKey, { requireSignature })` returns
+ `valid` / `unsigned`; a present-but-invalid signature throws
+ `InvalidSignatureError` and blocks the entry (always, even if signing is off).
+ Unsigned entries only warn when signing is enabled, unless
+ `requireSignature` is set, in which case they throw `UnsignedEntryError`.
+- `Account.strictSigning` (IndexedDB, per device; implies `signEntries`) is
+ "strict mode": `useEntry` (view) and `EntryForm` (edit) pass
+ `requireSignature: !!account.strictSigning`. Enabling it checks every entry
+ (needs the unlocked key) and is refused while any entry is unsigned; turning
+ signing off clears it. "Sign all entries" does not enforce it, so it still
+ works in strict mode.
+- Saving with signing on needs the unlocked key (passphrase prompt otherwise);
+ enabling strict mode and "Sign all entries" also prompt when the key is locked.
+ Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
+ strict toggle (`data-testid="strict-signing-toggle"`) and "Sign all entries"
+ (skips already signed/undecryptable entries).
 - The server is unchanged: signatures live inside the encrypted blob. Tests:
- `frontend/src/lib/crypto.test.ts`, `frontend/tests/e2e/signing.spec.ts`.
+ `frontend/src/lib/crypto.test.ts`, `frontend/tests/e2e/signing.spec.ts`
+ (including the strict-mode downgrade case).
 
 ## Argon2id key protection (opt-in)
 
