@@ -157,14 +157,21 @@ test.describe('Entry signing', () => {
     }
 
     // The imported copy verifies; without signing it would be flagged unsigned.
+    // The key is usually still cached from the signing prompt; if it locked in
+    // the meantime, the entry shows a Decrypt button instead.
     await openEntry(page, 'import-source');
+    const signature = page.getByTestId('entry-signature');
     const decryptButton = page.getByRole('button', { name: /^Decrypt$/ });
+    await Promise.race([
+      signature.waitFor({ timeout: 20000 }).catch(() => {}),
+      decryptButton.waitFor({ timeout: 20000 }).catch(() => {}),
+    ]);
     if (await decryptButton.isVisible().catch(() => false)) {
       await decryptButton.click();
       await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
       await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     }
-    await expect(page.getByTestId('entry-signature')).toBeVisible({ timeout: 20000 });
+    await expect(signature).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
   });
 
