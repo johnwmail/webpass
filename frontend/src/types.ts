@@ -9,6 +9,8 @@ export interface Account {
   label?: string;           // optional friendly name
   signEntries?: boolean;    // sign new/edited entries with the PGP key (this device)
   strictSigning?: boolean;  // block unsigned entries on open/edit (implies signEntries; this device)
+  policyVersion?: number;   // highest account policy version seen on this device (anti-rollback)
+  policyStrict?: boolean;   // strict mode as set by the last verified account policy
 }
 
 // Entry metadata from API

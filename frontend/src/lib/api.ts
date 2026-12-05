@@ -1,6 +1,14 @@
 import type { EntryMeta } from '../types';
 import type { KeyTransferEnvelope } from './keyTransfer';
 
+/** The server holds a policy with an equal or newer version (HTTP 409). */
+export class PolicyConflictError extends Error {
+  constructor() {
+    super('A newer account policy already exists on the server');
+    this.name = 'PolicyConflictError';
+  }
+}
+
 export class ApiClient {
   baseUrl: string;
   token: string | null = null; // Kept for backward compatibility, not used for auth
@@ -525,6 +533,31 @@ export class ApiClient {
       throw new Error(`Key transfer status failed (${res.status})`);
     }
     return res.json();
+  }
+
+  /** GET /api/:fp/policy — account-wide policy (opaque, client-signed blob) */
+  async getPolicy(): Promise<{ version: number; policy: string | null }> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/policy`), {
+      headers: this.headers(),
+      credentials: 'include',
+    });
+    if (!res.ok) throw new Error(`Get policy failed (${res.status})`);
+    return res.json();
+  }
+
+  /** PUT /api/:fp/policy — store a signed policy; the version must increase */
+  async putPolicy(version: number, policy: string): Promise<void> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/policy`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ version, policy }),
+    });
+    if (res.status === 409) throw new PolicyConflictError();
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Put policy failed (${res.status})` }));
+      throw new Error(err.error || `Put policy failed (${res.status})`);
+    }
   }
 
   /** POST /api/logout — clear auth cookie */

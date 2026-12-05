@@ -1,7 +1,15 @@
 import { useState, useCallback, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { decryptPrivateKey, decryptBinaryVerified, WrongKeyError, type EntrySignature } from '../lib/crypto';
+import {
+  decryptPrivateKey,
+  decryptBinaryVerified,
+  WrongKeyError,
+  InvalidSignatureError,
+  UnsignedEntryError,
+  type EntrySignature,
+} from '../lib/crypto';
+import { awaitPolicySync } from '../lib/policy';
 import { splitEntryContent } from '../lib/otp';
 import { useClipboard } from './useClipboard';
 import { useKeyLock } from './useKeyLock';
@@ -20,6 +28,8 @@ export interface EntryState {
   signature: EntrySignature | null;
   /** Whether entry signing is enabled on this device (unsigned entries then deserve a warning). */
   signingEnabled: boolean;
+  /** The entry was refused because of its signature (invalid, or unsigned under strict mode). */
+  signatureBlocked: boolean;
 }
 
 export function useEntry(path: string, onEdit: () => void, onDelete: () => void) {
@@ -35,6 +45,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
     autoHidden: false,
     signature: null,
     signingEnabled: false,
+    signatureBlocked: false,
   });
 
   const copyTimerRef = useRef<number | null>(null);
@@ -46,11 +57,13 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
   };
 
   const handleDecrypt = useCallback(async (passphrase: string) => {
-    setState(s => ({ ...s, decrypting: true, error: '', needsReencrypt: false }));
+    setState(s => ({ ...s, decrypting: true, error: '', needsReencrypt: false, signatureBlocked: false }));
     try {
       const fp = session.fingerprint;
       if (!fp || !session.api) throw new Error('Not logged in');
 
+      // The account policy may switch strict mode on; don't open entries before it is applied.
+      await awaitPolicySync();
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
       let privateKey = session.getCachedPrivateKey();
@@ -81,7 +94,9 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       if (e instanceof WrongKeyError) {
         setState(s => ({ ...s, needsReencrypt: true }));
       } else {
-        setState(s => ({ ...s, error: e.message || 'Decryption failed' }));
+        const signatureBlocked =
+          e instanceof InvalidSignatureError || e instanceof UnsignedEntryError;
+        setState(s => ({ ...s, error: e.message || 'Decryption failed', signatureBlocked }));
       }
     }
     setState(s => ({ ...s, decrypting: false }));
@@ -122,6 +137,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       autoHidden: false,
       signature: null,
       signingEnabled: false,
+      signatureBlocked: false,
     });
   }, [path]);
 
@@ -159,6 +175,27 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
     return state.error;
   }, [state.error]);
 
+  /**
+   * Download the stored entry exactly as the server has it (still encrypted),
+   * e.g. to inspect one that was blocked with `gpg --decrypt`.
+   */
+  const downloadRaw = useCallback(async () => {
+    try {
+      if (!session.api) throw new Error('Not logged in');
+      const blob = await session.api.getEntry(path);
+      const url = URL.createObjectURL(new Blob([blob as BlobPart], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${path.split('/').pop() || 'entry'}.gpg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e: any) {
+      setState(s => ({ ...s, error: e.message || 'Download failed' }));
+    }
+  }, [path]);
+
   // Cleanup timers on unmount
   useEffect(() => {
     return () => {
@@ -174,5 +211,6 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
     handleDelete,
     cancelDelete,
     showError,
+    downloadRaw,
   };
 }

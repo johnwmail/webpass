@@ -159,4 +159,140 @@ test.describe('Entry signing', () => {
     await expect(page.getByText(/Blocked by strict signing/)).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
   });
+
+  test('account-wide strict mode reaches a fresh device, ignores a forged policy and can be lifted', async ({ page }) => {
+    test.setTimeout(300000);
+    testUser = await generateTestUser();
+    const pgpPassphrase = await registerAndLogin(page, testUser);
+
+    const unlockPrompt = async () => {
+      await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+      await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    };
+    // IndexedDB account flags of the logged-in account (what makes up "this device").
+    const readFlags = () =>
+      page.evaluate(async () => {
+        const fp = (window as any).__webpass.session.fingerprint;
+        const db: IDBDatabase = await new Promise((res, rej) => {
+          const r = indexedDB.open('webpass');
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        const acc: any = await new Promise((res, rej) => {
+          const r = db.transaction('accounts').objectStore('accounts').get(fp);
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        db.close();
+        return {
+          signEntries: !!acc.signEntries,
+          strictSigning: !!acc.strictSigning,
+          policyVersion: acc.policyVersion ?? 0,
+          policyStrict: !!acc.policyStrict,
+        };
+      });
+    // Forget every signing setting, as on a browser that has never been configured.
+    const resetDeviceFlags = () =>
+      page.evaluate(async () => {
+        const fp = (window as any).__webpass.session.fingerprint;
+        const db: IDBDatabase = await new Promise((res, rej) => {
+          const r = indexedDB.open('webpass');
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        const acc: any = await new Promise((res, rej) => {
+          const r = db.transaction('accounts').objectStore('accounts').get(fp);
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+        for (const k of ['signEntries', 'strictSigning', 'policyVersion', 'policyStrict']) delete acc[k];
+        await new Promise<void>((res, rej) => {
+          const tx = db.transaction('accounts', 'readwrite');
+          tx.objectStore('accounts').put(acc);
+          tx.oncomplete = () => res();
+          tx.onerror = () => rej(tx.error);
+        });
+        db.close();
+      });
+    const reloadToMain = async () => {
+      await page.reload();
+      await page.getByText('Select an entry or create a new one').waitFor({ timeout: 30000 });
+    };
+
+    // A legacy, unsigned entry; keep its raw blob for the downgrade attempt.
+    await createEntry(page, 'Signing', 'epsilon-old', 'epsilon-secret-345');
+    await page.getByText('Signing', { exact: false }).waitFor({ timeout: 30000 });
+    const unsignedBlob: number[] = await page.evaluate(async () => {
+      const session = (window as any).__webpass.session;
+      return Array.from(await session.api.getEntry('Signing/epsilon-old') as Uint8Array);
+    });
+
+    // Device A: enforcing account-wide is refused while an entry is unsigned.
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByRole('heading', { name: 'Entry Signing' }).waitFor({ timeout: 5000 });
+    await page.getByTestId('strict-account-toggle').click();
+    await unlockPrompt();
+    await expect(page.getByText(/Run "Sign all entries" first/)).toBeVisible({ timeout: 30000 });
+    await expect(page.getByTestId('strict-account-toggle')).not.toBeChecked();
+
+    // Sign everything, then enforce account-wide.
+    await page.getByRole('button', { name: 'Sign all entries' }).click();
+    await expect(page.getByTestId('signing-message')).toContainText(/Signed 1 entry/i, { timeout: 30000 });
+    await page.getByTestId('strict-account-toggle').click();
+    await expect(page.getByTestId('signing-message')).toContainText(/enforced on all your devices/i, { timeout: 30000 });
+    await expect(page.getByTestId('strict-account-toggle')).toBeChecked();
+    // The per-device switches follow the policy and are locked while it is on.
+    await expect(page.getByTestId('strict-signing-toggle')).toBeChecked();
+    await expect(page.getByTestId('strict-signing-toggle')).toBeDisabled();
+    await expect(page.getByTestId('sign-entries-toggle')).toBeDisabled();
+    expect(await readFlags()).toMatchObject({ signEntries: true, strictSigning: true, policyStrict: true });
+    expect((await readFlags()).policyVersion).toBeGreaterThanOrEqual(1);
+    await page.getByRole('button', { name: '✕' }).first().click();
+
+    // Device B: nothing configured locally. After login the signed policy is applied.
+    await resetDeviceFlags();
+    expect(await readFlags()).toMatchObject({ signEntries: false, strictSigning: false, policyStrict: false });
+    await reloadToMain();
+    await expect
+      .poll(readFlags, { timeout: 30000 })
+      .toMatchObject({ signEntries: true, strictSigning: true, policyStrict: true });
+
+    // The unsigned copy put back on the server is now refused, and can be downloaded for gpg.
+    await page.evaluate(async (blob) => {
+      const session = (window as any).__webpass.session;
+      await session.api.putEntry('Signing/epsilon-old', new Uint8Array(blob));
+    }, unsignedBlob);
+    await openEntry(page, 'epsilon-old');
+    await page.getByRole('button', { name: /^Decrypt$/ }).click();
+    await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    await expect(page.getByText(/Blocked by strict signing/)).toBeVisible({ timeout: 30000 });
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('download-raw-entry').click(),
+    ]);
+    expect(download.suggestedFilename()).toBe('epsilon-old.gpg');
+
+    // A forged (unsigned) policy with a higher version is ignored and reported.
+    await page.evaluate(async () => {
+      const session = (window as any).__webpass.session;
+      await session.api.putPolicy(99, 'not a signed policy');
+    });
+    await reloadToMain();
+    await expect(page.getByTestId('policy-warning')).toContainText(/failed verification/i, { timeout: 30000 });
+    expect(await readFlags()).toMatchObject({ strictSigning: true, policyStrict: true });
+
+    // The owner can lift it again: version 100 supersedes the junk, and the switches unlock.
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByRole('heading', { name: 'Entry Signing' }).waitFor({ timeout: 5000 });
+    await page.getByTestId('strict-account-toggle').click();
+    await unlockPrompt();
+    await expect(page.getByTestId('signing-message')).toContainText(/no longer enforced/i, { timeout: 30000 });
+    await expect(page.getByTestId('strict-account-toggle')).not.toBeChecked();
+    await expect(page.getByTestId('strict-signing-toggle')).not.toBeChecked();
+    // Signing stays on and the per-device switches are usable again.
+    await expect(page.getByTestId('strict-signing-toggle')).toBeEnabled();
+    await expect(page.getByTestId('sign-entries-toggle')).toBeEnabled();
+    expect(await readFlags()).toMatchObject({ strictSigning: false, policyStrict: false, policyVersion: 100 });
+  });
 });

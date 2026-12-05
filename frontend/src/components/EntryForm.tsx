@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
 import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, WrongKeyError, type PrivateKey } from '../lib/crypto';
+import { awaitPolicySync } from '../lib/policy';
 import { parseOTPURI, getTOTPErrorHint, splitEntryContent, buildEntryContent } from '../lib/otp';
 import { PassphrasePrompt } from './PassphrasePrompt';
 import { ReencryptDialog } from './ReencryptDialog';
@@ -50,6 +51,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       const fp = session.fingerprint;
       if (!fp || !session.api) throw new Error('Not logged in');
 
+      await awaitPolicySync();
       let privateKey = session.getCachedPrivateKey();
       if (!privateKey) {
         const account = await getAccount(fp);
@@ -102,6 +104,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
     try {
       const fp = session.fingerprint;
       if (!fp || !session.api) throw new Error('Not logged in');
+      await awaitPolicySync();
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
 

@@ -20,7 +20,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
 - **Account management** — Clear local data or permanently delete account with passphrase confirmation
-- **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries
+- **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries, on one device or all of them
 - **Argon2id key protection (optional)** — stronger at-rest protection for the private key
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
 - **PGP key auto-lock** — Decrypted PGP key auto-locks after 30s of inactivity
@@ -196,8 +196,26 @@ edited entries**, each saved entry is signed with your private key
   passphrase (the check decrypts every entry); it is refused while any entry is
   still unsigned, and the message lists them. Turning signing off also turns
   strict mode off. "Sign all entries" still works in strict mode.
-- Strict mode is only as strong as the device it is set on: it is stored with the
-  account in this browser's IndexedDB and is not synced to other devices.
+- **Enforce strict mode on all my devices** (off by default) turns it on everywhere
+  at once. It does the same entry check as strict mode, then signs a small
+  *account policy* with your PGP private key and stores it on the server (needs
+  your PGP passphrase). Each device verifies the policy against your public key
+  after login and switches signing and strict mode on; the per-device switches
+  are locked while it is on. Turning it off publishes a newer policy that lifts
+  it on every device.
+  - The server only stores the signed blob. It cannot read a secret from it or
+    forge it: a policy is bound to your account fingerprint and has a version
+    that only increases, and each device remembers the highest version it has
+    seen, so a bad, forged or older policy is ignored and reported with a
+    warning banner (a device never relaxes because of it).
+  - A device that has never seen a policy cannot tell that the server withheld
+    it or replayed an older signed one; the first login on a new browser
+    therefore trusts the server once. Without the account-wide option, strict
+    mode is a per-device setting stored in that browser's IndexedDB.
+- Entries are only checked when you open them (listing, searching and Git
+  sync do not verify signatures). If an entry is blocked (bad signature, or
+  unsigned under strict mode), **Download encrypted entry (.gpg)** saves it as
+  stored on the server so you can inspect it offline with `gpg --decrypt`.
 - Signed entries remain normal OpenPGP messages: `gpg`/`pass` can still decrypt
   them (and `gpg` will verify the signature).
 
@@ -305,6 +323,19 @@ never remove or rename. Upgrading from older versions (e.g. `v0.4.6`) to latest 
 **Rollback ❌** — Not supported. Because sqlc generates `SELECT *` queries, the old
 binary will fail to scan rows if new columns were added. To downgrade, restore both
 the binary and the database from backup.
+
+### Upgrading from v0.11.x
+
+Replace the binary (the embedded SPA comes with it). Nothing needs preparing:
+
+- One new migration (`016-account-policy`) adds an `account_policy` table. It
+  runs automatically and only adds a table, so rolling back to v0.11.x needs no
+  database restore (the old binary ignores the table).
+- New features are opt-in: **Strict: block unsigned entries** and **Enforce
+  strict mode on all my devices** under Settings → Entry Signing. Run **Sign
+  all entries** once per account first (strict mode refuses while any entry is
+  unsigned), then switch strict mode on for this device or for all devices.
+- A v0.11.x client ignores the account policy; its own settings are unaffected.
 
 ### Upgrading from v0.10.x
 
@@ -420,6 +451,8 @@ All endpoints require JWT authentication except where noted.
 | POST   | `/api/{fingerprint}/password`     | JWT   | Change password (revokes other sessions)         |
 | POST   | `/api/{fingerprint}/sessions/revoke` | JWT | Revoke all sessions (log out everywhere)        |
 | GET    | `/api/{fingerprint}/audit`       | JWT   | Recent security events for the account           |
+| GET    | `/api/{fingerprint}/policy`      | JWT   | Account policy: signed blob + version (`null` if none) |
+| PUT    | `/api/{fingerprint}/policy`      | JWT   | Store a newer client-signed policy (`{version, policy}`; version must increase) |
 
 ### Device Transfer
 
@@ -499,7 +532,7 @@ All endpoints require JWT authentication except where noted.
 - **Passkeys / WebAuthn** — Face ID, Touch ID and security keys as a second factor; password is still required first, TOTP and recovery codes remain as fallback
 - **PGP passphrase rotation** — client-side re-wrap of the same key; fingerprint/entries/server unchanged; other devices and exported backups must be updated
 - **Encrypted device transfer (v2)** — pairing code + random link secret (URL fragment) derive the keys client-side (PBKDF2 → HKDF); the ciphertext is held **in server memory only** for 15 minutes (never written to disk) and is only released to the holder of the one-time link token; single-use link/QR; the target device proves the code with an HMAC proof; approve/deny need a secret only the source device holds; the source device shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code, link secret or PGP passphrase
-- **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry; optional strict mode also blocks unsigned entries (downgrade protection, per device)
+- **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry; optional strict mode also blocks unsigned entries (downgrade protection), per device or enforced on all devices through a PGP-signed, versioned account policy the server cannot forge or roll back
 - **Trusted proxy model** — `X-Forwarded-For`/`X-Real-IP` and `X-Forwarded-Proto` are honoured only from `TRUSTED_PROXIES`; `REQUIRE_HTTPS` without it logs a warning
 - **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)
 - **Registration code lock-out** — a global failed-guess budget (`REGISTRATION_MAX_FAILURES`/hour) stops distributed enumeration of the 6-digit code

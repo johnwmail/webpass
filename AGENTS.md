@@ -17,6 +17,7 @@ WebPass is a zero-knowledge password manager with:
 │   ├── server.go        # HTTP handlers + auth middleware
 │   ├── git.go           # Git sync service (push, pull, reset)
 │   ├── keytransfer.go   # Temporary client-encrypted key transfer
+│   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
 │   └── registration.go  # TOTP-based registration code validation
 ├── db/
 │   ├── db.go           # SQLite connection + migrations
@@ -27,6 +28,7 @@ WebPass is a zero-knowledge password manager with:
 │   ├── public/_headers # Cloudflare Pages CSP/security headers
 │   ├── src/            # Preact components + logic
 │   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
+│   │   ├── lib/policy.ts             # Signed account policy: sign/verify, sync after login, publish
 │   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
 │   │   ├── components/TransferRestore.tsx   # New device restore UI
 │   │   └── components/SigningSettings.tsx   # Entry signing, strict mode + sign-all
@@ -256,9 +258,27 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
  strict toggle (`data-testid="strict-signing-toggle"`) and "Sign all entries"
  (skips already signed/undecryptable entries).
-- The server is unchanged: signatures live inside the encrypted blob. Tests:
- `frontend/src/lib/crypto.test.ts`, `frontend/tests/e2e/signing.spec.ts`
- (including the strict-mode downgrade case).
+- Signatures on entries live inside the encrypted blob; the server never sees
+ or checks them.
+- **Account-wide strict mode** ("Enforce strict mode on all my devices"):
+ `lib/policy.ts` signs `{type, fingerprint, version, strict, issued}` as an
+ OpenPGP cleartext message (`signCleartext`) and `PUT /api/{fp}/policy` stores
+ it as an opaque blob in `account_policy` (migration 016; `srv/policy.go`, the
+ server only enforces a strictly increasing `version`, max step 1000, max
+ 16 KiB, and never verifies or logs the blob). `MainApp` calls
+ `syncAccountPolicy()` after login; `evaluatePolicy()` verifies against the
+ account public key, requires the signed fingerprint and version to match,
+ applies only a version greater than `Account.policyVersion` (anti-rollback)
+ and never relaxes on an invalid, older or missing policy (`policy-warning`
+ banner instead). A strict policy sets `strictSigning` + `signEntries`; the
+ per-device toggles are disabled while `Account.policyStrict` is set.
+ `useEntry` / `EntryForm` call `awaitPolicySync()` before opening entries.
+- Blocked entries (`InvalidSignatureError` / `UnsignedEntryError`) offer
+ `Download encrypted entry (.gpg)` (`downloadRaw`, uses the existing
+ `GET /api/{fp}/entries/{path}`).
+- Tests: `frontend/src/lib/crypto.test.ts`, `frontend/src/lib/policy.test.ts`,
+ `srv/policy_test.go`, `frontend/tests/e2e/signing.spec.ts` (strict-mode
+ downgrade, account-wide policy on a fresh device, forged policy, lifting it).
 
 ## Argon2id key protection (opt-in)
 

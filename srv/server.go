@@ -242,6 +242,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/redeem", s.requireAuth(s.rateLimitMiddleware(s.handleRedeemKeyTransfer)))
 	mux.HandleFunc("DELETE /api/{fingerprint}/key-transfer", s.requireAuth(s.handleRevokeKeyTransfer))
 	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/status", s.requireAuth(s.handleKeyTransferStatus))
+	mux.HandleFunc("GET /api/{fingerprint}/policy", s.requireAuth(s.handleGetPolicy))
+	mux.HandleFunc("PUT /api/{fingerprint}/policy", s.requireAuth(s.handlePutPolicy))
 	mux.HandleFunc("GET /api/{fingerprint}/entries", s.requireAuth(s.handleListEntries))
 	mux.HandleFunc("POST /api/{fingerprint}/entries/move", s.requireAuth(s.handleMoveEntry))
 	mux.HandleFunc("GET /api/{fingerprint}/export", s.requireAuth(s.handleExport))
@@ -2045,6 +2047,12 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	if err := qtx.DeleteRecoveryCodes(ctx, fp); err != nil {
 		_ = tx.Rollback()
 		slog.Error("delete account: purge recovery codes", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if err := qtx.DeleteAccountPolicy(ctx, fp); err != nil {
+		_ = tx.Rollback()
+		slog.Error("delete account: purge policy", "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
