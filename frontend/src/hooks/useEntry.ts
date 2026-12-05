@@ -10,6 +10,7 @@ import {
   type EntrySignature,
 } from '../lib/crypto';
 import { awaitPolicySync } from '../lib/policy';
+import { isSigningEnabled } from '../lib/signing';
 import { splitEntryContent } from '../lib/otp';
 import { useClipboard } from './useClipboard';
 import { useKeyLock } from './useKeyLock';
@@ -88,7 +89,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
         content: parseEntryContent(decrypted),
         rawContent: decrypted,
         signature,
-        signingEnabled: !!account.signEntries,
+        signingEnabled: isSigningEnabled(account),
       }));
     } catch (e: any) {
       if (e instanceof WrongKeyError) {

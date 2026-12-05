@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/johnwmail/webpass/db/dbgen"
@@ -19,7 +23,37 @@ const (
 	// maxPolicyVersionStep stops a client from burning the version space: a new
 	// version may exceed the current one by at most this much.
 	maxPolicyVersionStep = 1000
+
+	defaultPolicyRateLimit = 30
+	policyRateWindow       = 10 * time.Minute
 )
+
+// policyRateLimit reads POLICY_RATE_LIMIT (1-1000, default 30): the number of
+// policy updates one account may store per 10 minutes. Publishing is rare, so
+// a stolen session must not be able to spam the version or audit log.
+func policyRateLimit() int {
+	raw := strings.TrimSpace(os.Getenv("POLICY_RATE_LIMIT"))
+	if raw == "" {
+		return defaultPolicyRateLimit
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= 1000 {
+		return v
+	}
+	slog.Warn("invalid POLICY_RATE_LIMIT, using default", "value", raw, "default", defaultPolicyRateLimit)
+	return defaultPolicyRateLimit
+}
+
+// policyLimit bounds policy updates per account. Every request counts,
+// successful or not. Wrap it inside requireAuth.
+func (s *Server) policyLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.policyLimiter.Allow("policy:" + r.PathValue("fingerprint")) {
+			http.Error(w, "too many policy updates, please try again later", http.StatusTooManyRequests)
+			return
+		}
+		next(w, r)
+	}
+}
 
 // GET /api/{fingerprint}/policy
 //

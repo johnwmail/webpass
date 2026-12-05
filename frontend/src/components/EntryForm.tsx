@@ -3,6 +3,7 @@ import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
 import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, WrongKeyError, type PrivateKey } from '../lib/crypto';
 import { awaitPolicySync } from '../lib/policy';
+import { isSigningEnabled } from '../lib/signing';
 import { parseOTPURI, getTOTPErrorHint, splitEntryContent, buildEntryContent } from '../lib/otp';
 import { PassphrasePrompt } from './PassphrasePrompt';
 import { ReencryptDialog } from './ReencryptDialog';
@@ -122,7 +123,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       // With entry signing enabled the PGP key is needed to sign the entry;
       // ask for the passphrase if the key is locked.
       let signingKey: PrivateKey | undefined;
-      if (account.signEntries) {
+      if (isSigningEnabled(account)) {
         signingKey = session.getCachedPrivateKey() ?? undefined;
         if (!signingKey) {
           if (!passphrase) {

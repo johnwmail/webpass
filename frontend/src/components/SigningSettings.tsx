@@ -3,6 +3,7 @@ import { session } from '../lib/session';
 import { getAccount, saveAccount } from '../lib/storage';
 import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, type PrivateKey } from '../lib/crypto';
 import { publishPolicy } from '../lib/policy';
+import { isSigningEnabled } from '../lib/signing';
 import type { Account } from '../types';
 import { PassphrasePrompt } from './PassphrasePrompt';
 
@@ -56,7 +57,7 @@ export function SigningSettings() {
     if (!fp) return;
     getAccount(fp)
       .then((a) => {
-        setEnabled(!!a?.signEntries);
+        setEnabled(isSigningEnabled(a));
         setStrict(!!a?.strictSigning);
         setAccountWide(!!a?.policyStrict);
       })

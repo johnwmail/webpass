@@ -61,13 +61,15 @@ export type ImportProgressCallback = (progress: ImportProgress) => void;
  * @param privateKey - Decrypted private key (imported from file)
  * @param accountPublicKey - Current account's public key (for re-encryption)
  * @param onProgress - Optional progress callback
+ * @param signingKey - When entry signing is on, sign each imported entry
  * @returns Array of entries ready for upload
  */
 export async function processImport(
   archiveFile: File,
   privateKey: openpgp.PrivateKey,
   accountPublicKey: string,
-  onProgress?: ImportProgressCallback
+  onProgress?: ImportProgressCallback,
+  signingKey?: openpgp.PrivateKey
 ): Promise<ImportEntry[]> {
   let extractedEntries: TarEntry[] = [];
   let passphraseForCleanup: string | null = null;
@@ -104,8 +106,9 @@ export async function processImport(
         // Decrypt with imported private key
         const plaintext = await decryptBinary(entry.content, privateKey);
 
-        // Re-encrypt with account public key
-        const encrypted = await encryptBinary(plaintext, accountPublicKey);
+        // Re-encrypt with account public key. With signing enabled this also
+        // signs, so strictly-checked devices can open the imported entries.
+        const encrypted = await encryptBinary(plaintext, accountPublicKey, signingKey);
 
         // Convert to base64 for JSON transport (backend expects base64-encoded binary)
         const base64Content = arrayBufferToBase64(encrypted);
@@ -226,6 +229,7 @@ export async function uploadImport(
  * @param apiClient - API client
  * @param fingerprint - User fingerprint
  * @param onProgress - Progress callback
+ * @param signingKey - When entry signing is on, sign each imported entry
  * @returns Import result
  */
 export async function importArchive(
@@ -236,14 +240,16 @@ export async function importArchive(
     importBatch: (entries: ImportEntry[]) => Promise<{ imported: number; errors?: Array<{ path: string; error: string }> }>;
   },
   fingerprint: string,
-  onProgress?: ImportProgressCallback
+  onProgress?: ImportProgressCallback,
+  signingKey?: openpgp.PrivateKey
 ): Promise<ImportResult> {
   // Process: extract, decrypt, re-encrypt
   const entries = await processImport(
     archiveFile,
     privateKey,
     accountPublicKey,
-    onProgress
+    onProgress,
+    signingKey
   );
 
   // Upload to server

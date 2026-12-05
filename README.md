@@ -579,6 +579,7 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `GIT_ALLOWED_HOSTS` | No | Comma-separated git host allowlist (subdomains included) |
 | `GIT_MAX_REPO_MB` | No | Max size of a cloned remote in MiB (default: 512, range 16-8192; clones are also capped at 100,000 files) |
 | `GIT_SYNC_RATE_LIMIT` | No | Push/pull operations per account per 10 minutes (default: 20, range 1-1000) |
+| `POLICY_RATE_LIMIT` | No | Account policy updates per account per 10 minutes (default: 30, range 1-1000) |
 | `AUDIT_RETENTION_DAYS` | No | Keep audit rows this long (default: 90, range 1-3650) |
 | `AUDIT_MAX_ROWS_PER_ACCOUNT` | No | Newest audit rows kept per account (default: 5000, range 100-1000000) |
 | `REQUIRE_HTTPS` | No | Reject plain-HTTP API calls and redirect pages to HTTPS (localhost exempt) |

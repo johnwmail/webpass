@@ -40,24 +40,25 @@ import (
 
 // Server is the WebPass API server.
 type Server struct {
-	DB           *sql.DB
-	Q            *dbgen.Queries
-	JWTKey       []byte
-	StaticDir    string // path to an on-disk frontend dist/ directory (optional)
-	StaticFS     fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
-	GitService   *GitService
-	Registration *RegistrationService
-	RateLimiter  *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter   *RateLimiter      // per-account budget for git push/pull
-	KeyTransfers *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop       chan struct{}     // closed on shutdown to stop background loops
-	bgOnce       sync.Once
-	hardLimit    time.Duration // hard limit (max session time)
-	softLimit    time.Duration // soft limit (browser closed detection)
-	cookieAuth   bool          // whether to use httpOnly cookies instead of localStorage
-	cookieDomain string        // optional cookie domain
-	bcryptCost   int           // bcrypt cost factor for password hashing
-	maxBodyBytes int64         // maximum accepted request body size in bytes
+	DB            *sql.DB
+	Q             *dbgen.Queries
+	JWTKey        []byte
+	StaticDir     string // path to an on-disk frontend dist/ directory (optional)
+	StaticFS      fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
+	GitService    *GitService
+	Registration  *RegistrationService
+	RateLimiter   *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter    *RateLimiter      // per-account budget for git push/pull
+	policyLimiter *RateLimiter      // per-account budget for policy updates
+	KeyTransfers  *keyTransferStore // temporary in-memory PGP key transfers
+	bgStop        chan struct{}     // closed on shutdown to stop background loops
+	bgOnce        sync.Once
+	hardLimit     time.Duration // hard limit (max session time)
+	softLimit     time.Duration // soft limit (browser closed detection)
+	cookieAuth    bool          // whether to use httpOnly cookies instead of localStorage
+	cookieDomain  string        // optional cookie domain
+	bcryptCost    int           // bcrypt cost factor for password hashing
+	maxBodyBytes  int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -74,6 +75,12 @@ func (s *Server) CloseDB() error {
 	s.bgOnce.Do(func() {
 		if s.bgStop != nil {
 			close(s.bgStop)
+		}
+		if s.gitLimiter != nil {
+			s.gitLimiter.Stop()
+		}
+		if s.policyLimiter != nil {
+			s.policyLimiter.Stop()
 		}
 	})
 	if s.KeyTransfers != nil {
@@ -196,6 +203,7 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 	// Initialize Rate Limiter
 	s.RateLimiter = NewRateLimiter()
 	s.gitLimiter = newRateLimiter(gitSyncRateLimit(), gitSyncRateWindow)
+	s.policyLimiter = newRateLimiter(policyRateLimit(), policyRateWindow)
 
 	// Temporary key transfers live in memory only (never written to disk).
 	s.KeyTransfers = NewKeyTransferStore()
@@ -243,7 +251,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/{fingerprint}/key-transfer", s.requireAuth(s.handleRevokeKeyTransfer))
 	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/status", s.requireAuth(s.handleKeyTransferStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/policy", s.requireAuth(s.handleGetPolicy))
-	mux.HandleFunc("PUT /api/{fingerprint}/policy", s.requireAuth(s.handlePutPolicy))
+	mux.HandleFunc("PUT /api/{fingerprint}/policy", s.requireAuth(s.policyLimit(s.handlePutPolicy)))
 	mux.HandleFunc("GET /api/{fingerprint}/entries", s.requireAuth(s.handleListEntries))
 	mux.HandleFunc("POST /api/{fingerprint}/entries/move", s.requireAuth(s.handleMoveEntry))
 	mux.HandleFunc("GET /api/{fingerprint}/export", s.requireAuth(s.handleExport))
