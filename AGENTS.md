@@ -104,6 +104,7 @@ npm run typecheck
 | `GIT_ALLOWED_HOSTS` | Optional comma-separated git host allowlist (matches subdomains) |
 | `GIT_MAX_REPO_MB` | Max size of a cloned remote in MiB (default: 512, range 16-8192; also capped at 100,000 files) |
 | `GIT_SYNC_RATE_LIMIT` | Git push/pull operations per account per 10 minutes (default: 20, range 1-1000) |
+| `POLICY_RATE_LIMIT` | Account policy updates per account per 10 minutes (default: 30, range 1-1000) |
 | `AUDIT_RETENTION_DAYS` | Audit log retention in days (default: 90, range 1-3650) |
 | `AUDIT_MAX_ROWS_PER_ACCOUNT` | Newest audit rows kept per account (default: 5000, range 100-1000000) |
 | `REQUIRE_HTTPS` | Force HTTPS for non-localhost requests (API 403, pages 308 redirect) |
@@ -253,9 +254,15 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  (needs the unlocked key) and is refused while any entry is unsigned; turning
  signing off clears it. "Sign all entries" does not enforce it, so it still
  works in strict mode.
+- `lib/signing.ts` exports `isSigningEnabled(account)`, which treats either flag
+ as on, so a strict device always signs its own saves (import included).
+- Import and re-encrypt also sign when signing is enabled
+ (`processImport(..., signingKey)` / `ReencryptDialog`). If the key is locked
+ they ask for the account passphrase instead of writing an unsigned entry.
 - Saving with signing on needs the unlocked key (passphrase prompt otherwise);
- enabling strict mode and "Sign all entries" also prompt when the key is locked.
- Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
+ enabling strict mode, "Sign all entries", import and re-encrypt also prompt
+ when the key is locked.
+- Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
  strict toggle (`data-testid="strict-signing-toggle"`) and "Sign all entries"
  (skips already signed/undecryptable entries).
 - Signatures on entries live inside the encrypted blob; the server never sees
@@ -265,20 +272,25 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  OpenPGP cleartext message (`signCleartext`) and `PUT /api/{fp}/policy` stores
  it as an opaque blob in `account_policy` (migration 016; `srv/policy.go`, the
  server only enforces a strictly increasing `version`, max step 1000, max
- 16 KiB, and never verifies or logs the blob). `MainApp` calls
- `syncAccountPolicy()` after login; `evaluatePolicy()` verifies against the
- account public key, requires the signed fingerprint and version to match,
- applies only a version greater than `Account.policyVersion` (anti-rollback)
- and never relaxes on an invalid, older or missing policy (`policy-warning`
- banner instead). A strict policy sets `strictSigning` + `signEntries`; the
- per-device toggles are disabled while `Account.policyStrict` is set.
- `useEntry` / `EntryForm` call `awaitPolicySync()` before opening entries.
+ 16 KiB, per-account updates bounded by `POLICY_RATE_LIMIT`, and never verifies
+ or logs the blob). `MainApp` calls `syncAccountPolicy()` after login and when
+ the tab becomes visible; it is throttled (5 minutes on success, 30 seconds
+ after a failure) and `useEntry` / `EntryForm` call `awaitPolicySync()` before
+ opening entries so a failed fetch is retried. `evaluatePolicy()` verifies
+ against the account public key, requires the signed fingerprint and version
+ to match, applies only a version greater than `Account.policyVersion`
+ (anti-rollback, and never merges an older patch), and never relaxes on an
+ invalid, older, missing or unreachable policy (`policy-warning` banner
+ instead). A strict policy sets `strictSigning` + `signEntries`; the per-device
+ toggles are disabled while `Account.policyStrict` is set.
 - Blocked entries (`InvalidSignatureError` / `UnsignedEntryError`) offer
  `Download encrypted entry (.gpg)` (`downloadRaw`, uses the existing
  `GET /api/{fp}/entries/{path}`).
 - Tests: `frontend/src/lib/crypto.test.ts`, `frontend/src/lib/policy.test.ts`,
+ `frontend/src/lib/policy_warning.test.ts`, `frontend/src/lib/import.test.ts`,
  `srv/policy_test.go`, `frontend/tests/e2e/signing.spec.ts` (strict-mode
- downgrade, account-wide policy on a fresh device, forged policy, lifting it).
+ downgrade, account-wide policy on a fresh device, forged policy, lifting it,
+ signing on import).
 
 ## Argon2id key protection (opt-in)
 

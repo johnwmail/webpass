@@ -1,7 +1,10 @@
 import { useState, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
-import { importPrivateKey, clearSensitiveData } from '../lib/crypto';
+import { getAccount } from '../lib/storage';
+import { importPrivateKey, decryptPrivateKey, clearSensitiveData, type PrivateKey } from '../lib/crypto';
+import { isSigningEnabled } from '../lib/signing';
 import { importArchive, type ImportProgress } from '../lib/import';
+import { PassphrasePrompt } from './PassphrasePrompt';
 import type * as openpgp from 'openpgp';
 
 interface Props {
@@ -17,6 +20,7 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
   const [error, setError] = useState('');
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
+  const [showSignPrompt, setShowSignPrompt] = useState(false);
 
   const archiveInputRef = useRef<HTMLInputElement>(null);
   const keyInputRef = useRef<HTMLInputElement>(null);
@@ -59,9 +63,14 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
     }
   };
 
-  const handleImport = async () => {
-    if (!archiveFile || !keyData || !passphrase || !session.api) {
+  const startImport = async (signingKey?: PrivateKey) => {
+    if (!archiveFile || !keyData || !session.api) {
       setError('Please fill in all fields');
+      return;
+    }
+    const fp = session.fingerprint;
+    if (!fp) {
+      setError('Not logged in');
       return;
     }
 
@@ -71,6 +80,9 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
     let privateKey: openpgp.PrivateKey | null = null;
 
     try {
+      const account = await getAccount(fp);
+      if (!account) throw new Error('Account not found');
+
       // Step 1: Import and decrypt private key (supports both armored and binary)
       privateKey = await importPrivateKey(keyData, passphrase);
 
@@ -78,27 +90,24 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
       setPassphrase('');
       clearSensitiveData(passphrase);
 
-      // Step 2: Get account public key
-      const account = session.getState();
-      if (!account.publicKey) {
-        throw new Error('Account public key not found');
-      }
-
-      // Step 3: Process and import archive
+      // Step 2: Process and import archive. With entry signing enabled the
+      // re-encrypted entries are signed too, otherwise strict devices would
+      // refuse to open them.
       const result = await importArchive(
         archiveFile,
         privateKey,
         account.publicKey,
         session.api,
-        session.fingerprint || '',
-        setProgress
+        fp,
+        setProgress,
+        signingKey
       );
 
-      // Step 4: Clear private key from memory
+      // Step 3: Clear private key from memory
       clearSensitiveData(privateKey);
       privateKey = null;
 
-      // Step 5: Notify success
+      // Step 4: Notify success
       onSuccess?.(result.imported);
       onClose();
 
@@ -123,6 +132,52 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
     } finally {
       setImporting(false);
     }
+  };
+
+  const handleImport = async () => {
+    if (!archiveFile || !keyData || !passphrase || !session.api) {
+      setError('Please fill in all fields');
+      return;
+    }
+
+    const fp = session.fingerprint;
+    const account = fp ? await getAccount(fp) : null;
+    const cached = session.getCachedPrivateKey();
+    if (isSigningEnabled(account) && !cached) {
+      // Check the source key first, so a wrong passphrase is reported before
+      // the account key is requested for signing.
+      try {
+        clearSensitiveData(await importPrivateKey(keyData, passphrase));
+      } catch {
+        setError('Invalid passphrase for private key. Please try again.');
+        setPassphrase('');
+        return;
+      }
+      setShowSignPrompt(true);
+      return;
+    }
+
+    await startImport(cached ?? undefined);
+  };
+
+  const handleSignPassphrase = async (accountPassphrase: string) => {
+    setShowSignPrompt(false);
+    const fp = session.fingerprint;
+
+    let key: PrivateKey;
+    try {
+      const account = fp ? await getAccount(fp) : null;
+      if (!account) throw new Error('Account not found');
+      key = await decryptPrivateKey(account.privateKey, accountPassphrase);
+    } catch {
+      setError(
+        'Could not unlock your PGP key. Entry signing is enabled, so imported entries must be signed.'
+      );
+      return;
+    }
+
+    session.setCachedPrivateKey(key);
+    await startImport(key);
   };
 
   const isFormValid = archiveFile && keyData && passphrase && !importing;
@@ -244,6 +299,15 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
               data-1p-ignore="true"
             />
           </div>
+
+          {showSignPrompt && (
+            <PassphrasePrompt
+              title="Sign imported entries"
+              message="Entry signing is enabled on this device. Enter your PGP passphrase so the imported entries are signed; unsigned entries would be blocked by strict mode."
+              onSubmit={(p) => void handleSignPassphrase(p)}
+              onCancel={() => setShowSignPrompt(false)}
+            />
+          )}
 
           {/* Actions */}
           <div style="display: flex; justify-content: flex-end; gap: 12px; border-top: 1px solid var(--border); padding-top: 16px;">

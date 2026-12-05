@@ -107,6 +107,67 @@ test.describe('Entry signing', () => {
     await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
   });
 
+  test('signs imported entries and asks for the account key when locked', async ({ page }) => {
+    test.setTimeout(300000);
+    testUser = await generateTestUser();
+    const pgpPassphrase = await registerAndLogin(page, testUser);
+
+    // An entry written before signing was enabled (unsigned on the server).
+    await createEntry(page, 'Signing', 'import-source', 'import-secret-111');
+    await page.getByText('Signing', { exact: false }).waitFor({ timeout: 30000 });
+
+    // Turn signing on; the PGP key stays locked.
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByRole('heading', { name: 'Entry Signing' }).waitFor({ timeout: 5000 });
+    await page.getByTestId('sign-entries-toggle').check();
+    await expect(page.getByTestId('signing-message')).toContainText(/enabled/i);
+
+    // Export the vault and the (passphrase-protected) private key.
+    const [storeDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: /Export All/ }).click(),
+    ]);
+    const storePath = await storeDownload.path();
+    const [keyDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: /Export Private Key/ }).click(),
+    ]);
+    const keyPath = await keyDownload.path();
+
+    // Import it back. Signing is on and the key is locked, so the import must
+    // ask for the account passphrase and re-encrypt the entries signed.
+    await page.getByRole('button', { name: /Import .password-store/ }).click();
+    await page.getByText('Import Password Store').waitFor({ timeout: 10000 });
+    await page.locator('input[type="file"][accept=".tar.gz,.tgz,.tar"]').setInputFiles(storePath);
+    await page.locator('input[type="file"][accept=".asc,.pgp,.key,.gpg"]').setInputFiles(keyPath);
+    await page.getByPlaceholder('Enter private key passphrase').fill(pgpPassphrase);
+    const importDialog = page.locator('.modal:has-text("Import Password Store")');
+    await importDialog.getByRole('button', { name: /Import/ }).click();
+
+    // The passphrase for the account key is requested before anything is saved.
+    await expect(page.getByText('Sign imported entries')).toBeVisible({ timeout: 20000 });
+    await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+
+    // Import finishes and closes its dialog.
+    await expect(page.getByText('Import Password Store')).toBeHidden({ timeout: 120000 });
+    const closeSettings = page.getByRole('button', { name: '✕' }).first();
+    if (await closeSettings.isVisible().catch(() => false)) {
+      await closeSettings.click();
+    }
+
+    // The imported copy verifies; without signing it would be flagged unsigned.
+    await openEntry(page, 'import-source');
+    const decryptButton = page.getByRole('button', { name: /^Decrypt$/ });
+    if (await decryptButton.isVisible().catch(() => false)) {
+      await decryptButton.click();
+      await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+      await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    }
+    await expect(page.getByTestId('entry-signature')).toBeVisible({ timeout: 20000 });
+    await expect(page.getByTestId('entry-unsigned')).toHaveCount(0);
+  });
+
   test('strict mode refuses unsigned entries, even when swapped in on the server', async ({ page }) => {
     test.setTimeout(240000);
     testUser = await generateTestUser();

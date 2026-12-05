@@ -187,3 +187,27 @@ func TestPolicyDeletedWithAccount(t *testing.T) {
 		t.Fatalf("expected the policy to be deleted with the account, got err=%v", err)
 	}
 }
+
+func TestPolicyUpdateRateLimit(t *testing.T) {
+	t.Setenv("POLICY_RATE_LIMIT", "2")
+	_, ts, token, csrf := newPolicyTestAccount(t, "pollimit")
+
+	for i := int64(1); i <= 2; i++ {
+		resp := doReqWithCSRF(t, ts, "PUT", "/api/pollimit/policy", policyBody(i, "x"), token, csrf)
+		expectStatus(t, resp, http.StatusOK)
+		_ = resp.Body.Close()
+	}
+
+	// The third update is refused; the stored policy is unchanged.
+	resp := doReqWithCSRF(t, ts, "PUT", "/api/pollimit/policy", policyBody(3, "y"), token, csrf)
+	expectStatus(t, resp, http.StatusTooManyRequests)
+	_ = resp.Body.Close()
+
+	resp = doReq(t, ts, "GET", "/api/pollimit/policy", "", token)
+	expectStatus(t, resp, http.StatusOK)
+	var got policyResponse
+	decodeJSON(t, resp, &got)
+	if got.Version != 2 || got.Policy == nil || *got.Policy != "x" {
+		t.Fatalf("rate-limited update changed the policy: %+v", got)
+	}
+}

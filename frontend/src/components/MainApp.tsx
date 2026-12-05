@@ -37,6 +37,8 @@ function policyWarningText(outcome: PolicyOutcome): string {
       return 'The account policy on the server failed verification and was ignored. It may have been tampered with.';
     case 'rollback':
       return 'The server returned an older account policy than this device has already seen and it was ignored. It may have been tampered with.';
+    case 'unverified':
+      return 'The account policy could not be checked with the server, so this device keeps its current strict-mode setting.';
     default:
       return 'The account policy is missing on the server. This device keeps its current strict-mode setting. It may have been tampered with.';
   }
@@ -105,15 +107,25 @@ export function MainApp({ onLock }: Props) {
     loadEntries();
   }, [loadEntries]);
 
-  // Apply the signed account policy (strict mode on all devices) after login.
+  // Apply the signed account policy (strict mode on all devices) after login,
+  // and re-check it when the tab becomes visible again (throttled in policy.ts).
   useEffect(() => {
     let cancelled = false;
-    void syncAccountPolicy().then((outcome) => {
+    const apply = (outcome: PolicyOutcome | null) => {
       if (cancelled || !outcome || !isPolicyWarning(outcome)) return;
       setPolicyWarning(policyWarningText(outcome));
-    });
+    };
+    void syncAccountPolicy().then(apply);
+
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      void syncAccountPolicy().then(apply);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
 

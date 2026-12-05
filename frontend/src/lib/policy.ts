@@ -85,11 +85,18 @@ export type PolicyOutcome =
   /** The server's policy is older than one this device has already seen. */
   | { kind: 'rollback' }
   /** This device has seen a policy, but the server has none any more. */
-  | { kind: 'missing' };
+  | { kind: 'missing' }
+  /** The policy could not be fetched/verified (network or server error). */
+  | { kind: 'unverified'; hadPolicy: boolean };
 
 /** Whether an outcome means the server's policy may have been tampered with. */
 export function isPolicyWarning(o: PolicyOutcome): boolean {
-  return o.kind === 'invalid' || o.kind === 'rollback' || o.kind === 'missing';
+  return (
+    o.kind === 'invalid' ||
+    o.kind === 'rollback' ||
+    o.kind === 'missing' ||
+    (o.kind === 'unverified' && o.hadPolicy)
+  );
 }
 
 /**
@@ -131,41 +138,83 @@ export async function evaluatePolicy(
 }
 
 let inflight: Promise<PolicyOutcome | null> | null = null;
+let inflightFingerprint = '';
+let lastFingerprint = '';
+let lastAttemptAt = 0;
+let lastSuccessAt = 0;
+
+/** Re-check this often while the app stays open (also on tab focus). */
+const POLICY_REFRESH_MS = 5 * 60_000;
+/** Retry a failed fetch this often (entry opens trigger the retry). */
+const POLICY_RETRY_MS = 30_000;
 
 /**
- * Fetch, verify and apply the account policy for the current session. Network
- * or server errors keep the local settings and resolve to null.
+ * Fetch, verify and apply the account policy for the current session.
+ *
+ * Calls are throttled: a successful check is reused for a few minutes, and a
+ * failed one is retried at most every 30 seconds. Network or server errors
+ * resolve to `unverified` and keep the local settings; when this device has
+ * seen a policy before, that outcome is reported as a warning.
  */
 export function syncAccountPolicy(): Promise<PolicyOutcome | null> {
+  const fp = session.fingerprint;
+  const api = session.api;
+  if (!fp || !api) return Promise.resolve(null);
+
+  if (fp !== lastFingerprint) {
+    // A different account: never reuse another account's throttle state.
+    lastFingerprint = fp;
+    lastAttemptAt = 0;
+    lastSuccessAt = 0;
+  }
+
+  if (inflight && inflightFingerprint === fp) return inflight;
+
+  const now = Date.now();
+  if (lastSuccessAt > 0 && now - lastSuccessAt < POLICY_REFRESH_MS) return Promise.resolve(null);
+  if (lastAttemptAt > 0 && now - lastAttemptAt < POLICY_RETRY_MS) return Promise.resolve(null);
+  lastAttemptAt = now;
+
   const run = (async (): Promise<PolicyOutcome | null> => {
-    const fp = session.fingerprint;
-    const api = session.api;
-    if (!fp || !api) return null;
+    let account: Account | null = null;
     try {
-      const account = await getAccount(fp);
+      account = await getAccount(fp);
       if (!account) return null;
       const outcome = await evaluatePolicy(account, await api.getPolicy());
       if (outcome.kind === 'applied') {
-        // Merge into a fresh copy so a concurrent settings change is not lost.
+        // Merge into a fresh copy so a concurrent settings change is not lost,
+        // and never move policyVersion backwards if another tab published.
         const fresh = (await getAccount(fp)) ?? account;
-        await saveAccount({ ...fresh, ...outcome.patch });
+        const patchedVersion = outcome.patch.policyVersion ?? 0;
+        if (patchedVersion > (fresh.policyVersion ?? 0)) {
+          await saveAccount({ ...fresh, ...outcome.patch });
+        }
       }
+      if (session.fingerprint === fp) lastSuccessAt = Date.now();
       return outcome;
     } catch {
-      return null;
+      return { kind: 'unverified', hadPolicy: (account?.policyVersion ?? 0) > 0 };
     }
   })();
-  inflight = run;
+
+  inflightFingerprint = fp;
+  inflight = run.finally(() => {
+    if (inflightFingerprint === fp) inflight = null;
+  });
   return run;
 }
 
 /**
- * Wait (briefly) for the policy sync started after login, so an entry opened
- * right away is checked against the latest policy.
+ * Make sure an entry is checked against a recent policy before it is opened.
+ * Starts a throttled sync if the last one is stale or failed, and waits (up to
+ * `timeoutMs`) for it so a slow server cannot delay the UI indefinitely.
  */
 export async function awaitPolicySync(timeoutMs = 3000): Promise<void> {
-  if (!inflight) return;
-  await Promise.race([inflight, new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))]);
+  const fp = session.fingerprint;
+  const current = inflight && inflightFingerprint === fp ? inflight : null;
+  const pending = current ?? syncAccountPolicy();
+  if (!pending) return;
+  await Promise.race([pending, new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))]);
 }
 
 /**
