@@ -66,6 +66,10 @@ test.describe('Change PGP passphrase', () => {
     await page.getByRole('button', { name: /Settings/i }).click();
     await page.getByRole('heading', { name: 'PGP Key Management' }).waitFor({ timeout: 5000 });
     await page.getByRole('button', { name: /Change PGP Passphrase/i }).click();
+    // PGP passphrase fields must not offer themselves to browser password managers.
+    await expect(page.getByPlaceholder('Enter current PGP passphrase')).toHaveAttribute('autocomplete', 'one-time-code');
+    await expect(page.getByPlaceholder('Enter new PGP passphrase (12+ characters)')).toHaveAttribute('autocomplete', 'one-time-code');
+    await expect(page.getByPlaceholder('Confirm new PGP passphrase')).toHaveAttribute('autocomplete', 'one-time-code');
     await page.getByPlaceholder('Enter current PGP passphrase').fill(oldPassphrase);
     await page.getByPlaceholder('Enter new PGP passphrase (12+ characters)').fill(newPassphrase);
     await page.getByPlaceholder('Confirm new PGP passphrase').fill(newPassphrase);
@@ -77,6 +81,7 @@ test.describe('Change PGP passphrase', () => {
     const unlockButton = page.getByTitle(/PGP key locked/i);
     await unlockButton.waitFor({ timeout: 10000 });
     await unlockButton.click();
+    await expect(page.getByPlaceholder('Enter your PGP passphrase')).toHaveAttribute('autocomplete', 'one-time-code');
 
     // The old passphrase must fail; the new one must work.
     await page.getByPlaceholder('Enter your PGP passphrase').fill(oldPassphrase);
@@ -125,6 +130,7 @@ test.describe('Change PGP passphrase', () => {
     const unlockButton = page.getByTitle(/PGP key locked/i);
     await unlockButton.waitFor({ timeout: 10000 });
     await unlockButton.click();
+    await expect(page.getByPlaceholder('Enter your PGP passphrase')).toHaveAttribute('autocomplete', 'one-time-code');
     await page.getByPlaceholder('Enter your PGP passphrase').fill(newPassphrase);
     await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     await page.getByTitle(/PGP key unlocked/i).waitFor({ timeout: 30000 });

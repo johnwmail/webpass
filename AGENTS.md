@@ -321,6 +321,11 @@ client-side re-wrap:
 - Never log passwords, tokens, or encrypted content
 - Only trust forwarded headers (`X-Forwarded-*`) from `TRUSTED_PROXIES`
 - Never expose test hooks (`window.__webpass`) in production builds (`VITE_E2E` only)
+- Secret fields (PGP passphrase, pairing/transfer codes, PAT, SSH key passphrase)
+ use `autocomplete="one-time-code"` plus `data-lpignore` / `data-bwignore` /
+ `data-1p-ignore`; only the login password uses `current-password` /
+ `new-password`. Preact needs the lowercase attribute (`autoComplete` renders as
+ `auto-complete` and is ignored by browsers).
 - Never send private keys to server
 - Always validate JWT fingerprint matches request path
 - CORS must be configured for production origins

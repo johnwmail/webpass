@@ -789,7 +789,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     value={currentPgpPassphrase}
                     onInput={(e) => { setCurrentPgpPassphrase((e.target as HTMLInputElement).value); setPgpPassphraseError(''); }}
                     placeholder="Enter current PGP passphrase"
-                    autocomplete="off"
+                    autocomplete="one-time-code"
                     data-lpignore="true"
                     data-bwignore="true"
                     data-1p-ignore="true"
@@ -804,7 +804,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     value={newPgpPassphrase}
                     onInput={(e) => { setNewPgpPassphrase((e.target as HTMLInputElement).value); setPgpPassphraseError(''); }}
                     placeholder="Enter new PGP passphrase (12+ characters)"
-                    autocomplete="off"
+                    autocomplete="one-time-code"
                     data-lpignore="true"
                     data-bwignore="true"
                     data-1p-ignore="true"
@@ -819,7 +819,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     value={confirmPgpPassphrase}
                     onInput={(e) => { setConfirmPgpPassphrase((e.target as HTMLInputElement).value); setPgpPassphraseError(''); }}
                     placeholder="Confirm new PGP passphrase"
-                    autocomplete="off"
+                    autocomplete="one-time-code"
                     data-lpignore="true"
                     data-bwignore="true"
                     data-1p-ignore="true"
