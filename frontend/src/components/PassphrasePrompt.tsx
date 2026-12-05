@@ -58,7 +58,7 @@ export function PassphrasePrompt({ title, message, onSubmit, onCancel }: Props) 
                 value={passphrase}
                 onInput={handleInput}
                 placeholder="Enter your PGP passphrase"
-                autocomplete="off"
+                autocomplete="one-time-code"
                 autocorrect="off"
                 autocapitalize="off"
                 spellcheck={false}

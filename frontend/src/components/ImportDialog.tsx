@@ -292,7 +292,7 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
                   handleImport();
                 }
               }}
-              autoComplete="one-time-code"
+              autocomplete="one-time-code"
               name="pgp-import-passphrase"
               data-lpignore="true"
               data-bwignore="true"

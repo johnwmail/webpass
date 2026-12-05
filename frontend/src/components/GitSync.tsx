@@ -731,6 +731,10 @@ export function GitSync({ onClose, onSuccess }: Props) {
                           value={sshPassphrase}
                           onInput={(e) => setSshPassphrase((e.target as HTMLInputElement).value)}
                           style="width: 100%; margin-top: 4px;"
+                          autocomplete="one-time-code"
+                          data-lpignore="true"
+                          data-bwignore="true"
+                          data-1p-ignore="true"
                         />
                       </div>
                     </>

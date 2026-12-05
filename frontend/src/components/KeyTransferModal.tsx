@@ -253,7 +253,7 @@ export function KeyTransferModal({ onClose }: Props) {
                   onInput={(e) => { setCode((e.target as HTMLInputElement).value); setError(''); }}
                   placeholder="Enter a temporary pairing code"
                   minLength={MIN_PAIRING_CODE_LENGTH}
-                  autocomplete="off"
+                  autocomplete="one-time-code"
                   autocorrect="off"
                   autocapitalize="off"
                   spellcheck={false}
@@ -271,7 +271,7 @@ export function KeyTransferModal({ onClose }: Props) {
                   value={confirm}
                   onInput={(e) => { setConfirm((e.target as HTMLInputElement).value); setError(''); }}
                   placeholder="Confirm the pairing code"
-                  autocomplete="off"
+                  autocomplete="one-time-code"
                   autocorrect="off"
                   autocapitalize="off"
                   spellcheck={false}

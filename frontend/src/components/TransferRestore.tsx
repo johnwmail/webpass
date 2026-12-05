@@ -331,7 +331,7 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
                   value={pairingCode}
                   onInput={(e) => { setPairingCode((e.target as HTMLInputElement).value); setError(''); }}
                   placeholder="Enter the pairing code"
-                  autocomplete="off"
+                  autocomplete="one-time-code"
                   autocorrect="off"
                   autocapitalize="off"
                   spellcheck={false}
