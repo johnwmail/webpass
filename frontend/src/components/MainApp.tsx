@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
+import { syncAccountPolicy, isPolicyWarning, type PolicyOutcome } from '../lib/policy';
 import { TreeView } from './TreeView';
 import { EntryDetail } from './EntryDetail';
 import { EntryForm } from './EntryForm';
@@ -30,6 +31,17 @@ interface ContextMenu {
   isFolder: boolean;
 }
 
+function policyWarningText(outcome: PolicyOutcome): string {
+  switch (outcome.kind) {
+    case 'invalid':
+      return 'The account policy on the server failed verification and was ignored. It may have been tampered with.';
+    case 'rollback':
+      return 'The server returned an older account policy than this device has already seen and it was ignored. It may have been tampered with.';
+    default:
+      return 'The account policy is missing on the server. This device keeps its current strict-mode setting. It may have been tampered with.';
+  }
+}
+
 function MobileBackButton({ onClick }: { onClick: () => void }) {
   return (
     <button class="btn btn-ghost btn-sm mobile-back-btn" onClick={onClick}>
@@ -56,6 +68,7 @@ export function MainApp({ onLock }: Props) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [policyWarning, setPolicyWarning] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenu | null>(null);
 
   const [showGenerator, setShowGenerator] = useState(false);
@@ -91,6 +104,18 @@ export function MainApp({ onLock }: Props) {
   useEffect(() => {
     loadEntries();
   }, [loadEntries]);
+
+  // Apply the signed account policy (strict mode on all devices) after login.
+  useEffect(() => {
+    let cancelled = false;
+    void syncAccountPolicy().then((outcome) => {
+      if (cancelled || !outcome || !isPolicyWarning(outcome)) return;
+      setPolicyWarning(policyWarningText(outcome));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const handler = () => setContextMenu(null);
@@ -286,6 +311,13 @@ export function MainApp({ onLock }: Props) {
           </button>
         </div>
       </header>
+
+      {policyWarning && (
+        <div class="notice notice-warning" role="alert" data-testid="policy-warning">
+          {policyWarning}{' '}
+          <button class="btn btn-ghost btn-sm" onClick={() => setPolicyWarning(null)}>Dismiss</button>
+        </div>
+      )}
 
       {/* Body */}
       <div class="app-body">

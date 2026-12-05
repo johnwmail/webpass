@@ -22,6 +22,7 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
     copyPassword,
     handleDelete,
     cancelDelete,
+    downloadRaw,
   } = useEntry(path, onEdit, onDelete);
 
   const [showPassphrasePrompt, setShowPassphrasePrompt] = useState(false);
@@ -105,6 +106,17 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
             Decrypt
           </button>
           {state.error && <p class="error-msg">{state.error}</p>}
+          {state.signatureBlocked && (
+            <>
+              <p class="help-text" style={{ fontSize: '12px', marginTop: '8px' }}>
+                You can download the encrypted entry and inspect it offline with <code>gpg --decrypt</code>,
+                which also reports the signature.
+              </p>
+              <button class="btn btn-sm" data-testid="download-raw-entry" onClick={() => void downloadRaw()}>
+                Download encrypted entry (.gpg)
+              </button>
+            </>
+          )}
         </div>
       ) : state.decrypting ? (
         <div class="loading">

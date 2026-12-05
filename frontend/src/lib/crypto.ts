@@ -337,6 +337,47 @@ export async function decryptBinaryVerified(
 }
 
 /**
+ * Sign `text` as an armored OpenPGP cleartext message. Used for small
+ * documents (such as the account policy) that must be readable and
+ * verifiable without decrypting anything.
+ */
+export async function signCleartext(text: string, signingKey: PrivateKey): Promise<string> {
+  const openpgp = await getOpenPGP();
+  const message = await openpgp.createCleartextMessage({ text });
+  const signed = await openpgp.sign({ message, signingKeys: signingKey, format: 'armored' });
+  return signed as string;
+}
+
+/**
+ * Verify an armored cleartext message against `verificationKeyArmored` and
+ * return the signed text. Throws {@link InvalidSignatureError} when the
+ * signature is missing, malformed or made by a different key.
+ */
+export async function verifyCleartext(
+  armored: string,
+  verificationKeyArmored: string
+): Promise<string> {
+  const openpgp = await getOpenPGP();
+  const verificationKey = await openpgp.readKey({ armoredKey: verificationKeyArmored });
+  let result;
+  try {
+    const message = await openpgp.readCleartextMessage({ cleartextMessage: armored });
+    result = await openpgp.verify({ message, verificationKeys: verificationKey });
+  } catch {
+    throw new InvalidSignatureError();
+  }
+  if (result.signatures.length === 0) throw new InvalidSignatureError();
+  for (const sig of result.signatures) {
+    try {
+      await sig.verified;
+    } catch {
+      throw new InvalidSignatureError();
+    }
+  }
+  return result.data as string;
+}
+
+/**
  * Error thrown when decryption fails due to wrong key
  * (entry was encrypted with a different PGP key)
  */

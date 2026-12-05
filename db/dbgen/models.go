@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+type AccountPolicy struct {
+	Fingerprint string    `json:"fingerprint"`
+	Version     int64     `json:"version"`
+	Policy      string    `json:"policy"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 type AuditLog struct {
 	ID          int64     `json:"id"`
 	Fingerprint string    `json:"fingerprint"`
