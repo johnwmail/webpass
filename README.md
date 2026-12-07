@@ -266,7 +266,7 @@ one-time token and the link secret.
 ### Docker
 
 ```bash
-# Build image
+# Build image locally from this checkout
 docker build -t webpass:latest .
 
 # Run container
@@ -289,15 +289,47 @@ until the next login answers 401. The cookie is `Secure`, so serve WebPass over
 HTTPS (a TLS reverse proxy in front; `localhost`/`127.0.0.1` is exempt). Only for
 plain-HTTP LAN testing, set `COOKIE_AUTH_ENABLED=false`.
 
+### Deploying a release image (by digest)
+
+Release images are published to `ghcr.io/johnwmail/webpass` and Docker Hub. Tags
+such as `latest` or `0.14.0` can be moved, so pin the **digest** in production:
+
+```bash
+docker pull ghcr.io/johnwmail/webpass:0.14.0
+docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/johnwmail/webpass:0.14.0
+# -> ghcr.io/johnwmail/webpass@sha256:...   (put this in WEBPASS_IMAGE or your run command)
+```
+
+The same digest is printed in the **Build Container** job summary of each release.
+
+### Verify a release
+
+Every release binary and every container image carries a signed build
+provenance attestation created by this repository's GitHub Actions workflow
+(Sigstore keyless signing; no keys to manage). Check it before you deploy:
+
+```bash
+# Binary (download from the GitHub release page)
+gh attestation verify webpass-server-linux-amd64 --repo johnwmail/webpass
+
+# Container image (by digest)
+gh attestation verify oci://ghcr.io/johnwmail/webpass@sha256:<digest> --repo johnwmail/webpass
+```
+
+A failed verification means the file or image was not built by this repository's
+release workflow. Do not run it.
+
 ### Docker Compose
 
 ```bash
 # Configure environment
 cp .env.example .env
 # Edit .env and set JWT_SECRET
+# Production: set WEBPASS_IMAGE=ghcr.io/johnwmail/webpass@sha256:<digest>
+# (otherwise the image is built from this checkout as webpass:local)
 
-# Start
-docker compose up -d
+# Start (build locally if no WEBPASS_IMAGE is set)
+docker compose up -d --build
 ```
 
 The compose file publishes the port on **127.0.0.1 only**: put a TLS reverse

@@ -340,6 +340,10 @@ client-side re-wrap:
 - Always validate JWT fingerprint matches request path
 - CORS must be configured for production origins
 - Git PAT tokens: only accept over HTTPS, never store plaintext
+- Releases: binaries and images get a Sigstore build-provenance attestation
+  (`actions/attest-build-provenance`); the release job never overwrites an existing
+  release (no `--clobber`). Production images are deployed by digest, never `latest`.
+  Verify with `gh attestation verify --repo johnwmail/webpass`.
 - Pin every GitHub Action to a full commit SHA (`uses: owner/repo@<sha> # vX`) and
   every Docker base image to a digest; Dependabot updates both. Never use a movable tag
 - No third-party origins in the CSP: fonts are self-hosted, `font-src 'self'`;

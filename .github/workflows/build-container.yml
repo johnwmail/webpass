@@ -16,6 +16,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write      # Sigstore keyless signing for attestations
+      attestations: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -60,10 +62,14 @@ jobs:
           echo "build_time=${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}" >> $GITHUB_OUTPUT
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: true
+          # Full provenance and an SBOM are stored as attestations in the image index.
+          provenance: mode=max
+          sbom: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.version.outputs.tags }}
           build-args: |
@@ -75,3 +81,22 @@ jobs:
             FRONTEND_COMMIT=${{ steps.version.outputs.commit }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Attest image (build provenance, signed and pushed to GHCR)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Container image"
+            echo ""
+            echo "Deploy by digest, not by tag:"
+            echo ""
+            echo "\`ghcr.io/${{ github.repository }}@${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

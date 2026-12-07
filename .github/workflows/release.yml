@@ -13,6 +13,10 @@ jobs:
   release:
     name: Build and publish binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write      # Sigstore keyless signing for attestations
+      attestations: write  # store the provenance attestation for the repo
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -81,6 +85,11 @@ jobs:
           sha256sum webpass-server-* > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Attest binaries (build provenance)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'webpass-server-*'
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -97,10 +106,13 @@ jobs:
         run: |
           set -e
           TAG="${{ github.ref_name }}"
+          # Never overwrite an existing release: a re-run must not replace
+          # binaries that users may already have verified. Cut a new tag instead.
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" webpass-server-* SHA256SUMS --clobber
-          else
-            gh release create "${TAG}" webpass-server-* SHA256SUMS \
-              --title "${TAG}" \
-              --generate-notes
+            echo "::error::Release ${TAG} already exists; refusing to replace its assets"
+            exit 1
           fi
+          gh release create "${TAG}" webpass-server-* SHA256SUMS \
+            --verify-tag \
+            --title "${TAG}" \
+            --generate-notes
