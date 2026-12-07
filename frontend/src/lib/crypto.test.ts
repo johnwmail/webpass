@@ -18,6 +18,7 @@ import {
   InvalidSignatureError,
   UnsignedEntryError,
   getKeyProtection,
+  upgradeKeyProtection,
   WrongKeyError,
   deriveKey,
   generateSalt,
@@ -393,24 +394,73 @@ describe('entry signing (sign-then-encrypt)', () => {
   });
 });
 
-describe('Argon2 key protection (opt-in)', () => {
-  it('defaults to iterated S2K and can be switched to Argon2id and back', async () => {
-    const kp = await generateKeyPair('old-passphrase-123');
-    expect(await getKeyProtection(kp.privateKey)).toBe('iterated');
+describe('Argon2id key protection (always for new protection)', () => {
+  /** A key as created by WebPass before v0.14: iterated-and-salted S2K. */
+  async function legacyIteratedKey(passphrase: string) {
+    const openpgp = await import('openpgp');
+    const { privateKey, publicKey } = await openpgp.generateKey({
+      type: 'ecc',
+      curve: 'curve25519Legacy',
+      userIDs: [{ name: 'Legacy User' }],
+      passphrase,
+      format: 'armored',
+    });
+    const fingerprint = (await openpgp.readKey({ armoredKey: publicKey })).getFingerprint().toUpperCase();
+    return { privateKey, publicKey, fingerprint };
+  }
 
-    const argon = await changePrivateKeyPassphrase(
-      kp.privateKey, 'old-passphrase-123', 'new-passphrase-456', { argon2: true }
-    );
-    expect(await getKeyProtection(argon)).toBe('argon2');
-    const unlocked = await decryptPrivateKey(argon, 'new-passphrase-456');
+  it('protects newly generated keys with Argon2id', async () => {
+    const kp = await generateKeyPair('new-passphrase-123');
+    expect(await getKeyProtection(kp.privateKey)).toBe('argon2');
+    const unlocked = await decryptPrivateKey(kp.privateKey, 'new-passphrase-123');
     expect(unlocked.getFingerprint().toUpperCase()).toBe(kp.fingerprint);
-    await expect(decryptPrivateKey(argon, 'old-passphrase-123')).rejects.toThrow();
+    await expect(decryptPrivateKey(kp.privateKey, 'wrong-passphrase')).rejects.toThrow();
+  }, 60000);
+
+  it('keeps Argon2id when the passphrase is changed', async () => {
+    const kp = await generateKeyPair('old-passphrase-123');
+    const changed = await changePrivateKeyPassphrase(kp.privateKey, 'old-passphrase-123', 'new-passphrase-456');
+    expect(await getKeyProtection(changed)).toBe('argon2');
+    const unlocked = await decryptPrivateKey(changed, 'new-passphrase-456');
+    expect(unlocked.getFingerprint().toUpperCase()).toBe(kp.fingerprint);
+    await expect(decryptPrivateKey(changed, 'old-passphrase-123')).rejects.toThrow();
 
     // Entries stay readable: the key material did not change.
     const enc = await encryptBinary('still-works', kp.publicKey);
     expect(await decryptBinary(enc, unlocked)).toBe('still-works');
+  }, 60000);
 
-    const back = await changePrivateKeyPassphrase(argon, 'new-passphrase-456', 'third-passphrase-789');
-    expect(await getKeyProtection(back)).toBe('iterated');
+  it('still unlocks legacy iterated-S2K keys', async () => {
+    const legacy = await legacyIteratedKey('legacy-passphrase-123');
+    expect(await getKeyProtection(legacy.privateKey)).toBe('iterated');
+    const unlocked = await decryptPrivateKey(legacy.privateKey, 'legacy-passphrase-123');
+    expect(unlocked.getFingerprint().toUpperCase()).toBe(legacy.fingerprint);
+    await expect(decryptPrivateKey(legacy.privateKey, 'wrong-passphrase')).rejects.toThrow();
+  }, 60000);
+
+  it('upgrades a legacy key to Argon2id keeping passphrase, fingerprint and entries', async () => {
+    const legacy = await legacyIteratedKey('legacy-passphrase-123');
+    const enc = await encryptBinary('before-upgrade', legacy.publicKey);
+
+    const upgraded = await upgradeKeyProtection(legacy.privateKey, 'legacy-passphrase-123');
+    expect(await getKeyProtection(upgraded)).toBe('argon2');
+    const unlocked = await decryptPrivateKey(upgraded, 'legacy-passphrase-123');
+    expect(unlocked.getFingerprint().toUpperCase()).toBe(legacy.fingerprint);
+    expect(await decryptBinary(enc, unlocked)).toBe('before-upgrade');
+  }, 60000);
+
+  it('refuses to upgrade with the wrong passphrase and leaves Argon2id keys alone', async () => {
+    const legacy = await legacyIteratedKey('legacy-passphrase-123');
+    await expect(upgradeKeyProtection(legacy.privateKey, 'wrong-passphrase')).rejects.toThrow();
+
+    const kp = await generateKeyPair('argon-passphrase-123');
+    expect(await upgradeKeyProtection(kp.privateKey, 'argon-passphrase-123')).toBe(kp.privateKey);
+    await expect(upgradeKeyProtection(kp.privateKey, 'wrong-passphrase')).rejects.toThrow();
+  }, 60000);
+
+  it('changing the passphrase upgrades a legacy key', async () => {
+    const legacy = await legacyIteratedKey('legacy-passphrase-123');
+    const changed = await changePrivateKeyPassphrase(legacy.privateKey, 'legacy-passphrase-123', 'brand-new-passphrase-1');
+    expect(await getKeyProtection(changed)).toBe('argon2');
   }, 60000);
 });

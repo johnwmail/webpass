@@ -15,13 +15,13 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **Two-factor authentication** — Optional TOTP (2FA) for server access
 - **Import/Export** — Compatible with standard `.password-store` directory format (pass CLI compatible)
 - **Password generator** — Configurable random password generation
-- **Session management** — 5-minute JWT sessions with automatic expiry
+- **Session management** — 30-minute hard session limit (JWT/cookie) plus a 5-minute inactivity limit; both configurable, and the footer shows the time left
 - **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea)
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
 - **Account management** — Clear local data or permanently delete account with passphrase confirmation
 - **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries, on one device or all of them
-- **Argon2id key protection (optional)** — stronger at-rest protection for the private key
+- **Argon2id key protection** — the private key is always protected with Argon2id (RFC 9580); keys from older versions still unlock and can be upgraded in one click
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
 - **PGP key auto-lock** — Decrypted PGP key auto-locks after 30s of inactivity
 - **Rate limiting** — Sliding window rate limiting on authentication endpoints (5 attempts / 15 min default)
@@ -165,13 +165,19 @@ and the server is not involved.
   passphrase. Re-export the private key and update them, or use device transfer.
 - Cancel any active device transfer first.
 - The key is locked after the change; unlock it again with the new passphrase.
-- **Optional Argon2id**: tick *Protect the key with Argon2id* to use the RFC 9580
-  Argon2id string-to-key instead of iterated-and-salted S2K. It is far more
-  expensive to brute-force offline (matters for exported `.asc` backups and
-  your browser's IndexedDB). Trade-off: exported private keys need GnuPG 2.5+
-  (or another RFC 9580 tool) to be imported, and unlocking needs WebAssembly
-  (the CSP allows `'wasm-unsafe-eval'` for this). Untick it and change the
-  passphrase again to go back; entries and the fingerprint never change.
+- **Always Argon2id**: new keys and every passphrase change use the RFC 9580
+  Argon2id string-to-key (AEAD-protected), which is far more expensive to
+  brute-force offline than the old iterated-and-salted S2K (matters for exported
+  `.asc` backups and your browser's IndexedDB). There is no option to go back.
+  Trade-offs: exported private keys need GnuPG 2.5+ (or another RFC 9580 tool)
+  to be imported, and unlocking needs WebAssembly (the CSP allows
+  `'wasm-unsafe-eval'`; browsers that disable it, such as Lockdown Mode, cannot
+  create or unlock these keys).
+- **Older keys keep working.** A key created by an earlier version (iterated
+  S2K) still unlocks with its passphrase. **Settings → PGP Key Management**
+  then shows *Upgrade to Argon2id*: enter the current passphrase and the key is
+  re-wrapped in place (same passphrase, fingerprint and entries; verified before
+  it replaces the stored key). Changing the passphrase upgrades it too.
 
 ### Entry signing (integrity)
 
@@ -269,10 +275,19 @@ docker run -d \
   -p 127.0.0.1:8080:8080 \
   -v webpass-data:/data \
   -e JWT_SECRET="$(openssl rand -hex 32)" \
+  -e COOKIE_AUTH_ENABLED=true \
   --read-only \
   --security-opt no-new-privileges:true \
   webpass:latest
 ```
+
+`COOKIE_AUTH_ENABLED=true` is **required for production**: the session is kept
+in an httpOnly, `Secure`, `SameSite=Strict` cookie, so it survives page reloads
+and is not readable by JavaScript. Without it (the default, "bearer mode") the
+token lives only in JS memory, a reload logs the user out and every API call
+until the next login answers 401. The cookie is `Secure`, so serve WebPass over
+HTTPS (a TLS reverse proxy in front; `localhost`/`127.0.0.1` is exempt). Only for
+plain-HTTP LAN testing, set `COOKIE_AUTH_ENABLED=false`.
 
 ### Docker Compose
 
@@ -289,7 +304,9 @@ The compose file publishes the port on **127.0.0.1 only**: put a TLS reverse
 proxy in front of it and set `TRUSTED_PROXIES` to the proxy's address. For a
 quick LAN test set `BIND_ADDRESS=0.0.0.0` (and optionally `HOST_PORT`) in `.env`
 — the app itself speaks plain HTTP, so do not expose it that way on the
-internet.
+internet. The compose file enables `COOKIE_AUTH_ENABLED` by default; because the
+cookie is `Secure`, a plain-HTTP LAN test on a non-loopback address needs
+`COOKIE_AUTH_ENABLED=false` in `.env` (never do that in production).
 
 ### Cloudflare Pages (frontend only)
 
@@ -311,6 +328,35 @@ CGO_ENABLED=0 GOOS=openbsd GOARCH=amd64 \
 
 See [DEPLOY-OPENBSD.md](DEPLOY-OPENBSD.md) for the `rc.d` service, dedicated
 user setup, and filesystem paths.
+
+### Backups
+
+Back up **all three** of these together (paths are the Docker defaults; on
+OpenBSD see [`DEPLOY-OPENBSD.md`](DEPLOY-OPENBSD.md)):
+
+| What | Where | Notes |
+| ---- | ----- | ----- |
+| SQLite database | `/data/db/db.sqlite3` (+ `-wal`, `-shm`) | WAL mode: copy it with `sqlite3 ... ".backup"` (below), not a plain `cp` while the server runs |
+| `data_encryption.key` | `/data/db/data_encryption.key` (or the `DATA_ENCRYPTION_KEY` env value) | Without it every stored TOTP secret is undecryptable and 2FA logins stop working |
+| Git repos | `/data/git-repos` | Encrypted blobs only; optional if the Git remote holds the data |
+
+Store the key **separately** from the database backups (different location or
+secret store): together they would let anyone read the TOTP secrets, apart they
+protect each other.
+
+```bash
+# Consistent online backup of the database (the container has no sqlite3, so
+# use a throw-away one against the volume), then the key file and git repos:
+docker run --rm -v webpass-data:/data -v "$PWD":/backup alpine:3 sh -c '
+  apk add --no-cache sqlite >/dev/null &&
+  sqlite3 /data/db/db.sqlite3 ".backup /backup/db.sqlite3" &&
+  cp /data/db/data_encryption.key /backup/data_encryption.key &&
+  tar -C /data -czf /backup/git-repos.tar.gz git-repos'
+chmod 600 data_encryption.key
+```
+
+To restore, stop the container, put the three items back into the volume and
+start it again.
 
 ### Database Migrations & Upgrades
 
@@ -353,13 +399,35 @@ there is no new database migration. Things to check:
 | Push/pull budget (20 / 10 min / account) | Scripted sync | Raise `GIT_SYNC_RATE_LIMIT` |
 | Audit log pruning (90 days / 5000 rows per account) | Anyone keeping older audit rows | Raise `AUDIT_RETENTION_DAYS` / `AUDIT_MAX_ROWS_PER_ACCOUNT` |
 | Registration code lock-out | Many failed guesses (30/hour, all clients) | Wait, or raise `REGISTRATION_MAX_FAILURES` |
-| Entry signing, strict signing, Argon2id | Nobody unless enabled | Opt-in under Settings |
+| Entry signing, strict signing | Nobody unless enabled | Opt-in under Settings |
 
 Rollback to v0.10.x needs no database restore for this release, but v2
 transfers and signed entries created meanwhile are not understood by the old
 client (signed entries still decrypt with it; the signature is just ignored).
-A key switched to Argon2id cannot be unlocked by the old client (its CSP blocks
-WebAssembly): switch it back to iterated S2K before rolling back.
+A key protected with Argon2id cannot be unlocked by a client older than the
+release that introduced the Argon2id option (its CSP blocks WebAssembly), so do
+not roll back past it once keys have been created or upgraded.
+
+### Upgrading from v0.13.x
+
+No database change. Things to know:
+
+- **New keys are always Argon2id** and passphrase changes upgrade old keys; existing
+  keys keep unlocking and show an *Upgrade to Argon2id* button in Settings.
+  Exported private keys of upgraded/new keys need GnuPG 2.5+.
+- **`COOKIE_AUTH_ENABLED=true` is the compose default now** (and is documented as
+  required for production). A plain-HTTP LAN test on a non-loopback address needs
+  `COOKIE_AUTH_ENABLED=false` in `.env`, because the session cookie is `Secure`.
+- **Fonts are self-hosted** (Inter, JetBrains Mono; latin subset) and the CSP no
+  longer allows Google Fonts; custom reverse proxies that copy the CSP can drop
+  those two hosts. `Referrer-Policy` is `no-referrer` everywhere.
+- **`/.well-known/security.txt`** is served (RFC 9116). Replace
+  `frontend/public/.well-known/security.txt` (or serve your own from `STATIC_DIR`) if you
+  run a fork; its `Expires` date must be renewed before it lapses.
+- **Footer idle timer**: besides the 30-minute hard limit the footer shows the
+  5-minute inactivity limit (`SESSION_SOFTLIMIT_MINUTES`).
+- **CI**: all GitHub Actions and Docker base images are pinned to SHA/digest;
+  Dependabot keeps them current.
 
 ### Security Hardening
 
@@ -521,7 +589,7 @@ All endpoints require JWT authentication except where noted.
 - **Private keys never leave the browser** — Stored AES-wrapped in IndexedDB
 - **Server stores only PGP-encrypted blobs** — Database leak reveals nothing
 - **Password validates locally first** — Wrong password fails before network call
-- **5-minute sessions** — JWT expiry enforced server-side
+- **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
 - **CORS deny-by-default** — cross-origin access only for origins listed in `CORS_ORIGINS`
 - **Request limits** — 8 MiB body cap, bounded imports, and HTTP server timeouts
@@ -593,7 +661,9 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `PORT`         | No       | HTTP listen port (default: `8080`)       |
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
 | `SESSION_HARDLIMIT_MINUTES` | No | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
-| `SESSION_SOFTLIMIT_MINUTES` | No | JWT soft limit (browser close detection) in minutes (default: 5, range: 1-60) |
+| `SESSION_SOFTLIMIT_MINUTES` | No | Inactivity limit in minutes (default: 5, range: 1-60): a session with no API request for this long is rejected (also detects a closed browser). The footer shows it next to the hard limit |
+| `COOKIE_AUTH_ENABLED` | **Yes in production** | `true` keeps the session in an httpOnly `Secure` cookie (survives reloads, not readable by JS; needs HTTPS, localhost exempt). Default `false` (bearer mode: the token is held in JS memory only, a reload requires a new login) is for local development and tests |
+| `COOKIE_DOMAIN` | No | Cookie domain (only to share the cookie across subdomains) |
 | `PGP_KEY_TIMEOUT_SECONDS` | No | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 | `DISABLE_FRONTEND` | No   | Disable frontend (`1` or `true`)         |
 | `BCRYPT_COST`  | No       | Password hashing cost factor (default: 12, range: 10-15) |

@@ -19,6 +19,27 @@ export function parseKeyTimeoutSeconds(raw: string | null | undefined): number {
   return Math.min(Math.max(seconds, MIN_KEY_TIMEOUT_SECONDS), MAX_KEY_TIMEOUT_SECONDS);
 }
 
+const DEFAULT_IDLE_SECONDS = 300;
+const MIN_IDLE_SECONDS = 60;
+const MAX_IDLE_SECONDS = 3600;
+
+/**
+ * Parse the server-configured idle limit (seconds; SESSION_SOFTLIMIT_MINUTES).
+ * The server ends a session that makes no API request for this long.
+ */
+export function parseIdleSeconds(raw: string | null | undefined): number {
+  const seconds = raw ? Number.parseInt(raw, 10) : NaN;
+  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_IDLE_SECONDS;
+  return Math.min(Math.max(seconds, MIN_IDLE_SECONDS), MAX_IDLE_SECONDS);
+}
+
+function readIdleSeconds(): number {
+  if (typeof document === 'undefined') return DEFAULT_IDLE_SECONDS;
+  return parseIdleSeconds(
+    document.querySelector('meta[name="session-idle-seconds"]')?.getAttribute('content')
+  );
+}
+
 function readKeyTimeoutSeconds(): number {
   if (typeof document === 'undefined') return DEFAULT_KEY_TIMEOUT_SECONDS;
   return parseKeyTimeoutSeconds(
@@ -39,10 +60,36 @@ class Session {
   private _keyTimeoutMs: number;
   private _keyTimer: ReturnType<typeof setTimeout> | null = null;
   private _keyExpiresAt: number | null = null; // epoch ms when key auto-lock fires
+  private _idleMs: number;
+  /** Epoch ms of the last API request made by this tab (server idle clock). */
+  lastActivityAt: number | null = null;
 
   constructor() {
     this._keyTimeoutMs = readKeyTimeoutSeconds() * 1000;
+    this._idleMs = readIdleSeconds() * 1000;
     this._restore();
+  }
+
+  /** Server idle limit in seconds: no API activity for this long ends the session. */
+  idleTimeoutSeconds(): number {
+    return Math.round(this._idleMs / 1000);
+  }
+
+  /**
+   * Seconds until the server would end the session for inactivity, based on
+   * this tab's last API request (0 when unknown). Another tab of the same
+   * account may keep the server session alive for longer, so this is a
+   * conservative estimate.
+   */
+  idleRemainingSeconds(): number {
+    if (this.lastActivityAt === null) return 0;
+    return Math.max(0, Math.ceil((this.lastActivityAt + this._idleMs - Date.now()) / 1000));
+  }
+
+  /** Record an API request (the server refreshes its idle clock on each one). */
+  touchActivity(): void {
+    this.lastActivityAt = Date.now();
+    this._persist();
   }
 
   /** Configured auto-lock timeout in seconds (0 = caching disabled). */
@@ -97,8 +144,10 @@ class Session {
           this.api = new ApiClient(state.apiUrl);
           this.api.fingerprint = state.fingerprint;
           this.api.authenticated = true;
+          this.api.onActivity = () => this.touchActivity();
           // Restore expiry so timer survives page refreshes
           this.expiresAt = state.expiresAt ?? null;
+          this.lastActivityAt = state.lastActivity ?? null;
           // Token will be read from cookie by the browser automatically
         } else {
           sessionStorage.removeItem(STORAGE_KEY);
@@ -163,6 +212,8 @@ class Session {
     this.api.fingerprint = opts.fingerprint;
     this.api.token = opts.token; // Set token on API client for Authorization header
     this.api.authenticated = true;
+    this.api.onActivity = () => this.touchActivity();
+    this.lastActivityAt = Date.now();
     // Prefer the server-provided expiry (cookie auth never exposes the JWT),
     // otherwise parse it from the bearer token.
     this.expiresAt = opts.expiresAt ?? this._parseJwtExpiry(opts.token);
@@ -215,6 +266,7 @@ class Session {
     this.token = null;
     this.api = null;
     this.expiresAt = null;
+    this.lastActivityAt = null;
     this.publicKey = null;
     this._privateKey = null;
     this._clearKeyTimer();
@@ -229,6 +281,7 @@ class Session {
       fingerprint: this.fingerprint,
       token: null, // Token is in cookie, not exposed to JS
       expiresAt: this.expiresAt, // Expiry is parsed from JWT
+      lastActivity: this.lastActivityAt,
       apiUrl: this.api?.baseUrl || null,
       publicKey: this.publicKey,
     };

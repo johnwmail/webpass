@@ -151,15 +151,36 @@ example. Leave `WEBAUTHN_RP_ID` unset to keep passkeys disabled.
 
 ## 6. Backups and upgrades
 
-- **Database**: stop the service (or use `.backup`) and copy
-  `/var/webpass/db.sqlite3` together with any `-wal`/`-shm` files. The SQLite
-  database uses WAL mode.
-- **Git repos**: `/var/webpass/git-repos` (encrypted blobs only).
+Back up **all** of the following together:
+
+| What | Where | Notes |
+| ---- | ----- | ----- |
+| SQLite database | `/var/webpass/db.sqlite3` (+ `-wal`, `-shm`) | WAL mode: use `sqlite3 ... ".backup"` while the service runs; a plain `cp` of a live WAL database can be inconsistent |
+| `data_encryption.key` | `/var/webpass/data_encryption.key` (or the `DATA_ENCRYPTION_KEY` value in `/etc/webpass.env`) | Encrypts the TOTP secrets. If it is lost, every TOTP secret is undecryptable and 2FA logins stop working |
+| Git repos | `/var/webpass/git-repos` | Encrypted blobs only; optional if the Git remote holds the data |
+| `/etc/webpass.env` | `/etc/webpass.env` | `JWT_SECRET` and other settings (keep it private) |
+
+Keep the key (and `webpass.env`) **separate** from the database backups, for
+example in a different location or a password manager: together they let
+anyone read the TOTP secrets.
+
+```sh
+pkg_add sqlite3
+d=/var/backups/webpass-$(date +%Y%m%d)
+install -d -o _webpass -g _webpass -m 0700 $d
+# Consistent online copy of the database (also captures the WAL contents).
+# Run it as _webpass so no root-owned -wal/-shm files appear in /var/webpass:
+doas -u _webpass sqlite3 /var/webpass/db.sqlite3 ".backup $d/db.sqlite3"
+cp -p /var/webpass/data_encryption.key $d/       # store this elsewhere too
+tar -C /var/webpass -czf $d/git-repos.tar.gz git-repos
+```
+
 - **Upgrade**: install the new binary over `/usr/local/bin/webpass-server` and
   `rcctl restart webpass`. Schema migrations run automatically on startup and
   are forward-only — never downgrade a database with an older binary.
-- **Restore**: copy the database back into `/var/webpass` while the service is
-  stopped, then start it.
+- **Restore**: stop the service, copy `db.sqlite3` (without old `-wal`/`-shm`
+  files), `data_encryption.key` and `git-repos` back into `/var/webpass`
+  (owned by `_webpass`, key mode 0600), then start it.
 
 ## 7. Notes and caveats
 

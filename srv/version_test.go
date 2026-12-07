@@ -17,6 +17,7 @@ const testIndexHTML = `<!doctype html>
     <meta name="build-time" content="unknown" />
     <meta name="build-commit" content="unknown" />
     <meta name="pgp-key-timeout-seconds" content="30" />
+    <meta name="session-idle-seconds" content="300" />
   </head>
   <body></body>
 </html>`
@@ -53,6 +54,18 @@ func TestInjectPGPKeyTimeout(t *testing.T) {
 	unchanged := string(injectPGPKeyTimeout([]byte(testIndexHTML), -1))
 	if unchanged != testIndexHTML {
 		t.Errorf("expected no change for an unset timeout, got:\n%s", unchanged)
+	}
+}
+
+func TestInjectSessionIdle(t *testing.T) {
+	out := string(injectSessionIdle([]byte(testIndexHTML), 600))
+	if want := `<meta name="session-idle-seconds" content="600" />`; !strings.Contains(out, want) {
+		t.Errorf("missing %q in output:\n%s", want, out)
+	}
+	for _, seconds := range []int{0, -1} {
+		if got := string(injectSessionIdle([]byte(testIndexHTML), seconds)); got != testIndexHTML {
+			t.Errorf("expected no change for %d, got:\n%s", seconds, got)
+		}
 	}
 }
 

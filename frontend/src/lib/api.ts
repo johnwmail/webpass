@@ -17,6 +17,8 @@ export class ApiClient {
   authenticated = false;
   private csrfToken: string | null = null;
   private _sessionExpiredDispatched = false;
+  /** Called after every authenticated response the server accepted (idle clock). */
+  onActivity: (() => void) | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
@@ -91,6 +93,8 @@ export class ApiClient {
     } else {
       // Reset the flag on successful authenticated request
       this._sessionExpiredDispatched = false;
+      // The server refreshes the idle clock on every request that passes auth.
+      if (this.authenticated && res.status !== 403 && this.onActivity) this.onActivity();
     }
     return res;
   }

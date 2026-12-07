@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, deleteAccount as deleteAccountFromDB, saveAccount, aesDecryptWithFallback, aesEncrypt } from '../lib/storage';
-import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, getKeyProtection, type KeyProtection } from '../lib/crypto';
+import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, upgradeKeyProtection, getKeyProtection, type KeyProtection } from '../lib/crypto';
 import { startRegistration } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
 import { GitSync } from './GitSync';
@@ -96,13 +96,17 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   // PGP passphrase change state
   const [showPgpPassphraseChange, setShowPgpPassphraseChange] = useState(false);
-  const [useArgon2, setUseArgon2] = useState(false);
   const [keyProtection, setKeyProtection] = useState<KeyProtection | null>(null);
   const [currentPgpPassphrase, setCurrentPgpPassphrase] = useState('');
   const [newPgpPassphrase, setNewPgpPassphrase] = useState('');
   const [confirmPgpPassphrase, setConfirmPgpPassphrase] = useState('');
   const [pgpPassphraseLoading, setPgpPassphraseLoading] = useState(false);
   const [pgpPassphraseError, setPgpPassphraseError] = useState('');
+  // Upgrade of a legacy (iterated S2K) key to Argon2id with the same passphrase
+  const [showUpgradeProtection, setShowUpgradeProtection] = useState(false);
+  const [upgradePassphrase, setUpgradePassphrase] = useState('');
+  const [upgradeLoading, setUpgradeLoading] = useState(false);
+  const [upgradeError, setUpgradeError] = useState('');
 
   const fp = session.fingerprint || '';
   const apiUrl = session.api?.baseUrl || '';
@@ -367,10 +371,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     getAccount(fp)
       .then((a) => (a ? getKeyProtection(a.privateKey) : null))
       .then((p) => {
-        if (p) {
-          setKeyProtection(p);
-          setUseArgon2(p === 'argon2');
-        }
+        if (p) setKeyProtection(p);
       })
       .catch(() => {});
   }, []);
@@ -401,8 +402,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       const newKey = await changePrivateKeyPassphrase(
         account.privateKey,
         currentPgpPassphrase,
-        newPgpPassphrase,
-        { argon2: useArgon2 }
+        newPgpPassphrase
       );
       await saveAccount({ ...account, privateKey: newKey });
       session.clearPrivateKey();
@@ -410,7 +410,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setCurrentPgpPassphrase('');
       setNewPgpPassphrase('');
       setConfirmPgpPassphrase('');
-      setKeyProtection(useArgon2 ? 'argon2' : 'iterated');
+      setKeyProtection('argon2');
       setSuccess('PGP passphrase changed. Other devices and exported backups still use the old passphrase — re-export and update them.');
       setTimeout(() => setSuccess(''), 8000);
     } catch (e: any) {
@@ -422,6 +422,38 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       );
     }
     setPgpPassphraseLoading(false);
+  };
+
+  const handleUpgradeProtection = async () => {
+    setUpgradeError('');
+    const fp = session.fingerprint;
+    if (!fp) {
+      setUpgradeError('Not logged in');
+      return;
+    }
+    if (!upgradePassphrase) {
+      setUpgradeError('Enter your current PGP passphrase');
+      return;
+    }
+    setUpgradeLoading(true);
+    try {
+      const account = await getAccount(fp);
+      if (!account) throw new Error('Account not found');
+      const newKey = await upgradeKeyProtection(account.privateKey, upgradePassphrase);
+      await saveAccount({ ...account, privateKey: newKey });
+      session.clearPrivateKey();
+      setKeyProtection('argon2');
+      setShowUpgradeProtection(false);
+      setUpgradePassphrase('');
+      setSuccess('Key protection upgraded to Argon2id. Your passphrase is unchanged; other devices and exported backups still use the old protection until you re-export or re-transfer the key.');
+      setTimeout(() => setSuccess(''), 8000);
+    } catch (e: any) {
+      const msg = e?.message || 'Failed to upgrade key protection';
+      setUpgradeError(
+        /decrypt|passphrase|session key|armor/i.test(msg) ? 'Invalid current PGP passphrase' : msg
+      );
+    }
+    setUpgradeLoading(false);
   };
 
   // Change password
@@ -760,6 +792,68 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
               )}
             </div>
 
+            {keyProtection === 'iterated' && (
+              <div
+                data-testid="legacy-key-protection"
+                style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12px;"
+              >
+                <p class="help-text" style="margin: 0;">
+                  ⚠️ This key still uses the older iterated-S2K protection. Upgrade it to
+                  Argon2id (your passphrase and entries stay the same). Exported private keys
+                  then need GnuPG 2.5+ or another RFC 9580 tool.
+                </p>
+                {!showUpgradeProtection ? (
+                  <div>
+                    <button
+                      class="btn btn-sm"
+                      data-testid="upgrade-key-protection"
+                      onClick={() => {
+                        setShowUpgradeProtection(true);
+                        setUpgradeError('');
+                        setUpgradePassphrase('');
+                      }}
+                    >
+                      🛡️ Upgrade to Argon2id
+                    </button>
+                  </div>
+                ) : (
+                  <div style="display: flex; flex-direction: column; gap: 8px;">
+                    <input
+                      class="input"
+                      type="password"
+                      data-testid="upgrade-passphrase"
+                      value={upgradePassphrase}
+                      onInput={(e) => { setUpgradePassphrase((e.target as HTMLInputElement).value); setUpgradeError(''); }}
+                      placeholder="Current PGP passphrase"
+                      autocomplete="one-time-code"
+                      data-lpignore="true"
+                      data-bwignore="true"
+                      data-1p-ignore="true"
+                      disabled={upgradeLoading}
+                    />
+                    {upgradeError && <p class="error-msg">{upgradeError}</p>}
+                    <div style="display: flex; gap: 8px;">
+                      <button
+                        class="btn btn-primary btn-sm"
+                        data-testid="confirm-upgrade-protection"
+                        onClick={handleUpgradeProtection}
+                        disabled={upgradeLoading || !upgradePassphrase}
+                      >
+                        {upgradeLoading ? <><span class="spinner" /> Upgrading...</> : 'Upgrade'}
+                      </button>
+                      <button
+                        class="btn btn-ghost btn-sm"
+                        onClick={() => { setShowUpgradeProtection(false); setUpgradePassphrase(''); setUpgradeError(''); }}
+                        disabled={upgradeLoading}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {showPgpPassphraseChange && (
               <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 12px;">
                 <p class="help-text" style="font-size: 12px; margin: 0;">
@@ -767,20 +861,10 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   backups still use the old passphrase — re-export and update them.
                   Cancel any active device transfer first.
                 </p>
-                <label style="display: flex; gap: 8px; align-items: flex-start; font-size: 12px;">
-                  <input
-                    type="checkbox"
-                    data-testid="argon2-toggle"
-                    checked={useArgon2}
-                    onChange={(e) => setUseArgon2((e.target as HTMLInputElement).checked)}
-                    disabled={pgpPassphraseLoading}
-                  />
-                  <span>
-                    Protect the key with Argon2id (much harder to brute-force offline). Exported
-                    private keys then need GnuPG 2.5+ or another RFC 9580 tool.
-                    {keyProtection && ` Current: ${keyProtection === 'argon2' ? 'Argon2id' : 'iterated S2K'}.`}
-                  </span>
-                </label>
+                <p class="help-text" data-testid="argon2-note" style="font-size: 12px; margin: 0;">
+                  The key is protected with Argon2id (hard to brute-force offline).
+                  Exported private keys then need GnuPG 2.5+ or another RFC 9580 tool.
+                </p>
                 <div class="field">
                   <label class="label">Current PGP Passphrase</label>
                   <input

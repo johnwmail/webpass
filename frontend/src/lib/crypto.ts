@@ -11,12 +11,30 @@ async function getOpenPGP() {
   return openpgpLoad;
 }
 
-/** Generate new ECC Curve25519 keypair with passphrase */
+/**
+ * Private keys are always protected with Argon2id (RFC 9580, AEAD): a memory
+ * hard KDF that is far more expensive to brute-force offline than the legacy
+ * iterated-and-salted S2K. Keys that still use iterated S2K can be unlocked and
+ * upgraded (`upgradeKeyProtection`), but new protection is always Argon2id.
+ */
+async function argon2Config() {
+  if (typeof WebAssembly === 'undefined') {
+    throw new Error(
+      'Argon2id key protection needs WebAssembly, which is disabled in this browser ' +
+        '(for example Lockdown Mode). Enable WebAssembly and try again.'
+    );
+  }
+  const openpgp = await getOpenPGP();
+  return { s2kType: openpgp.enums.s2k.argon2, aeadProtect: true } as const;
+}
+
+/** Generate new ECC Curve25519 keypair, protected with the passphrase (Argon2id) */
 export async function generateKeyPair(passphrase: string): Promise<{
   publicKey: string;
   privateKey: string;
   fingerprint: string;
 }> {
+  const config = await argon2Config();
   const openpgp = await getOpenPGP();
   const { privateKey, publicKey } = await openpgp.generateKey({
     type: 'ecc',
@@ -26,6 +44,7 @@ export async function generateKeyPair(passphrase: string): Promise<{
     userIDs: [{ name: 'WebPass User' }],
     passphrase,
     format: 'armored',
+    config,
   });
 
   const pubKeyObj = await openpgp.readKey({ armoredKey: publicKey });
@@ -90,30 +109,44 @@ export async function getKeyProtection(keyData: string): Promise<KeyProtection> 
   return s2k?.type === 'argon2' ? 'argon2' : 'iterated';
 }
 
-export interface ChangePassphraseOptions {
-  /**
-   * Protect the key with Argon2id (RFC 9580) instead of iterated-and-salted
-   * S2K. Much more expensive to brute-force offline, but the exported key
-   * cannot be imported by GnuPG older than 2.5 and unlocking needs WebAssembly.
-   */
-  argon2?: boolean;
-}
-
 /**
  * Re-wrap a passphrase-protected private key with a new passphrase.
  *
  * The key material, fingerprint and public key stay the same; only the
- * at-rest encryption of the private key changes. The server is not involved.
+ * at-rest encryption of the private key changes (always Argon2id, so changing
+ * the passphrase also upgrades a legacy iterated-S2K key). The server is not
+ * involved. Exported keys then need GnuPG 2.5+ or another RFC 9580 tool.
  */
 export async function changePrivateKeyPassphrase(
   keyData: string,
   oldPassphrase: string,
-  newPassphrase: string,
-  options: ChangePassphraseOptions = {}
+  newPassphrase: string
 ): Promise<string> {
   if (!newPassphrase || newPassphrase.length < 12) {
     throw new Error('New passphrase must be at least 12 characters');
   }
+  return rewrapPrivateKey(keyData, oldPassphrase, newPassphrase);
+}
+
+/**
+ * Upgrade a legacy (iterated S2K) key to Argon2id keeping the same passphrase.
+ * Returns the key unchanged if it is already Argon2id-protected.
+ */
+export async function upgradeKeyProtection(keyData: string, passphrase: string): Promise<string> {
+  if ((await getKeyProtection(keyData)) === 'argon2') {
+    // Still prove the passphrase is right before reporting success.
+    await decryptPrivateKey(keyData, passphrase);
+    return keyData;
+  }
+  return rewrapPrivateKey(keyData, passphrase, passphrase);
+}
+
+async function rewrapPrivateKey(
+  keyData: string,
+  oldPassphrase: string,
+  newPassphrase: string
+): Promise<string> {
+  const config = await argon2Config();
   const openpgp = await getOpenPGP();
   const privateKey = await openpgp.readPrivateKey({ armoredKey: keyData });
   const fingerprint = privateKey.getFingerprint().toUpperCase();
@@ -125,13 +158,15 @@ export async function changePrivateKeyPassphrase(
   const reencrypted = await openpgp.encryptKey({
     privateKey: decrypted,
     passphrase: newPassphrase,
-    ...(options.argon2
-      ? { config: { s2kType: openpgp.enums.s2k.argon2, aeadProtect: true } }
-      : {}),
+    config,
   });
   const armored = reencrypted.armor();
 
-  // Verify the new blob decrypts with the new passphrase and keeps the fingerprint.
+  // Verify the new blob is Argon2id-protected, decrypts with the new passphrase
+  // and keeps the fingerprint before it may replace the stored key.
+  if ((await getKeyProtection(armored)) !== 'argon2') {
+    throw new Error('Could not apply Argon2id protection');
+  }
   const check = await openpgp.readPrivateKey({ armoredKey: armored });
   if (check.getFingerprint().toUpperCase() !== fingerprint) {
     throw new Error('Fingerprint changed while changing passphrase');

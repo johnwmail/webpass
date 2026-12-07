@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -115,4 +116,85 @@ func TestStaticFilesDoNotFallbackToIndex(t *testing.T) {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
 	})
+}
+
+func TestSecurityTxtAndFontPolicy(t *testing.T) {
+	staticFS := fstest.MapFS{
+		"index.html":               &fstest.MapFile{Data: []byte(testIndexHTML)},
+		".well-known/security.txt": &fstest.MapFile{Data: []byte("Contact: https://example.com/security\nExpires: 2099-01-01T00:00:00.000Z\n")},
+	}
+	s := &Server{StaticFS: staticFS, Version: "v0", Commit: "c", BuildTime: "t", PGPKeyTimeoutSeconds: 30}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + "/.well-known/security.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("security.txt status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("security.txt Content-Type = %q, want text/plain", ct)
+	}
+	if !strings.Contains(string(body), "Contact:") {
+		t.Fatalf("security.txt body = %q", body)
+	}
+	if got := resp.Header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	for _, banned := range []string{"googleapis", "gstatic", "https:"} {
+		if strings.Contains(csp, banned) {
+			t.Fatalf("CSP must not reference %q (fonts are self-hosted): %s", banned, csp)
+		}
+	}
+	if !strings.Contains(csp, "font-src 'self';") {
+		t.Fatalf("CSP font-src must be 'self' only: %s", csp)
+	}
+}
+
+// The Cloudflare Pages _headers file must stay aligned with the Go server's
+// headers (the only intended difference is connect-src).
+func TestPagesHeadersMatchServerHeaders(t *testing.T) {
+	raw, err := os.ReadFile("../frontend/public/_headers")
+	if err != nil {
+		t.Skipf("frontend/public/_headers not available: %v", err)
+	}
+	pages := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(line, ": "); ok {
+			pages[k] = v
+		}
+	}
+	s := &Server{PGPKeyTimeoutSeconds: 30}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	resp, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	for _, h := range []string{"Referrer-Policy", "X-Frame-Options", "X-Content-Type-Options", "Permissions-Policy", "Cross-Origin-Opener-Policy"} {
+		if got, want := pages[h], resp.Header.Get(h); got != want {
+			t.Errorf("%s: _headers=%q server=%q", h, got, want)
+		}
+	}
+	strip := func(csp string) string {
+		var out []string
+		for _, d := range strings.Split(csp, ";") {
+			d = strings.TrimSpace(d)
+			if d != "" && !strings.HasPrefix(d, "connect-src") {
+				out = append(out, d)
+			}
+		}
+		return strings.Join(out, "; ")
+	}
+	if got, want := strip(pages["Content-Security-Policy"]), strip(resp.Header.Get("Content-Security-Policy")); got != want {
+		t.Errorf("CSP differs (ignoring connect-src):\n_headers=%s\nserver  =%s", got, want)
+	}
 }
