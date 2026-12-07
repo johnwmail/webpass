@@ -1,6 +1,9 @@
 services:
   webpass:
-    image: ghcr.io/johnwmail/webpass:latest
+    # Deploy a release by digest (recommended), e.g.
+    #   WEBPASS_IMAGE=ghcr.io/johnwmail/webpass@sha256:<digest>
+    # Without it, the image is built locally from this checkout (webpass:local).
+    image: ${WEBPASS_IMAGE:-webpass:local}
     build:
       context: .
       dockerfile: Dockerfile
