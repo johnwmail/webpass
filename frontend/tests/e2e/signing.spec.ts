@@ -157,10 +157,11 @@ test.describe('Entry signing', () => {
     }
 
     // The imported copy verifies; without signing it would be flagged unsigned.
-    // The key is usually still cached from the signing prompt. If it has locked
-    // in the meantime (Argon2id unlocks are slow and the cache is short), the
-    // entry shows a Decrypt button instead. Either way the entry settles on one
-    // of the two states, so wait for that first and then branch on what is shown.
+    // The key is usually still cached from the signing prompt, and then the
+    // entry decrypts by itself. If it has locked in the meantime (Argon2id
+    // unlocks are slow and the cache is short), the entry shows a Decrypt
+    // button instead. The entry never shows the Decrypt button while a cached
+    // key is decrypting, so the first state that appears is the final one.
     await openEntry(page, 'import-source');
     const signature = page.getByTestId('entry-signature');
     const decryptButton = page.getByRole('button', { name: /^Decrypt$/ });
