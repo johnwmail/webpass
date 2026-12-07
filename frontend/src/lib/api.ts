@@ -312,6 +312,9 @@ export class ApiClient {
       }
     );
     if (!res.ok) {
+      if (res.status === 429) {
+        throw new Error('Too many passkey attempts. Please wait a few minutes and try again.');
+      }
       const err = await res.json().catch(() => ({ error: `Passkey login failed (${res.status})` }));
       throw new Error(err.error || `Passkey login failed (${res.status})`);
     }
@@ -333,6 +336,9 @@ export class ApiClient {
       }
     );
     if (!res.ok) {
+      if (res.status === 429) {
+        throw new Error('Too many passkey attempts. Please wait a few minutes and try again.');
+      }
       const err = await res.json().catch(() => ({ error: `Passkey login failed (${res.status})` }));
       throw new Error(err.error || `Passkey login failed (${res.status})`);
     }
