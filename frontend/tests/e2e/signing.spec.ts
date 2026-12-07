@@ -157,18 +157,21 @@ test.describe('Entry signing', () => {
     }
 
     // The imported copy verifies; without signing it would be flagged unsigned.
-    // The key is usually still cached from the signing prompt; if it locked in
-    // the meantime, the entry shows a Decrypt button instead.
+    // The key is usually still cached from the signing prompt. If it has locked
+    // in the meantime (Argon2id unlocks are slow and the cache is short), the
+    // entry shows a Decrypt button instead. Either way the entry settles on one
+    // of the two states, so wait for that first and then branch on what is shown.
     await openEntry(page, 'import-source');
     const signature = page.getByTestId('entry-signature');
     const decryptButton = page.getByRole('button', { name: /^Decrypt$/ });
-    await Promise.race([
-      signature.waitFor({ timeout: 20000 }).catch(() => {}),
-      decryptButton.waitFor({ timeout: 20000 }).catch(() => {}),
-    ]);
-    if (await decryptButton.isVisible().catch(() => false)) {
+    const unlockPrompt = page.getByPlaceholder('Enter your PGP passphrase');
+    await expect(signature.or(decryptButton)).toBeVisible({ timeout: 20000 });
+    if (await signature.isVisible()) {
+      // Already verified with the cached key; nothing to unlock.
+    } else {
       await decryptButton.click();
-      await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
+      await unlockPrompt.waitFor({ timeout: 10000 });
+      await unlockPrompt.fill(pgpPassphrase);
       await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     }
     await expect(signature).toBeVisible({ timeout: 20000 });
