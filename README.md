@@ -334,9 +334,11 @@ docker compose up -d --build
 
 The compose file publishes the port on **127.0.0.1 only**: put a TLS reverse
 proxy in front of it and set `TRUSTED_PROXIES` to the proxy's address. For a
-quick LAN test set `BIND_ADDRESS=0.0.0.0` (and optionally `HOST_PORT`) in `.env`
-— the app itself speaks plain HTTP, so do not expose it that way on the
-internet. The compose file enables `COOKIE_AUTH_ENABLED` by default; because the
+bare-metal/systemd/rc.d install, bind the app itself to loopback with
+`LISTEN_ADDR=127.0.0.1:8080` (it overrides `PORT`; the container keeps listening
+on `0.0.0.0` so the published port works). For a quick LAN test set
+`BIND_ADDRESS=0.0.0.0` (and optionally `HOST_PORT`) in `.env` — the app itself
+speaks plain HTTP, so do not expose it that way on the internet. The compose file enables `COOKIE_AUTH_ENABLED` by default; because the
 cookie is `Secure`, a plain-HTTP LAN test on a non-loopback address needs
 `COOKIE_AUTH_ENABLED=false` in `.env` (never do that in production).
 
@@ -690,7 +692,8 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `WEBAUTHN_RP_NAME` | No | Passkey display name (default: `WebPass`) |
 | `WEBAUTHN_RP_ORIGINS` | No | Comma-separated allowed origins (default: `https://<RP_ID>`) |
 | `DATA_ENCRYPTION_KEY` | No | Encrypts TOTP secrets at rest; auto-generated key file if unset |
-| `PORT`         | No       | HTTP listen port (default: `8080`)       |
+| `PORT`         | No       | HTTP listen port on all interfaces (default: `8080`) |
+| `LISTEN_ADDR`  | No       | Full `host:port` to bind (for example `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
 | `SESSION_HARDLIMIT_MINUTES` | No | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | No | Inactivity limit in minutes (default: 5, range: 1-60): a session with no API request for this long is rejected (also detects a closed browser). The footer shows it next to the hard limit |

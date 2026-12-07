@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +29,42 @@ var (
 )
 
 var flagListenAddr = flag.String("listen", ":8080", "address to listen on")
+
+// resolveListenAddr picks the listen address. Precedence:
+// LISTEN_ADDR (full host:port) > PORT (all interfaces) > the -listen flag.
+// LISTEN_ADDR is validated so a typo cannot silently expose every interface.
+func resolveListenAddr(flagValue string) (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("LISTEN_ADDR")); raw != "" {
+		if err := validateListenAddr(raw); err != nil {
+			return "", fmt.Errorf("invalid LISTEN_ADDR %q: %w", raw, err)
+		}
+		return raw, nil
+	}
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		return ":" + port, nil
+	}
+	return flagValue, nil
+}
+
+// validateListenAddr accepts host:port with an optional host (empty = all
+// interfaces), a numeric port and a bracketed IPv6 literal.
+func validateListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if port == "" {
+		return fmt.Errorf("missing port")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("port must be a number between 1 and 65535")
+	}
+	if host != "" && strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return fmt.Errorf("invalid host %q (use [::1]:8080 for IPv6)", host)
+	}
+	return nil
+}
 
 // minJWTSecretBytes is the minimum accepted length for a configured JWT_SECRET.
 const minJWTSecretBytes = 32
@@ -140,9 +177,12 @@ func run() error {
 	}
 
 	// Determine listen address
-	listenAddr := *flagListenAddr
-	if port := os.Getenv("PORT"); port != "" {
-		listenAddr = ":" + port
+	listenAddr, err := resolveListenAddr(*flagListenAddr)
+	if err != nil {
+		return err
+	}
+	if os.Getenv("LISTEN_ADDR") != "" && os.Getenv("PORT") != "" {
+		slog.Warn("LISTEN_ADDR overrides PORT", "listen_addr", listenAddr)
 	}
 
 	// Hard limit (default 30 minutes, range: 5-480)
