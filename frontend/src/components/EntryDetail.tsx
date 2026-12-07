@@ -35,8 +35,10 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
     notesVisibility.hide();
   });
 
+  // A cached key opens the entry straight away. useEntry starts in the
+  // decrypting state in that case, so the Decrypt prompt is not shown first.
   useEffect(() => {
-    if (!state.content && !state.decrypting && session.getCachedPrivateKey()) {
+    if (session.getCachedPrivateKey()) {
       handleDecrypt('');
     }
   }, [path]);
