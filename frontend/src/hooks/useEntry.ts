@@ -37,7 +37,9 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
   const [state, setState] = useState<EntryState>({
     content: null,
     rawContent: '',
-    decrypting: false,
+    // With a cached key the entry opens by itself (see EntryDetail). Start in
+    // the decrypting state so the Decrypt prompt is never painted first.
+    decrypting: !!session.getCachedPrivateKey(),
     error: '',
     needsReencrypt: false,
     copied: false,
