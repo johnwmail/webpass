@@ -96,7 +96,8 @@ npm run typecheck
 | `DB_PATH`         | SQLite path (default: `/data/db/db.sqlite3`) |
 | `STATIC_DIR`      | Serve frontend from this on-disk dir instead of the embedded assets (dev only; default `frontend/dist` when it exists) |
 | `DISABLE_FRONTEND`| Disable frontend serving (`1`/`true` to disable, even if `STATIC_DIR` exists) |
-| `PORT`            | HTTP listen port (default: `8080`; Playwright E2E tests use `18080`) |
+| `PORT`            | HTTP listen port on all interfaces (default: `8080`; Playwright E2E tests use `18080`) |
+| `LISTEN_ADDR`     | Full `host:port` to bind (e.g. `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
 | `CORS_ORIGINS`    | Comma-separated allowed origins. Unset = same-origin only (secure default) |
 | `TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` are only honored from these |
 | `MAX_REQUEST_BODY_BYTES` | Max request body size in bytes (default: 8 MiB, range: 1–64 MiB) |

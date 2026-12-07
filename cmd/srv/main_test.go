@@ -101,3 +101,45 @@ func TestNewHTTPServerTimeouts(t *testing.T) {
 		t.Errorf("ReadHeaderTimeout too generous: %v", srv.ReadHeaderTimeout)
 	}
 }
+
+func TestResolveListenAddr(t *testing.T) {
+	cases := []struct {
+		name      string
+		flagValue string
+		listen    string
+		port      string
+		want      string
+		wantErr   bool
+	}{
+		{name: "flag default", flagValue: ":8080", want: ":8080"},
+		{name: "PORT listens on all interfaces", flagValue: ":8080", port: "18080", want: ":18080"},
+		{name: "LISTEN_ADDR wins over PORT", flagValue: ":8080", listen: "127.0.0.1:18081", port: "18080", want: "127.0.0.1:18081"},
+		{name: "IPv6 loopback", flagValue: ":8080", listen: "[::1]:18082", want: "[::1]:18082"},
+		{name: "empty host", flagValue: ":8080", listen: ":18083", want: ":18083"},
+		{name: "missing port", flagValue: ":8080", listen: "127.0.0.1", wantErr: true},
+		{name: "non-numeric port", flagValue: ":8080", listen: "127.0.0.1:http", wantErr: true},
+		{name: "port out of range", flagValue: ":8080", listen: "127.0.0.1:70000", wantErr: true},
+		{name: "unbracketed IPv6", flagValue: ":8080", listen: "::1:18084", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LISTEN_ADDR", tc.listen)
+			t.Setenv("PORT", tc.port)
+
+			got, err := resolveListenAddr(tc.flagValue)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveListenAddr() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
