@@ -337,6 +337,10 @@ client-side re-wrap:
  `new-password`. Preact needs the lowercase attribute (`autoComplete` renders as
  `auto-complete` and is ignored by browsers).
 - Never send private keys to server
+- Authenticated API calls must go through `ApiClient.guardedFetch`: it dispatches
+  `session-expired` on 401 and refreshes the idle clock (`onActivity`) on success.
+  Raw `fetch` is only for unauthenticated endpoints (registration, version,
+  logout); using it for an authenticated endpoint silently skips both.
 - Always validate JWT fingerprint matches request path
 - CORS must be configured for production origins
 - Git PAT tokens: only accept over HTTPS, never store plaintext

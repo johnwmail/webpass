@@ -388,7 +388,7 @@ export class ApiClient {
       last_used_at: string | null;
     }>;
   }> {
-    const res = await fetch(this.url(`/api/${this.fingerprint}/webauthn/credentials`), {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/webauthn/credentials`), {
       headers: this.headers(),
       credentials: 'include',
     });
@@ -577,7 +577,7 @@ export class ApiClient {
 
   /** GET /api/:fp/entries */
   async listEntries(): Promise<EntryMeta[]> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/entries`),
       {
         headers: this.headers(),
@@ -597,7 +597,7 @@ export class ApiClient {
 
   /** GET /api/:fp/entries/:path — returns raw binary blob */
   async getEntry(path: string): Promise<Uint8Array> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.entryURL(path),
       {
         headers: this.headers(),
@@ -706,7 +706,7 @@ export class ApiClient {
 
   /** GET /api/:fp/export */
   async exportAll(): Promise<Blob> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/export`),
       {
         headers: this.headers(),
@@ -779,7 +779,7 @@ export class ApiClient {
     success_count: number;
     failed_count: number;
   }> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/git/status`),
       {
         headers: this.headers(),
@@ -800,7 +800,7 @@ export class ApiClient {
     encrypted_ssh_key: string;
     has_encrypted_ssh_key: boolean;
   }> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/git/config`),
       {
         headers: this.headers(),
@@ -915,7 +915,7 @@ export class ApiClient {
       created_at: string;
     }>;
   }> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/git/log`),
       {
         headers: this.headers(),
@@ -956,7 +956,7 @@ export class ApiClient {
       created_at: string;
     }>;
   }> {
-    const res = await fetch(
+    const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/git/trusted-hosts`),
       {
         headers: this.headers(),
