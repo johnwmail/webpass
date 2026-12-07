@@ -812,6 +812,17 @@ func (s *Server) rateLimitWithScope(fixedScope string, next http.HandlerFunc) ht
 				s.RateLimiter.Release(fpKey)
 			}
 			s.RateLimiter.Release(ipKey)
+		case strings.HasSuffix(r.URL.Path, "/login/webauthn/finish"):
+			// A completed passkey login proves both the password (begin) and
+			// the assertion (finish). Refund both requests: each login
+			// previously left one attempt on the per-IP budget, so a handful
+			// of logins from one address returned 429. Failures (a begin
+			// without a finish, or a rejected assertion) are still counted.
+			if fpKey != "" {
+				s.RateLimiter.Reset(fpKey)
+			}
+			s.RateLimiter.Release(ipKey) // this finish
+			s.RateLimiter.Release(ipKey) // its paired begin
 		case isLoginCompletion(r.URL.Path):
 			// A completed login clears the per-account failure budget. The
 			// per-IP budget is only refunded for this request: clearing it on
