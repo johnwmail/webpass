@@ -20,6 +20,9 @@ services:
       # Required: generate with `openssl rand -hex 32`. The container refuses
       # to start with an unset, short, or placeholder value.
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set to at least 32 random bytes (openssl rand -hex 32)}
+      # Required for production: httpOnly Secure session cookie (needs HTTPS or
+      # localhost). Set to false only for plain-HTTP LAN testing.
+      - COOKIE_AUTH_ENABLED=${COOKIE_AUTH_ENABLED:-true}
       - DB_PATH=/data/db/db.sqlite3
       - GIT_REPO_ROOT=/data/git-repos
       # Cross-origin access is denied unless explicitly listed.

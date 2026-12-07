@@ -8,6 +8,7 @@ interface Props {
 
 export function SessionTimer({ onExpired }: Props) {
   const [remaining, setRemaining] = useState(session.remainingSeconds());
+  const [idle, setIdle] = useState(session.idleRemainingSeconds());
 
   useEffect(() => {
     // If no expiry time is set, don't start the timer
@@ -18,6 +19,7 @@ export function SessionTimer({ onExpired }: Props) {
     const timer = setInterval(() => {
       const secs = session.remainingSeconds();
       setRemaining(secs);
+      setIdle(session.idleRemainingSeconds());
       if (secs <= 0) {
         clearInterval(timer);
         // Session expired — clear client state and notify parent
@@ -34,12 +36,17 @@ export function SessionTimer({ onExpired }: Props) {
     return null;
   }
 
-  const mins = Math.floor(remaining / 60);
-  const secs = remaining % 60;
+  const fmt = (total: number) => `${Math.floor(total / 60)}:${(total % 60).toString().padStart(2, '0')}`;
   const isLow = remaining <= 60;
+  // The idle clock only matters when it ends the session before the hard limit.
+  const idleKnown = session.lastActivityAt !== null;
+  const idleBinds = idleKnown && idle < remaining;
+  const idleLow = idleBinds && idle <= 60;
+  const idleMins = Math.round(session.idleTimeoutSeconds() / 60);
 
   return (
     <span
+      data-testid="session-timer"
       style={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -48,10 +55,23 @@ export function SessionTimer({ onExpired }: Props) {
         fontSize: '12px',
         cursor: 'default',
       }}
-      title={isLow ? 'Session is about to expire' : 'Session time remaining'}
+      title={
+        isLow
+          ? 'Session is about to expire'
+          : `Session time remaining (hard limit). The session also ends after ${idleMins} min without activity.`
+      }
     >
       <Clock size={14} />
-      {mins}:{secs.toString().padStart(2, '0')}
+      {fmt(remaining)}
+      {idleKnown ? (
+        <span
+          data-testid="session-idle"
+          style={{ color: idleLow ? 'var(--danger)' : undefined, opacity: idleBinds ? 1 : 0.7 }}
+          title={`Idle limit: the session ends after ${idleMins} min without requests to the server. Estimated from this tab's last request.`}
+        >
+          · idle {fmt(Math.min(idle, remaining))}
+        </span>
+      ) : null}
     </span>
   );
 }

@@ -322,6 +322,8 @@ test.describe('Authentication', () => {
   // Test importing an existing private key during account setup
   // This simulates the scenario where a user wants to restore from backup
   test('import private key during setup', async ({ page }) => {
+    // Two accounts and two Argon2id key generations: more than the 30s default.
+    test.setTimeout(120000);
     const accountA = await generateTestUser();
     const accountAPassphrase = `pgp-pass-A-${Date.now()}`;
 

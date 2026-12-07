@@ -25,7 +25,9 @@ WebPass is a zero-knowledge password manager with:
 │   ├── queries/        # sqlc query definitions
 │   └── dbgen/          # Generated Go code (sqlc output)
 ├── frontend/
-│   ├── public/_headers # Cloudflare Pages CSP/security headers
+│   ├── public/_headers # Cloudflare Pages CSP/security headers (kept in sync with srv/server.go by srv/static_test.go)
+│   ├── public/.well-known/security.txt # RFC 9116 contact; renew `Expires` yearly
+│   ├── src/assets/fonts/ # Self-hosted Inter + JetBrains Mono (latin, OFL licenses); no font CDN
 │   ├── src/            # Preact components + logic
 │   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
 │   │   ├── lib/policy.ts             # Signed account policy: sign/verify, sync after login, publish
@@ -117,7 +119,8 @@ npm run typecheck
 | `GIT_REPO_ROOT`   | Git repos directory (default: `/data/git-repos`) |
 | `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest (optional; auto-generated as `data_encryption.key` next to the DB). Back it up with the DB. |
 | `SESSION_HARDLIMIT_MINUTES` | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
-| `SESSION_SOFTLIMIT_MINUTES` | JWT soft limit (browser close detection) in minutes (default: 5, range: 1-60) |
+| `SESSION_SOFTLIMIT_MINUTES` | Inactivity limit in minutes (default: 5, range: 1-60): no API request for this long ends the session; injected into `index.html` (`session-idle-seconds`) and shown in the footer next to the hard limit |
+| `COOKIE_AUTH_ENABLED` | **Required for production** (`true`): httpOnly `Secure` session cookie, survives reloads, needs HTTPS (localhost exempt). Default `false` = bearer mode (token in JS memory only, reload logs out): local dev/tests only. docker-compose defaults it to `true` |
 | `PGP_KEY_TIMEOUT_SECONDS` | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 
 ## Database
@@ -292,13 +295,20 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  downgrade, account-wide policy on a fresh device, forged policy, lifting it,
  signing on import).
 
-## Argon2id key protection (opt-in)
+## Argon2id key protection (always)
 
-Settings → Change PGP Passphrase has an Argon2id checkbox
-(`changePrivateKeyPassphrase(..., { argon2: true })`, AEAD-protected, RFC 9580).
-`getKeyProtection()` reports the current mode. Needs WebAssembly, so the CSP
-(`srv/server.go` and `frontend/public/_headers`) includes `'wasm-unsafe-eval'`.
-Exported keys need GnuPG 2.5+.
+`generateKeyPair()` and `changePrivateKeyPassphrase()` always protect the key with
+Argon2id (RFC 9580, AEAD); there is no iterated-S2K option for new protection.
+Reading is still backward compatible: legacy iterated-S2K keys unlock normally,
+`getKeyProtection()` reports `argon2 | iterated | unprotected`, and
+`upgradeKeyProtection(key, passphrase)` re-wraps a legacy key in place (same
+passphrase; verified Argon2id + fingerprint + decrypt before it is returned).
+Settings → PGP Key Management shows `data-testid="legacy-key-protection"` with
+`upgrade-key-protection` / `upgrade-passphrase` / `confirm-upgrade-protection`
+only while the stored key is `iterated`. Needs WebAssembly (no fallback: a clear
+error is thrown when it is disabled), so the CSP (`srv/server.go` and
+`frontend/public/_headers`) includes `'wasm-unsafe-eval'`. Exported keys need GnuPG 2.5+.
+Tests: `crypto.test.ts` ("Argon2id key protection"), `e2e/passphrase.spec.ts`.
 
 ## PGP Passphrase Change
 
@@ -330,6 +340,11 @@ client-side re-wrap:
 - Always validate JWT fingerprint matches request path
 - CORS must be configured for production origins
 - Git PAT tokens: only accept over HTTPS, never store plaintext
+- Pin every GitHub Action to a full commit SHA (`uses: owner/repo@<sha> # vX`) and
+  every Docker base image to a digest; Dependabot updates both. Never use a movable tag
+- No third-party origins in the CSP: fonts are self-hosted, `font-src 'self'`;
+  `Referrer-Policy: no-referrer` in both `srv/server.go` and `_headers`
+- Back up `data_encryption.key` (or `DATA_ENCRYPTION_KEY`) together with the DB (`sqlite3 .backup`), but store it separately
 
 ## Deployment
 

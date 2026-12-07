@@ -1,0 +1,6 @@
+# Security contact for the WebPass software (RFC 9116).
+# Please do not report vulnerabilities in public issues.
+Contact: https://github.com/johnwmail/webpass/security/advisories/new
+Policy: https://github.com/johnwmail/webpass#reporting-vulnerabilities
+Preferred-Languages: en, zh
+Expires: 2027-12-01T00:00:00.000Z

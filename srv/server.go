@@ -367,6 +367,7 @@ var (
 	buildCommitMetaPattern   = regexp.MustCompile(`(<meta name="build-commit" content=")[^"]*(")`)
 	buildTimeMetaPattern     = regexp.MustCompile(`(<meta name="build-time" content=")[^"]*(")`)
 	pgpKeyTimeoutMetaPattern = regexp.MustCompile(`(<meta name="pgp-key-timeout-seconds" content=")[^"]*(")`)
+	sessionIdleMetaPattern   = regexp.MustCompile(`(<meta name="session-idle-seconds" content=")[^"]*(")`)
 )
 
 // injectBuildMeta replaces the build metadata meta tags in index.html.
@@ -393,6 +394,16 @@ func injectPGPKeyTimeout(data []byte, seconds int) []byte {
 	return []byte(page)
 }
 
+// injectSessionIdle replaces the session idle-limit meta tag so the UI can show
+// how long the session may stay inactive (SESSION_SOFTLIMIT_MINUTES).
+func injectSessionIdle(data []byte, seconds int) []byte {
+	if seconds <= 0 {
+		return data
+	}
+	page := sessionIdleMetaPattern.ReplaceAllString(string(data), "${1}"+strconv.Itoa(seconds)+"${2}")
+	return []byte(page)
+}
+
 // serveIndexHTML serves index.html with the server's build metadata injected.
 func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, staticFS fs.FS) {
 	data, err := fs.ReadFile(staticFS, "index.html")
@@ -406,6 +417,7 @@ func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, staticFS
 	}
 	data = injectBuildMeta(data, s.Version, s.Commit, s.BuildTime)
 	data = injectPGPKeyTimeout(data, s.PGPKeyTimeoutSeconds)
+	data = injectSessionIdle(data, int(s.softLimit/time.Second))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	http.ServeContent(w, r, "index.html", modTime, bytes.NewReader(data))
 }
@@ -509,10 +521,10 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		// Prevent clickjacking
 		w.Header().Set("X-Frame-Options", "DENY")
 		// Control referrer information
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		// Content Security Policy - restrict resource loading
 		// Note: worker-src must include 'self' and blob: for OpenPGP.js web workers
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		// Prevent browsers from applying XSS filtering
 		w.Header().Set("X-XSS-Protection", "0")
 		// Permissions Policy - restrict browser features

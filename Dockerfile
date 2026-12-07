@@ -4,7 +4,7 @@
 # ============================================
 # Stage 1: Build Frontend
 # ============================================
-FROM node:24-alpine AS frontend-builder
+FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS frontend-builder
 
 WORKDIR /app/frontend
 
@@ -47,7 +47,7 @@ RUN sed -i "s|content=\"vdev\"|content=\"$FRONTEND_VERSION\"|g" /app/frontend/di
 # ============================================
 # Stage 2: Build Backend
 # ============================================
-FROM golang:1.26.11-alpine AS backend-builder
+FROM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS backend-builder
 
 WORKDIR /app
 
@@ -80,7 +80,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o webpass-server \
 # ============================================
 # Distroless static - minimal secure image with only ca-certificates included
 # Runs as nonroot user (UID 8080) by default. No shell available.
-FROM gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 USER 0
 WORKDIR /app
