@@ -172,6 +172,7 @@ test.describe('Authentication', () => {
   });
 
   test('setup 2FA during registration', async ({ page }) => {
+    test.setTimeout(180000);
     const testUser = await generateTestUser();
     const pgpPassphrase = `pgp-pass-${Date.now()}`;
 
@@ -267,6 +268,33 @@ test.describe('Authentication', () => {
     // Should login successfully and show main app
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
     await expect(page.getByText('Select an entry or create a new one')).toBeVisible();
+
+    // Settings must reflect the enabled state (server-driven, not session state).
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await expect(page.getByTestId('totp-enabled-notice')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: /Enable 2FA/ })).toHaveCount(0);
+
+    // Closing and reopening Settings refetches the status from the server.
+    await page.getByRole('button', { name: '✕' }).first().click();
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await expect(page.getByTestId('totp-enabled-notice')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: /Enable 2FA/ })).toHaveCount(0);
+
+    // Disable 2FA with the login password and a current authenticator code.
+    await page.getByTestId('disable-2fa').click();
+    await page.getByPlaceholder('Enter login password').fill(testUser.password);
+    await page.getByPlaceholder('6-digit code or recovery code').fill(totp.generate());
+    await page.getByTestId('confirm-disable-2fa').click();
+    await expect(page.getByRole('button', { name: /Enable 2FA/ })).toBeVisible({ timeout: 15000 });
+
+    // 2FA is really off: locking and logging in no longer asks for a code.
+    await page.getByRole('button', { name: '✕' }).first().click();
+    await page.getByRole('button', { name: /Lock Session/i }).click();
+    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await expect(page.getByPlaceholder('6-digit code')).toHaveCount(0);
   });
 
   test('logout and session cleanup', async ({ page }) => {

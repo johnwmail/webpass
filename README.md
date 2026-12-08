@@ -582,6 +582,8 @@ All endpoints require JWT authentication except where noted.
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
 | POST   | `/api/{fingerprint}/totp/setup`   | JWT   | Begin TOTP 2FA setup                             |
 | POST   | `/api/{fingerprint}/totp/confirm` | JWT   | Confirm TOTP 2FA setup                           |
+| GET    | `/api/{fingerprint}/totp/status`  | JWT   | Whether 2FA is enabled (Settings)                |
+| POST   | `/api/{fingerprint}/totp/disable` | JWT   | Disable 2FA (login password + TOTP/recovery code) |
 
 ### Entries (Password Store)
 
