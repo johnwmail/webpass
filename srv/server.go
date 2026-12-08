@@ -236,6 +236,8 @@ func (s *Server) Handler() http.Handler {
 	// additionally limited (failures only) so a stolen session cannot guess it.
 	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.reauthRateLimit(s.handleTOTPSetup)))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.reauthRateLimit(s.handleTOTPConfirm)))
+	mux.HandleFunc("GET /api/{fingerprint}/totp/status", s.requireAuth(s.handleTOTPStatus))
+	mux.HandleFunc("POST /api/{fingerprint}/totp/disable", s.requireAuth(s.reauthRateLimit(s.handleTOTPDisable)))
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnRegisterBegin)))
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/finish", s.requireAuth(s.handleWebAuthnRegisterFinish))
 	mux.HandleFunc("GET /api/{fingerprint}/webauthn/credentials", s.requireAuth(s.handleListWebAuthnCredentials))

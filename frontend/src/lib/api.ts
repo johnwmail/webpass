@@ -710,6 +710,40 @@ export class ApiClient {
     return res.json();
   }
 
+  /** GET /api/:fp/totp/status */
+  async getTOTPStatus(): Promise<{ enabled: boolean }> {
+    const res = await this.guardedFetch(
+      this.url(`/api/${this.fingerprint}/totp/status`),
+      {
+        headers: this.headers(),
+        credentials: 'include',
+      }
+    );
+    if (!res.ok) throw new Error(`2FA status failed (${res.status})`);
+    return res.json();
+  }
+
+  /** POST /api/:fp/totp/disable — login password + TOTP or recovery code */
+  async disableTOTP(password: string, code: string): Promise<{ enabled: boolean }> {
+    const res = await this.guardedFetch(
+      this.url(`/api/${this.fingerprint}/totp/disable`),
+      {
+        method: 'POST',
+        headers: this.headers(),
+        credentials: 'include',
+        body: JSON.stringify({ current_password: password, code }),
+      }
+    );
+    if (res.status === 429) {
+      throw new Error('Too many attempts. Please wait a few minutes and try again.');
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Disable 2FA failed (${res.status})` }));
+      throw new Error(err.error || `Disable 2FA failed (${res.status})`);
+    }
+    return res.json();
+  }
+
   /** GET /api/:fp/export */
   async exportAll(): Promise<Blob> {
     const res = await this.guardedFetch(

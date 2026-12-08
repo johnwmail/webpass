@@ -337,6 +337,10 @@ client-side re-wrap:
  `data-1p-ignore`; only the login password uses `current-password` /
  `new-password`. Preact needs the lowercase attribute (`autoComplete` renders as
  `auto-complete` and is ignored by browsers).
+- 2FA state comes from `GET /api/{fp}/totp/status`, not from session state.
+ Disabling 2FA (`POST /totp/disable`) requires the login password plus a current
+ TOTP code or an unused recovery code, and clears both the secret and the
+ recovery codes; existing sessions stay valid.
 - Never send private keys to server
 - Authenticated API calls must go through `ApiClient.guardedFetch`: it dispatches
   `session-expired` on 401 and refreshes the idle clock (`onActivity`) on success.

@@ -43,6 +43,12 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [totpCode, setTotpCode] = useState('');
   const [totpLoading, setTotpLoading] = useState(false);
   const [totpConfirmed, setTotpConfirmed] = useState(false);
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [showDisable2fa, setShowDisable2fa] = useState(false);
+  const [disablePassword, setDisablePassword] = useState('');
+  const [disableCode, setDisableCode] = useState('');
+  const [disableLoading, setDisableLoading] = useState(false);
+  const [disableError, setDisableError] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [show2faSetup, setShow2faSetup] = useState(false);
   const [reauthPassword, setReauthPassword] = useState('');
@@ -164,6 +170,16 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       }
     };
     fetchGitStatus();
+  }, []);
+
+  // Fetch 2FA status so Settings reflects an account that enabled it earlier
+  // (the enable flow used to be shown even when it was already on).
+  useEffect(() => {
+    if (!session.api) return;
+    session.api
+      .getTOTPStatus()
+      .then((status) => setTotpEnabled(!!status.enabled))
+      .catch(() => { });
   }, []);
 
   // QR code rendering
@@ -320,12 +336,36 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       session.updateSession({ token: result.token, expiresAt: result.expires_at });
       setRecoveryCodes(result.recovery_codes || []);
       setTotpConfirmed(true);
+      setTotpEnabled(true);
       setSuccess('2FA enabled successfully');
       setTimeout(() => setSuccess(''), 3000);
     } catch (e: any) {
       setError(e.message || 'Invalid code');
     }
     setTotpLoading(false);
+  };
+
+  const handleDisableTOTP = async () => {
+    if (!session.api) return;
+    setDisableError('');
+    if (!disablePassword || !disableCode) {
+      setDisableError('Enter your login password and an authenticator or recovery code');
+      return;
+    }
+    setDisableLoading(true);
+    try {
+      await session.api.disableTOTP(disablePassword, disableCode);
+      setTotpEnabled(false);
+      setTotpConfirmed(false);
+      setShowDisable2fa(false);
+      setDisablePassword('');
+      setDisableCode('');
+      setSuccess('2FA disabled. You can enable it again at any time.');
+      setTimeout(() => setSuccess(''), 8000);
+    } catch (e: any) {
+      setDisableError(e.message || 'Could not disable 2FA');
+    }
+    setDisableLoading(false);
   };
 
   const addPasskey = async () => {
@@ -1011,13 +1051,12 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
           {/* 2FA */}
           <div class="settings-section">
             <h3>Two-Factor Authentication</h3>
-            {show2faSetup ? (
-              totpConfirmed ? (
-                <>
-                  <div class="notice notice-success">
-                    <span>✓</span>
-                    <span>2FA is enabled.</span>
-                  </div>
+            {totpConfirmed ? (
+              <>
+                <div class="notice notice-success" data-testid="totp-enabled-notice">
+                  <span>✓</span>
+                  <span>2FA is enabled.</span>
+                </div>
                   {recoveryCodes.length > 0 && (
                     <div class="notice notice-warning" style="margin-top: 12px;">
                       <div>
@@ -1030,7 +1069,88 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     </div>
                   )}
                 </>
-              ) : (
+              ) : totpEnabled ? (
+                <>
+                  <div class="notice notice-success" data-testid="totp-enabled-notice">
+                    <span>✓</span>
+                    <span>2FA is enabled.</span>
+                  </div>
+                  {!showDisable2fa ? (
+                    <div class="settings-buttons" style="margin-top: 12px;">
+                      <button
+                        class="btn btn-sm"
+                        data-testid="disable-2fa"
+                        onClick={() => {
+                          setShowDisable2fa(true);
+                          setDisableError('');
+                        }}
+                      >
+                        Disable 2FA
+                      </button>
+                    </div>
+                  ) : (
+                    <div class="notice notice-warning" style="margin-top: 12px;">
+                      <div>
+                        <strong>Disable two-factor authentication?</strong>
+                        <p style="font-size: 12px; margin: 6px 0 12px;">
+                          Your account will only need the login password. Enter your password and a
+                          current authenticator code (or an unused recovery code) to confirm.
+                        </p>
+                        <div class="field">
+                          <label class="label">Login Password</label>
+                          <input
+                            class="input"
+                            type="password"
+                            value={disablePassword}
+                            onInput={(e) => setDisablePassword((e.target as HTMLInputElement).value)}
+                            placeholder="Enter login password"
+                            autocomplete="current-password"
+                            disabled={disableLoading}
+                          />
+                        </div>
+                        <div class="field">
+                          <label class="label">Authenticator or Recovery Code</label>
+                          <input
+                            class="input input-mono"
+                            type="text"
+                            value={disableCode}
+                            onInput={(e) => setDisableCode((e.target as HTMLInputElement).value)}
+                            placeholder="6-digit code or recovery code"
+                            autocomplete="one-time-code"
+                            data-lpignore="true"
+                            data-bwignore="true"
+                            data-1p-ignore="true"
+                            disabled={disableLoading}
+                          />
+                        </div>
+                        {disableError && <p class="error-msg">{disableError}</p>}
+                        <div style="display: flex; gap: 8px;">
+                          <button
+                            class="btn btn-primary btn-sm"
+                            data-testid="confirm-disable-2fa"
+                            onClick={handleDisableTOTP}
+                            disabled={disableLoading || !disablePassword || !disableCode}
+                          >
+                            {disableLoading ? <><span class="spinner" /> Disabling...</> : 'Disable 2FA'}
+                          </button>
+                          <button
+                            class="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setShowDisable2fa(false);
+                              setDisablePassword('');
+                              setDisableCode('');
+                              setDisableError('');
+                            }}
+                            disabled={disableLoading}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : show2faSetup ? (
                 <>
                   {totpUrl && (
                     <>
@@ -1062,8 +1182,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     </>
                   )}
                 </>
-              )
-            ) : (
+              ) : (
               <>
                 <p class="help-text" style="margin-bottom: 8px; font-size: 12px;">
                   Enter your login password to confirm this change.
