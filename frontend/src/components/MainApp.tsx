@@ -304,7 +304,7 @@ export function MainApp({ onLock }: Props) {
             style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
           >
             {keyRemaining > 0 ? (
-              <><Unlock size={16} style={{ color: '#22c55e' }} /><span style={{ fontSize: '10px', color: '#22c55e', fontVariantNumeric: 'tabular-nums' }}>{keyRemaining}s</span></>
+              <><Unlock size={16} style={{ color: '#22c55e' }} /><span class="key-lock-countdown">{keyRemaining}s</span></>
             ) : (
               <Lock size={16} style={{ color: 'var(--text-muted)' }} />
             )}
