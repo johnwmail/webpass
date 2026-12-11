@@ -47,6 +47,10 @@ test.describe('PGP Key Auto-Lock', () => {
     await page.getByRole('button', { name: /Unlock|Login|Sign In/i }).click();
     await page.waitForTimeout(500);
 
+    // Mobile viewport: the header hides button labels below 768px, but the PGP
+    // key auto-lock countdown must stay visible (it is the only header span).
+    await page.setViewportSize({ width: 390, height: 844 });
+
     // Override auto-lock timeout to 5s BEFORE unlocking
     await page.evaluate(() => {
       (window as any).__webpass.session.setKeyTimeout(5);

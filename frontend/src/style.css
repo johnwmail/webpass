@@ -793,6 +793,14 @@ body {
   gap: 6px;
 }
 
+/* PGP key auto-lock countdown next to the unlock icon. Kept as its own class
+   so the mobile header rule that hides button labels does not hide it. */
+.key-lock-countdown {
+  font-size: 10px;
+  color: #22c55e;
+  font-variant-numeric: tabular-nums;
+}
+
 .app-body {
   display: flex;
   flex: 1;
@@ -1855,13 +1863,18 @@ body {
     display: flex !important;
   }
 
-  .app-header-right .btn-sm span {
+  .app-header-right .btn-sm span:not(.key-lock-countdown) {
     display: none;
   }
 
   .app-header-right .btn-sm {
     padding: 8px;
     min-width: 40px;
+  }
+
+  /* The countdown is the one header label worth keeping on small screens. */
+  .key-lock-countdown {
+    font-size: 11px;
   }
 
   /* Mobile back button - shown only on mobile */
