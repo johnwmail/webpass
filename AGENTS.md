@@ -214,6 +214,13 @@ Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
   `resolutions: {path: "local"|"remote"}`. Server never decrypts. Merge commits
   go on top of the remote tip with `RequireRemoteRefs` CAS; DB entries, state
   and base update together only after the push succeeds. Code: `srv/git_merge.go`.
+- **Merge UI**: `GitMergeConflicts.tsx` + `GitSync.tsx` (+ Settings quick Merge
+  auto-start). Only conflicts are listed, one card per entry with independent
+  Keep left / Keep right choices. Previews are metadata-only by default; Show
+  content prompts for the PGP passphrase and calls `decryptBinaryVerified`
+  client-side. Decrypted text stays in component state only. Responsive CSS
+  lives at the end of `frontend/src/style.css` (2 cols >768px, stacked on
+  phones, sticky Apply/Cancel, 44–48px targets).
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 
