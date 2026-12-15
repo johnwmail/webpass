@@ -1,7 +1,17 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
-import { getPublicKey, getDecryptedPrivateKey } from '../lib/storage';
-import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey } from '../lib/crypto';
+import { getPublicKey, getDecryptedPrivateKey, getAccount } from '../lib/storage';
+import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey, decryptBinaryVerified } from '../lib/crypto';
+import { splitEntryContent } from '../lib/otp';
+import type { GitMergeChoice, GitMergeConflict, GitMergeResult } from '../lib/api';
+import { GitMergeConflicts, type ConflictPreviews } from './GitMergeConflicts';
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 interface GitStatus {
   configured: boolean;
@@ -32,10 +42,13 @@ interface TrustedHost {
 interface Props {
   onClose: () => void;
   onSuccess?: () => void;
+  /** When set, automatically start that operation once status is loaded. */
+  initialAction?: 'merge' | null;
 }
 
-export function GitSync({ onClose, onSuccess }: Props) {
+export function GitSync({ onClose, onSuccess, initialAction }: Props) {
   const [status, setStatus] = useState<GitStatus | null>(null);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [logs, setLogs] = useState<GitLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -57,7 +70,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
   // Passphrase prompt for PGP key decryption
   const [showPassphrasePrompt, setShowPassphrasePrompt] = useState(false);
   const [passphraseForPat, setPassphraseForPat] = useState('');
-  const [pendingAction, setPendingAction] = useState<'configure' | 'push' | 'pull' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'configure' | 'push' | 'pull' | 'merge' | null>(null);
 
   // SSH TOFU prompt
   const [showHostKeyPrompt, setShowHostKeyPrompt] = useState(false);
@@ -74,6 +87,21 @@ export function GitSync({ onClose, onSuccess }: Props) {
   // Destructive actions are confirmed first; conflicts can be forced explicitly.
   const [confirmAction, setConfirmAction] = useState<'push' | 'pull' | null>(null);
   const [conflict, setConflict] = useState<{ action: 'push' | 'pull'; message: string } | null>(null);
+
+  // Merge conflict resolution state
+  const [mergeConflicts, setMergeConflicts] = useState<GitMergeConflict[] | null>(null);
+  const [mergeAutoMerged, setMergeAutoMerged] = useState(0);
+  const [mergeRemoteCommit, setMergeRemoteCommit] = useState('');
+  const [mergeChoices, setMergeChoices] = useState<Record<string, GitMergeChoice>>({});
+  const [mergePreviews, setMergePreviews] = useState<ConflictPreviews>({});
+  const [mergeApplying, setMergeApplying] = useState(false);
+  const pendingMergeResolutionsRef = useRef<Record<string, GitMergeChoice> | undefined>(undefined);
+
+  // On-demand decryption prompt for conflict previews
+  const [previewTarget, setPreviewTarget] = useState<{ path: string; side: 'local' | 'remote' } | null>(null);
+  const [previewPassphrase, setPreviewPassphrase] = useState('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const previewInputRef = useRef<HTMLInputElement>(null);
 
   // Trusted hosts management
   const [showTrustedHosts, setShowTrustedHosts] = useState(false);
@@ -93,6 +121,12 @@ export function GitSync({ onClose, onSuccess }: Props) {
       passphraseInputRef.current?.focus();
     }
   }, [showPassphrasePrompt]);
+
+  useEffect(() => {
+    if (previewTarget) {
+      previewInputRef.current?.focus();
+    }
+  }, [previewTarget]);
 
   const fp = session.fingerprint || '';
 
@@ -124,6 +158,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
         if (config.encrypted_pat) setEncryptedPat(config.encrypted_pat);
         if (config.encrypted_ssh_key) setEncryptedSshKey(config.encrypted_ssh_key);
       }
+      setConfigLoaded(true);
     } catch (e: any) {
       setError(e.message || 'Failed to load status');
     }
@@ -156,7 +191,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
   }, []);
 
   // Show passphrase prompt and wait for user input
-  const promptForPassphrase = async (action: 'configure' | 'push' | 'pull'): Promise<string | null> => {
+  const promptForPassphrase = async (action: 'configure' | 'push' | 'pull' | 'merge'): Promise<string | null> => {
     setPendingAction(action);
     setPassphraseForPat('');
     passphraseRef.current = '';
@@ -215,10 +250,14 @@ export function GitSync({ onClose, onSuccess }: Props) {
   };
 
   // Auto-retry push/pull after trusting a host
-  const retryAfterTrust = async (action: 'push' | 'pull', token: string) => {
+  const retryAfterTrust = async (action: 'push' | 'pull' | 'merge', token: string) => {
     setShowHostKeyPrompt(false);
     setHostKeyInfo(null);
-    await executeSync(action, token, pendingForceRef.current);
+    if (action === 'merge') {
+      await executeMerge(token, pendingMergeResolutionsRef.current);
+    } else {
+      await executeSync(action, token, pendingForceRef.current);
+    }
   };
 
   const requestSync = (action: 'push' | 'pull') => {
@@ -249,6 +288,266 @@ export function GitSync({ onClose, onSuccess }: Props) {
     }
     setConflict(null);
     await executeSync(action, token, true);
+  };
+
+  const resetMergeState = () => {
+    setMergeConflicts(null);
+    setMergeAutoMerged(0);
+    setMergeRemoteCommit('');
+    setMergeChoices({});
+    setMergePreviews({});
+    setMergeApplying(false);
+    setPreviewTarget(null);
+    setPreviewPassphrase('');
+    setPreviewLoading(false);
+    pendingMergeResolutionsRef.current = undefined;
+  };
+
+  const executeMerge = async (
+    token: string,
+    resolutions?: Record<string, GitMergeChoice>
+  ) => {
+    if (!session.api) return;
+    pendingTokenRef.current = token;
+    pendingMergeResolutionsRef.current = resolutions;
+    setPendingAction('merge');
+    setLoading(true);
+    setError('');
+    setConflict(null);
+    if (resolutions) setMergeApplying(true);
+    try {
+      const result: GitMergeResult = await session.api.gitMerge(token, resolutions);
+
+      if (result.status === 'host_key_unknown' || result.status === 'host_key_changed') {
+        setHostKeyInfo({
+          host: result.host,
+          fingerprint: result.status === 'host_key_changed' ? result.new_fingerprint : result.fingerprint,
+          old_fingerprint: result.status === 'host_key_changed' ? result.old_fingerprint : undefined,
+          isChanged: result.status === 'host_key_changed',
+        });
+        setShowHostKeyPrompt(true);
+        setLoading(false);
+        setMergeApplying(false);
+        return;
+      }
+
+      if (result.status === 'conflicts') {
+        // Preserve a choice only when the same path is still the exact same
+        // conflict (same reason and ciphertext on both sides).
+        const oldConflicts = mergeConflicts;
+        const oldChoices = mergeChoices;
+        const nextChoices: Record<string, GitMergeChoice> = {};
+        for (const c of result.conflicts) {
+          const old = oldConflicts?.find((p) => p.path === c.path);
+          if (
+            old &&
+            old.reason === c.reason &&
+            old.local?.content === c.local?.content &&
+            old.remote?.content === c.remote?.content &&
+            oldChoices[c.path]
+          ) {
+            nextChoices[c.path] = oldChoices[c.path];
+          }
+        }
+        setMergeConflicts(result.conflicts);
+        setMergeChoices(nextChoices);
+        setMergePreviews({});
+        setMergeAutoMerged(result.auto_merged);
+        setMergeRemoteCommit(result.remote_commit);
+        setMergeApplying(false);
+        setLoading(false);
+        return;
+      }
+
+      // success
+      resetMergeState();
+      setConflict(null);
+      setConfirmAction(null);
+      pendingTokenRef.current = '';
+      setSuccess(result.message || 'merge completed');
+      setTimeout(() => setSuccess(''), 3000);
+      loadStatus();
+      onSuccess?.();
+    } catch (e: any) {
+      setError(e.message || 'Merge failed');
+      setMergeApplying(false);
+      if (!resolutions) pendingTokenRef.current = '';
+    }
+    setLoading(false);
+  };
+
+  const handleMerge = async (existingToken?: string) => {
+    setError('');
+    if (existingToken) {
+      setConfirmAction(null);
+      await executeMerge(existingToken);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      if (!session.api) throw new Error('Not logged in');
+      if (!status?.configured) throw new Error('Git sync not configured');
+
+      const passphrase = await promptForPassphrase('merge');
+      if (!passphrase) {
+        setError('Passphrase required to decrypt private key');
+        setLoading(false);
+        return;
+      }
+      const armoredPrivateKey = await getDecryptedPrivateKey(fp, passphrase);
+      if (!armoredPrivateKey) {
+        setError('Failed to get private key. Check passphrase.');
+        setLoading(false);
+        return;
+      }
+      const privateKey = await decryptPrivateKey(armoredPrivateKey, passphrase);
+
+      let token = '';
+      if (authType === 'ssh') {
+        if (!encryptedSshKey) {
+          setError('SSH key not configured. Please reconfigure Git sync.');
+          setLoading(false);
+          return;
+        }
+        const sshData = await decryptSSHKey(encryptedSshKey, privateKey);
+        if (!sshData.key) {
+          setError('Failed to decrypt SSH key. Check passphrase.');
+          setLoading(false);
+          return;
+        }
+        token = sshData.key;
+      } else {
+        if (!encryptedPat) {
+          setError('PAT not configured. Please reconfigure Git sync.');
+          setLoading(false);
+          return;
+        }
+        token = await decryptPAT(encryptedPat, privateKey);
+        if (!token) {
+          setError('Failed to decrypt PAT. Check passphrase.');
+          setLoading(false);
+          return;
+        }
+      }
+
+      pendingTokenRef.current = token;
+      await executeMerge(token);
+    } catch (e: any) {
+      setError(e.message || 'Merge failed');
+      setLoading(false);
+      pendingTokenRef.current = '';
+    }
+    setShowPassphrasePrompt(false);
+  };
+
+  const handleMergeChoice = (path: string, choice: GitMergeChoice) => {
+    setMergeChoices((prev) => ({ ...prev, [path]: choice }));
+  };
+
+  const handleShowContent = (path: string, side: 'local' | 'remote') => {
+    setPreviewTarget({ path, side });
+    setPreviewPassphrase('');
+  };
+
+  const handleHideContent = (path: string, side: 'local' | 'remote') => {
+    setMergePreviews((prev) => {
+      const sideMap = { ...(prev[path] || {}) };
+      delete sideMap[side];
+      return { ...prev, [path]: sideMap };
+    });
+  };
+
+  const handleCancelMerge = () => {
+    resetMergeState();
+    setError('');
+    pendingTokenRef.current = '';
+    setLoading(false);
+  };
+
+  const handlePreviewSubmit = async () => {
+    if (!previewTarget || !previewPassphrase) return;
+    const { path, side } = previewTarget;
+    setPreviewLoading(true);
+    try {
+      const conflict = mergeConflicts?.find((c) => c.path === path);
+      const data = side === 'local' ? conflict?.local : conflict?.remote;
+      if (!data?.content) throw new Error('No content to preview for this side.');
+
+      const account = await getAccount(fp);
+      if (!account) throw new Error('Account not found.');
+
+      const armoredPrivateKey = await getDecryptedPrivateKey(fp, previewPassphrase);
+      if (!armoredPrivateKey) throw new Error('Private key not found.');
+
+      let privateKey;
+      try {
+        privateKey = await decryptPrivateKey(armoredPrivateKey, previewPassphrase);
+      } catch {
+        throw new Error('Incorrect PGP passphrase.');
+      }
+
+      const bytes = base64ToBytes(data.content);
+      const { text, signature } = await decryptBinaryVerified(
+        bytes,
+        privateKey,
+        account.publicKey,
+        { requireSignature: !!account.strictSigning }
+      );
+      const parts = splitEntryContent(text);
+      setMergePreviews((prev) => ({
+        ...prev,
+        [path]: {
+          ...(prev[path] || {}),
+          [side]: {
+            status: 'decrypted',
+            password: parts.password,
+            notes: parts.notes,
+            signature,
+          },
+        },
+      }));
+      setPreviewTarget(null);
+      setPreviewPassphrase('');
+    } catch (e: any) {
+      const message =
+        e?.name === 'UnsignedEntryError'
+          ? 'Unsigned entry is blocked while strict signing is enabled.'
+          : e?.name === 'InvalidSignatureError'
+            ? 'Signature check failed: this entry may not have been written with your key.'
+            : e?.name === 'WrongKeyError'
+              ? e.message || 'This entry was encrypted with a different key.'
+              : e?.message || 'Failed to decrypt entry.';
+      setMergePreviews((prev) => ({
+        ...prev,
+        [path]: {
+          ...(prev[path] || {}),
+          [side]: { status: 'error', message },
+        },
+      }));
+      setPreviewTarget(null);
+      setPreviewPassphrase('');
+    }
+    setPreviewLoading(false);
+  };
+
+  const handleApplyMerge = async () => {
+    if (!mergeConflicts) return;
+    const resolutions: Record<string, GitMergeChoice> = {};
+    for (const c of mergeConflicts) {
+      const choice = mergeChoices[c.path];
+      if (!choice) {
+        setError('Choose which version to keep for every conflict.');
+        return;
+      }
+      resolutions[c.path] = choice;
+    }
+    const token = pendingTokenRef.current;
+    if (!token) {
+      setError('Credentials expired. Please start Merge again.');
+      return;
+    }
+    await executeMerge(token, resolutions);
   };
 
   const handleConfigure = async () => {
@@ -445,15 +744,15 @@ export function GitSync({ onClose, onSuccess }: Props) {
       // Auto-retry the pending operation
       const action = pendingAction || 'push';
       const token = pendingTokenRef.current;
-      if (token) {
-        await retryAfterTrust(action as 'push' | 'pull', token);
+      if (token && (action === 'merge' || action === 'push' || action === 'pull')) {
+        await retryAfterTrust(action, token);
       }
     } catch (e: any) {
       setError(e.message || 'Failed to trust host key');
+      pendingTokenRef.current = '';
     }
     setShowHostKeyPrompt(false);
     setHostKeyInfo(null);
-    pendingTokenRef.current = '';
   };
 
   const handleViewLogs = async () => {
@@ -476,9 +775,25 @@ export function GitSync({ onClose, onSuccess }: Props) {
     }
   };
 
+  const autoActionRef = useRef(false);
+  useEffect(() => {
+    if (!initialAction || autoActionRef.current) return;
+    // Wait for both status and the encrypted credential blob; starting as
+    // soon as status arrives would see an empty PAT and fail.
+    if (!status || !configLoaded) return;
+    autoActionRef.current = true;
+    if (status.configured) {
+      void handleMerge();
+    }
+  }, [initialAction, status, configLoaded]);
+
   return (
     <div class="modal-overlay" onClick={onClose}>
-      <div class="modal" style="max-width: 600px;" onClick={(e) => e.stopPropagation()}>
+      <div
+        class={`modal ${mergeConflicts ? 'git-merge-modal' : ''}`}
+        style={mergeConflicts ? undefined : 'max-width: 600px;'}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div class="modal-header">
           <h2>🔄 Git Sync</h2>
           <button class="btn btn-ghost btn-icon" onClick={onClose}>✕</button>
@@ -487,7 +802,21 @@ export function GitSync({ onClose, onSuccess }: Props) {
           {error && <p class="error-msg" style="margin-bottom: 12px;">{error}</p>}
           {success && <p class="success-msg" style="margin-bottom: 12px;">{success}</p>}
 
-          {!status?.configured ? (
+          {mergeConflicts ? (
+            <GitMergeConflicts
+              conflicts={mergeConflicts}
+              choices={mergeChoices}
+              previews={mergePreviews}
+              autoMerged={mergeAutoMerged}
+              remoteCommit={mergeRemoteCommit}
+              applying={mergeApplying}
+              onChoose={handleMergeChoice}
+              onShowContent={handleShowContent}
+              onHideContent={handleHideContent}
+              onApply={handleApplyMerge}
+              onCancel={handleCancelMerge}
+            />
+          ) : !status?.configured ? (
             // Configuration form
             <div class="settings-section">
               <h3>Configure Git Sync</h3>
@@ -628,7 +957,8 @@ export function GitSync({ onClose, onSuccess }: Props) {
               <div class="settings-section">
                 <h3>Actions</h3>
                 <p class="help-text" style="margin-bottom: 12px;">
-                  Manual push/pull only. You will be prompted for your PGP passphrase.
+                  Manual push/pull/merge only. You will be prompted for your PGP passphrase.
+                  Merge combines changes from both sides and only asks you to choose when an entry changed on both.
                 </p>
                 <div class="settings-buttons">
                   <button
@@ -646,6 +976,14 @@ export function GitSync({ onClose, onSuccess }: Props) {
                     data-testid="git-pull-btn"
                   >
                     {loading ? <><span class="spinner" /> Pulling...</> : '⬇️ Pull Now'}
+                  </button>
+                  <button
+                    class="btn btn-sm"
+                    onClick={() => handleMerge()}
+                    disabled={loading || configuring}
+                    data-testid="git-merge-btn"
+                  >
+                    {loading ? <><span class="spinner" /> Syncing...</> : '🔀 Merge Now'}
                   </button>
                   <button
                     class="btn btn-sm"
@@ -704,6 +1042,13 @@ export function GitSync({ onClose, onSuccess }: Props) {
                           data-testid="git-force-action"
                         >
                           Force {conflict.action} anyway
+                        </button>
+                        <button
+                          class="btn btn-primary btn-sm"
+                          onClick={() => handleMerge(pendingTokenRef.current)}
+                          data-testid="git-conflict-merge-btn"
+                        >
+                          🔀 Merge instead
                         </button>
                         <button
                           class="btn btn-ghost btn-sm"
@@ -823,6 +1168,75 @@ export function GitSync({ onClose, onSuccess }: Props) {
                 </div>
               </div>
             </>
+          )}
+
+          {/* Conflict preview decryption prompt */}
+          {previewTarget && (
+            <div
+              class="modal-overlay"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPreviewTarget(null);
+                setPreviewPassphrase('');
+              }}
+            >
+              <div class="modal" style="max-width: 440px;" onClick={(e) => e.stopPropagation()}>
+                <div class="modal-header">
+                  <h2>🔓 Decrypt entry preview</h2>
+                </div>
+                <div class="modal-body">
+                  <p class="help-text" style="margin-bottom: 16px;">
+                    Enter your PGP passphrase to decrypt the{' '}
+                    {previewTarget.side === 'local' ? 'left (this server)' : 'right (Git remote)'}{' '}
+                    version of <code style="overflow-wrap: anywhere;">{previewTarget.path}</code>.
+                    The passphrase and decrypted content are not stored.
+                  </p>
+                  <input
+                    class="input"
+                    type="password"
+                    ref={previewInputRef}
+                    placeholder="PGP passphrase"
+                    value={previewPassphrase}
+                    onInput={(e) => setPreviewPassphrase((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && previewPassphrase && !previewLoading) {
+                        void handlePreviewSubmit();
+                      }
+                    }}
+                    style="width: 100%; margin-bottom: 16px;"
+                    autocomplete="one-time-code"
+                    name="merge-preview-passphrase"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    data-1p-ignore="true"
+                    disabled={previewLoading}
+                    data-testid="merge-preview-passphrase"
+                  />
+                  <div class="settings-buttons">
+                    <button
+                      class="btn btn-ghost"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPreviewTarget(null);
+                        setPreviewPassphrase('');
+                      }}
+                      disabled={previewLoading}
+                      data-testid="merge-preview-cancel"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      class="btn btn-primary"
+                      onClick={handlePreviewSubmit}
+                      disabled={!previewPassphrase || previewLoading}
+                      data-testid="merge-preview-decrypt"
+                    >
+                      {previewLoading ? <><span class="spinner" /> Decrypting...</> : 'Decrypt'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           )}
 
           {/* PGP Passphrase Prompt */}

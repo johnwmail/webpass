@@ -73,6 +73,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   // Git sync state
   const [showGitSync, setShowGitSync] = useState(false);
+  const [gitInitialAction, setGitInitialAction] = useState<'merge' | null>(null);
   const [gitConfigured, setGitConfigured] = useState(false);
   const [gitLoading, setGitLoading] = useState(false);
   const [gitError, setGitError] = useState('');
@@ -1087,6 +1088,17 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                 >
                   {patLoading ? <><span class="spinner" /> Pulling...</> : '⬇️ Pull'}
                 </button>
+                <button
+                  class="btn btn-sm"
+                  onClick={() => {
+                    setGitInitialAction('merge');
+                    setShowGitSync(true);
+                  }}
+                  disabled={patLoading}
+                  data-testid="settings-git-merge-btn"
+                >
+                  🔀 Merge
+                </button>
                 <div style="flex: 1;" />
                 <button class="btn btn-sm" onClick={() => setShowGitSync(true)}>
                   {showGitSync ? 'Configuring...' : '⚙️ Manage'}
@@ -1139,6 +1151,19 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                       data-testid="settings-git-force-action"
                     >
                       Force {gitConflict.action} anyway
+                    </button>
+                    <button
+                      class="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setGitConflict(null);
+                        pendingGitTokenRef.current = '';
+                        setGitInitialAction('merge');
+                        setShowGitSync(true);
+                      }}
+                      disabled={patLoading}
+                      data-testid="settings-git-conflict-merge-btn"
+                    >
+                      🔀 Merge instead
                     </button>
                     <button
                       class="btn btn-ghost btn-sm"
@@ -1640,11 +1665,19 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       )}
 
       {/* Git Sync Modal */}
-      {showGitSync && <GitSync onClose={() => setShowGitSync(false)} onSuccess={() => {
-        // Reload entries after successful sync
-        onEntriesChanged?.();
-        setShowGitSync(false);
-      }} />}
+      {showGitSync && <GitSync
+        initialAction={gitInitialAction}
+        onClose={() => {
+          setShowGitSync(false);
+          setGitInitialAction(null);
+        }}
+        onSuccess={() => {
+          // Reload entries after successful sync
+          onEntriesChanged?.();
+          setShowGitSync(false);
+          setGitInitialAction(null);
+        }}
+      />}
 
       {/* Import Dialog */}
       {showImport && (

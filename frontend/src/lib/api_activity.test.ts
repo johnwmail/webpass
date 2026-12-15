@@ -55,6 +55,19 @@ const cases: Case[] = [
       }),
   },
   { name: 'getGitLog', call: (a) => a.getGitLog(), ok: () => json({ logs: [] }) },
+  {
+    name: 'gitMerge',
+    call: (a) => a.gitMerge('tok'),
+    ok: () =>
+      json({
+        status: 'success',
+        operation: 'merge',
+        entries_changed: 0,
+        auto_merged: 0,
+        conflicts_resolved: 0,
+        message: 'merged 0 entries',
+      }),
+  },
   { name: 'getTrustedHosts', call: (a) => a.getTrustedHosts(), ok: () => json({ hosts: [] }) },
   { name: 'listPasskeys', call: (a) => a.listPasskeys(), ok: () => json({ credentials: [] }) },
 ];
@@ -118,5 +131,65 @@ describe.each(cases)('$name', ({ call, ok }) => {
     expect(onExpired).not.toHaveBeenCalled();
     expect(onActivity).not.toHaveBeenCalled();
     window.removeEventListener('session-expired', onExpired);
+  });
+});
+
+
+describe('gitMerge conflict response', () => {
+  it('returns the 409 conflict plan as data instead of throwing', async () => {
+    const api = makeClient();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: 'conflicts',
+          code: 'merge_conflict',
+          error: '1 merge conflict(s)',
+          auto_merged: 2,
+          remote_commit: 'abc123',
+          conflicts: [
+            {
+              path: 'a/one',
+              reason: 'both_modified',
+              local: { size: 3, updated_at: '2026-01-01T00:00:00Z', content: 'bG9j' },
+              remote: { size: 3, content: 'cmVt' },
+            },
+          ],
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const result = await api.gitMerge('tok');
+
+    expect(result.status).toBe('conflicts');
+    if (result.status === 'conflicts') {
+      expect(result.remote_commit).toBe('abc123');
+      expect(result.conflicts[0].path).toBe('a/one');
+      expect(result.conflicts[0].local?.content).toBe('bG9j');
+    }
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body)).toEqual({ token: 'tok' });
+  });
+
+  it('sends per-entry resolutions when applying', async () => {
+    const api = makeClient();
+    fetchMock.mockResolvedValueOnce(
+      json({
+        status: 'success',
+        operation: 'merge',
+        entries_changed: 1,
+        auto_merged: 0,
+        conflicts_resolved: 1,
+        message: 'merged 1 entries',
+      })
+    );
+
+    await api.gitMerge('tok', { 'a/one': 'remote' });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body)).toEqual({
+      token: 'tok',
+      resolutions: { 'a/one': 'remote' },
+    });
   });
 });

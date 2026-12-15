@@ -745,6 +745,12 @@ One-way overwrite sync with fresh clone/export:
   - paths changed differently on both sides (including delete/modify) return HTTP 409 `{code:"merge_conflict", conflicts:[...]}` with metadata and both base64 ciphertext sides, and nothing is written;
   - the client picks per entry (`resolutions: {path: "local" | "remote"}`) and calls merge again; the merged set is committed on top of the remote tip (CAS push), then DB entries, sync state and merge base update in one transaction;
   - without a baseline (first merge) the union is merged and differing same-path entries conflict as `both_added`.
+- **Merge UI** — `🔀 Merge Now` in the Git Sync modal (and `🔀 Merge` in Settings quick actions, which auto-starts it):
+  - one-sided changes merge automatically with no prompts;
+  - only conflicting entries are shown, each as a LEFT (this server) / RIGHT (Git remote) card with metadata only by default;
+  - **Show content** asks for the PGP passphrase each time and decrypts the ciphertext client-side (nothing stored); failures (wrong passphrase, wrong key, strict-signing blocked) keep the metadata and show the reason;
+  - each conflict is chosen independently with **Keep left** / **Keep right** (`Apply merge` stays disabled until all are chosen); no repo-wide left/right shortcut;
+  - cards are side-by-side on desktop/tablet and stacked on phones (tested at 320–1440px, including virtual-keyboard height).
 - **Fresh operations** — Local git repo is temporary, cleaned before/after each operation
 - **Bounded** — clones are shallow (`depth 1`, single branch, no tags), cancelled once they exceed `GIT_MAX_REPO_MB` / 100,000 files, and push/pull share a per-account budget (`GIT_SYNC_RATE_LIMIT`); the remote's history is still extended, never rewritten, by a push
 - **Per-user configuration** — Each user has their own repo URL
