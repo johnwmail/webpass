@@ -758,6 +758,14 @@ One-way overwrite sync with fresh clone/export:
   - **HTTPS** — PGP-encrypted Personal Access Token
   - **SSH** — PGP-encrypted SSH private key with TOFU host key verification
 
+### Merge Conflict Resolution
+
+Only entries that changed on both sides are listed, each with an independent **Keep left** / **Keep right** choice. Metadata is shown by default; **Show content** decrypts that side in the browser after the PGP passphrase is entered.
+
+![Git merge conflict resolution on desktop](docs/screenshots/git-merge-conflict-desktop.png)
+
+<img src="docs/screenshots/git-merge-conflict-mobile.png" alt="Git merge conflict resolution on mobile" width="340" />
+
 ### Git Repository Structure
 
 ```
