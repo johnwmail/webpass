@@ -8,12 +8,9 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-} from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
 test.describe('Cookie Authentication', () => {
   let testUser: TestUser;
@@ -40,7 +37,7 @@ test.describe('Cookie Authentication', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -57,9 +54,6 @@ test.describe('Cookie Authentication', () => {
     await page.locator('.account-item').first().click({ timeout: 5000 });
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
 
-    // Get cookies before login
-    const cookiesBefore = await context.cookies();
-    
     // Login
     await page.getByRole('button', { name: /Login/i }).click();
 
@@ -98,7 +92,7 @@ test.describe('Cookie Authentication', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -150,7 +144,7 @@ test.describe('Cookie Authentication', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -183,6 +177,10 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: 'Lock Session' }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
+    // Without the auth cookie, protected API routes must reject requests.
+    const unauth = await page.request.get('/api/NOAUTH/entries');
+    expect(unauth.status()).toBe(401);
+
     // Try to login again - should work with correct password
     await page.locator('.account-item').first().click({ timeout: 5000 });
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
@@ -209,7 +207,7 @@ test.describe('Cookie Authentication', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -254,7 +252,7 @@ test.describe('Cookie Authentication', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -270,10 +268,10 @@ test.describe('Cookie Authentication', () => {
     // Select account
     await page.locator('.account-item').first().click({ timeout: 5000 });
 
-    // Get cookies before login attempt
+    // Capture cookies before the failed attempt.
     const cookiesBefore = await context.cookies();
-    const authCookieBefore = cookiesBefore.find(c => c.name === 'webpass_auth');
-    
+    const authCookieBefore = cookiesBefore.find((c) => c.name === 'webpass_auth');
+
     // Enter wrong password
     await page.getByPlaceholder('Enter your login password').fill('wrong-password-12345');
     await page.getByRole('button', { name: /Login/i }).click();

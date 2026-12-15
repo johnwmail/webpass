@@ -273,14 +273,11 @@ test.describe('Registration - Open Mode', () => {
     await page.waitForSelector('canvas', { timeout: 10000 });
     await page.waitForTimeout(2000);
 
-    // Get the TOTP secret from the page
+    // Get the TOTP secret from the page (wait until rendered; never guess it).
     const secretElement = page.locator('.totp-secret');
-    let totpSecret = '';
-    if (await secretElement.isVisible()) {
-      totpSecret = (await secretElement.textContent() || '').replace(/\s/g, '');
-    } else {
-      totpSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
-    }
+    await expect(secretElement).toBeVisible({ timeout: 10000 });
+    const totpSecret = ((await secretElement.textContent()) || '').replace(/\s/g, '');
+    expect(totpSecret.length).toBeGreaterThan(10);
 
     // Generate valid TOTP code
     const totp = new otpauth.TOTP({

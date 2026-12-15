@@ -45,7 +45,7 @@ test.describe('PGP Key Auto-Lock', () => {
     await page.locator('.account-item').first().click({ timeout: 5000 });
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Unlock|Login|Sign In/i }).click();
-    await page.waitForTimeout(500);
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
 
     // Mobile viewport: the header hides button labels below 768px, but the PGP
     // key auto-lock countdown must stay visible (it is the only header span).
@@ -67,10 +67,8 @@ test.describe('PGP Key Auto-Lock', () => {
     // Verify key is unlocked — countdown text (5s) should appear
     await expect(header.getByText(/^\d+s$/)).toBeVisible({ timeout: 3000 });
 
-    // Wait for auto-lock (5s + buffer)
-    await page.waitForTimeout(7000);
-
-    // Verify key is locked — countdown gone, lock icon shown
-    await expect(header.getByText(/^\d+s$/)).not.toBeVisible({ timeout: 3000 });
+    // Countdown disappears when the 5s auto-lock fires; the locked icon returns.
+    await expect(header.getByText(/^\d+s$/)).not.toBeVisible({ timeout: 10000 });
+    await expect(header.locator('button[title*="locked"]')).toBeVisible();
   });
 });

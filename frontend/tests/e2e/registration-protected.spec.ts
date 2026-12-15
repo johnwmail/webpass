@@ -16,14 +16,13 @@ const TEST_BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
  * Check if the server is in protected mode. Skip all tests in this suite if not.
  */
 test.beforeAll(async () => {
-  try {
-    const res = await fetch(`${TEST_BASE_URL}/api/registration/mode`);
-    const data = await res.json();
-    if (data.mode !== 'protected') {
-      test.skip();
-    }
-  } catch {
-    test.skip();
+  const res = await fetch(`${TEST_BASE_URL}/api/registration/mode`);
+  if (!res.ok) {
+    throw new Error(`Failed to read registration mode: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (data.mode !== 'protected') {
+    throw new Error(`Protected registration spec requires protected mode, got ${data.mode}`);
   }
 });
 
@@ -319,14 +318,11 @@ test.describe('Registration - Protected Mode', () => {
     await page.waitForSelector('canvas', { timeout: 10000 });
     await page.waitForTimeout(2000);
 
-    // Get the TOTP secret from the page
+    // Get the TOTP secret from the page (wait until rendered; never guess it).
     const secretElement = page.locator('.totp-secret');
-    let totpSecret = '';
-    if (await secretElement.isVisible()) {
-      totpSecret = (await secretElement.textContent() || '').replace(/\s/g, '');
-    } else {
-      totpSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
-    }
+    await expect(secretElement).toBeVisible({ timeout: 10000 });
+    const totpSecret = ((await secretElement.textContent()) || '').replace(/\s/g, '');
+    expect(totpSecret.length).toBeGreaterThan(10);
 
     // Generate valid TOTP code
     const totp = new otpauth.TOTP({

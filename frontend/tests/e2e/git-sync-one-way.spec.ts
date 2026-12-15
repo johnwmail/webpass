@@ -1,46 +1,23 @@
 /**
- * Git Sync One-Way Sync Tests.
- * Tests that push/pull operations completely overwrite/replace data (not merge).
- * 
- * These tests validate the one-way sync behavior:
- * - Push completely overwrites remote (not merge)
- * - Pull completely replaces local DB (not merge)
- * 
- * Note: These tests were previously removed due to fragility.
- * This implementation uses simpler UI interactions and longer timeouts.
+ * Git Sync one-way overwrite semantics:
+ * - Push replaces the remote entry set with the local entries.
+ * - Pull (after explicit force when local changed) replaces local entries.
  */
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
 import type { TestUser } from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-  apiDeleteEntry,
-  ensureCsrfCookie,
-} from '../helpers/api';
-import { isGitServerAvailable } from '../helpers/git-server';
+  LOCAL_GIT_PAT,
+  canUseLocalGitRemote,
+  createLocalGitRemote,
+  remoteHas,
+  type LocalGitRemote,
+} from '../helpers/git-remote';
 
-// Get Git credentials from environment variables
-const WEBPASS_REPO_URL = process.env.WEBPASS_REPO_URL || '';
-const WEBPASS_REPO_PAT = process.env.WEBPASS_REPO_PAT || '';
-
-/** Force through a sync conflict dialog when the shared test remote diverged. */
-async function forceIfConflict(page: any) {
-  const box = page.getByTestId('git-conflict-box');
-  if (await box.isVisible().catch(() => false)) {
-    await page.getByTestId('git-force-action').click();
-    await page.waitForTimeout(10000);
-  }
-}
-
-/**
- * Helper function to register and login via UI
- */
-async function registerAndLogin(page: any) {
+async function registerAndLogin(page: any, testUser: TestUser): Promise<string> {
   const pgpPassphrase = `pgp-pass-${Date.now()}`;
-  const testUser = await generateTestUser();
 
   await page.goto('/');
   await page.getByRole('button', { name: /Get Started/i }).click();
@@ -50,7 +27,8 @@ async function registerAndLogin(page: any) {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+  const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
+  if (await regCodeField.count() > 0) await regCodeField.fill(testUser.registrationCode || '');
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -63,296 +41,174 @@ async function registerAndLogin(page: any) {
   await page.getByRole('button', { name: /Complete Setup/i }).click();
   await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-  // Login
+  const fpText = await page.locator('.account-item .fp').first().textContent();
+  const actualFingerprint = fpText?.replace(/\s/g, '') || '';
+  if (actualFingerprint) testUser.fingerprint = actualFingerprint;
+
   await page.locator('.account-item').first().click({ timeout: 5000 });
   await page.getByPlaceholder('Enter your login password').fill(testUser.password);
   await page.getByRole('button', { name: /Login/i }).click();
   await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
 
-  return { testUser, pgpPassphrase };
+  return pgpPassphrase;
 }
 
-/**
- * Close any open modal by clicking the overlay
- */
-async function closeModal(page: any) {
-  const modalOverlay = page.locator('.modal-overlay');
-  if (await modalOverlay.isVisible().catch(() => false)) {
-    await modalOverlay.first().click({ position: { x: 10, y: 10 } });
-    await page.waitForTimeout(1000);
+async function ensureSettingsOpen(page: any) {
+  const open = await page.locator('.modal-header h2:has-text("Settings")').isVisible().catch(() => false);
+  if (!open) {
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
   }
 }
 
-/**
- * Get user fingerprint from Settings modal
- */
-async function getFingerprintFromSettings(page: any): Promise<string> {
-  await page.getByRole('button', { name: /Settings/i }).click();
-  await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-  await page.waitForTimeout(1000);
-
-  // Get fingerprint text (formatted with spaces like "AB12 CD34 EF56...")
-  // Note: Use nth(1) because Account Name is now the first .value-text
-  const fpText = await page.locator('.value-text').nth(1).textContent();
-
-  // Close modal
-  await closeModal(page);
-
-  // Remove spaces to get raw fingerprint
-  return fpText?.replace(/\s/g, '') || '';
-}
-
-/**
- * Delete an entry via API and reload page to refresh UI
- */
-async function deleteEntryViaAPI(page: any, testUser: TestUser, path: string) {
-  // Login first to get cookie
-  await apiLogin(testUser);
-  // Ensure we have CSRF cookie (requires GET request)
-  await ensureCsrfCookie(testUser);
-  await apiDeleteEntry(testUser, path);
-  await page.reload();
-  await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-  await page.waitForTimeout(2000);
-}
-
-/**
- * Open git sync modal from settings
- * Handles both initial configuration and managing existing config
- */
-async function openGitSync(page: any) {
-  // First ensure no modal is open
-  await closeModal(page);
-  
-  await page.getByRole('button', { name: /Settings/i }).click();
-  await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-  await page.waitForTimeout(2000);
-  
-  // Try "Manage" button first (for existing config), then "Configure Git Sync" (for new config)
-  const manageButton = page.getByRole('button', { name: /Manage/i });
-  const configureButton = page.getByRole('button', { name: /Configure Git Sync/i });
-  
-  if (await manageButton.isVisible().catch(() => false)) {
-    await manageButton.click();
-  } else {
-    await configureButton.click();
+async function closeSettings(page: any) {
+  const header = page.locator('.modal-header').filter({ hasText: 'Settings' });
+  if (await header.isVisible().catch(() => false)) {
+    await header.getByRole('button').first().click();
+    await expect(page.locator('.modal-overlay')).toHaveCount(0);
   }
-  
-  // Wait for Git Sync modal content to appear
-  await page.getByText('Repository URL').waitFor({ timeout: 10000 });
-  // Ensure HTTPS tab is selected (the auth type tab bar is now present)
-  // Can be in initial config form (git-auth-https-tab) or update section (git-auth-https-tab-update)
-  // Use try/catch with auto-retrying click to avoid race with component re-render
-  try {
-    await page.getByTestId('git-auth-https-tab').click({ timeout: 5000 });
-  } catch {
-    await page.getByTestId('git-auth-https-tab-update').click({ timeout: 5000 });
-  }
-  await page.waitForTimeout(200);
 }
 
-/**
- * Configure git sync with valid credentials
- */
-async function configureGit(page: any, repoUrl: string, pat: string) {
-  await openGitSync(page);
-  // Ensure HTTPS tab is selected
-  await page.getByTestId('git-auth-https-tab').click();
-  await page.waitForTimeout(200);
-  await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(repoUrl);
-  await page.getByPlaceholder('ghp_...').fill(pat);
-  await page.getByRole('button', { name: /Configure/i }).click();
-  await page.waitForTimeout(5000);
-  
-  // Wait for git sync modal to show push/pull buttons after configure
+async function openGitSyncManage(page: any) {
+  await ensureSettingsOpen(page);
+  await page.getByRole('button', { name: /Manage/i }).click();
   await page.getByRole('button', { name: /Push Now/i }).waitFor({ state: 'visible', timeout: 10000 });
 }
 
-/**
- * Create an entry via UI
- */
+async function configureGit(page: any, repoUrl: string) {
+  await ensureSettingsOpen(page);
+  await page.getByRole('button', { name: /Configure Git Sync/i }).click();
+  await page.getByText('Repository URL').waitFor({ timeout: 10000 });
+  await page.getByTestId('git-auth-https-tab').click();
+  await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(repoUrl);
+  await page.getByPlaceholder('ghp_...').fill(LOCAL_GIT_PAT);
+  await page.getByTestId('git-configure-btn').click();
+  await page.getByRole('button', { name: /Push Now/i }).waitFor({ state: 'visible', timeout: 10000 });
+}
+
 async function createEntry(page: any, folder: string, name: string, password: string) {
-  // Ensure no modal is blocking the button
-  await closeModal(page);
-  
   await page.getByRole('button', { name: /Entry/i }).first().click();
-  await page.waitForTimeout(1000);
+  await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
   await page.getByPlaceholder('e.g. Email (optional)').fill(folder);
   await page.getByPlaceholder('Entry name').fill(name);
   await page.getByPlaceholder('Password').fill(password);
   await page.getByRole('button', { name: /Save/i }).click();
-  // Wait for folder to appear in tree
-  await page.getByText(folder, { exact: false }).waitFor({ timeout: 30000 });
+  const fullPath = folder ? `${folder}/${name}` : name;
+  await expect
+    .poll(
+      async () =>
+        await page.evaluate(async (p) => {
+          const api = (window as any).__webpass?.session?.api;
+          if (!api) return false;
+          const entries: Array<{ path: string }> = await api.listEntries();
+          return entries.some((e) => e.path === p);
+        }, fullPath),
+      { timeout: 30000 }
+    )
+    .toBe(true);
 }
 
-/**
- * Check if an entry exists in the sidebar
- */
-async function entryExists(page: any, folderName: string, entryName: string): Promise<boolean> {
-  // First check if folder is visible
-  const folderVisible = await page.getByText(folderName, { exact: false }).first().isVisible().catch(() => false);
-  if (!folderVisible) return false;
-  
-  // Click folder to expand (if not already expanded)
-  await page.getByText(folderName, { exact: false }).first().click();
-  await page.waitForTimeout(500);
-  
-  // Check if entry is visible
-  const exists = await page.getByText(entryName, { exact: true }).isVisible().catch(() => false);
-  return exists;
+async function fillPassphraseAndConfirm(page: any, passphrase: string) {
+  await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
+  await page.getByPlaceholder('PGP passphrase').fill(passphrase);
+  await page.getByRole('button', { name: 'OK' }).click();
 }
 
-/**
- * Check if a folder exists in the sidebar
- */
-async function folderExists(page: any, folderName: string): Promise<boolean> {
-  return await page.getByText(folderName, { exact: false }).first().isVisible().catch(() => false);
+async function pushFromModal(page: any, passphrase: string) {
+  await page.getByTestId('git-push-btn').click();
+  await page.getByTestId('git-confirm-push').click();
+  await fillPassphraseAndConfirm(page, passphrase);
+  await expect(page.locator('.modal h2:has-text("Git Sync")')).toHaveCount(0, { timeout: 20000 });
+}
+
+async function listEntryPaths(page: any): Promise<string[]> {
+  return await page.evaluate(async () => {
+    const api = (window as any).__webpass?.session?.api;
+    if (!api) throw new Error('No API client in session');
+    const entries: Array<{ path: string }> = await api.listEntries();
+    return entries.map((e) => e.path);
+  });
+}
+
+async function deleteEntryViaSession(page: any, path: string) {
+  await page.evaluate(async (p) => {
+    const api = (window as any).__webpass?.session?.api;
+    if (!api) throw new Error('No API client in session');
+    await api.deleteEntry(p);
+  }, path);
 }
 
 test.describe('Git Sync - One-Way Sync Behavior', () => {
   let testUser: TestUser;
-  let pgpPassphrase: string;
+  let remote: LocalGitRemote;
 
-  test.beforeEach(async ({ page }) => {
-    const result = await registerAndLogin(page);
-    testUser = result.testUser;
-    pgpPassphrase = result.pgpPassphrase;
+  test.beforeEach(async () => {
+    test.skip(!canUseLocalGitRemote(), 'requires git and GIT_ALLOW_LOCAL_REPOS=true');
+    remote = createLocalGitRemote();
+    testUser = await generateTestUser();
   });
 
   test.afterEach(async () => {
+    remote?.cleanup();
     if (testUser) {
       await apiDeleteAccount(testUser).catch(() => {});
     }
   });
 
-  test('one-way sync: push overwrites remote, pull replaces local', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the external Git test server must be reachable',
-    );
+  test('push overwrites remote, pull force replaces local', async ({ page }) => {
+    test.setTimeout(180000);
+    const pgpPassphrase = await registerAndLogin(page, testUser);
 
-    test.setTimeout(180000); // 3 minutes for this complex test
-
-    // Generate unique entry names with timestamp
     const timestamp = Date.now();
     const entryOneName = `Entry One-${timestamp}`;
     const entryTwoName = `Entry Two-${timestamp}`;
     const entryThreeName = `Entry Three-${timestamp}`;
+    const pathOne = `FolderOne/${entryOneName}`;
+    const pathTwo = `FolderTwo/${entryTwoName}`;
+    const pathThree = `FolderThree/${entryThreeName}`;
 
-    // Step 1: Create "Entry One" and push to remote
+    // Step 1: create Entry One and push.
     await createEntry(page, 'FolderOne', entryOneName, 'PasswordOne123!');
-    await page.waitForTimeout(2000);
+    await configureGit(page, remote.url);
+    await pushFromModal(page, pgpPassphrase);
+    await closeSettings(page);
 
-    // Configure git and push
-    await configureGit(page, WEBPASS_REPO_URL, WEBPASS_REPO_PAT);
+    expect(remoteHas(remote.path, `HEAD:${pathOne}.gpg`)).toBe(true);
 
-    // Push first entry (button already visible from configureGit)
-    await page.getByRole('button', { name: /Push Now/i }).click();
-    await page.getByTestId('git-confirm-push').click();
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    await page.waitForTimeout(15000);
-    await forceIfConflict(page);
-
-    // Close git sync modal - try multiple times
-    await closeModal(page);
-    await page.waitForTimeout(2000);
-    
-    // Make sure we're on the main page before checking entries
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 5000 });
-    await page.waitForTimeout(2000);
-
-    // Verify "Entry One" exists locally
-    const entryOneExists = await entryExists(page, 'FolderOne', entryOneName);
-    expect(entryOneExists).toBeTruthy();
-
-    // Step 2: Get fingerprint from Settings (needed for API delete)
-    const realFingerprint = await getFingerprintFromSettings(page);
-    testUser.fingerprint = realFingerprint;
-
-    // Step 3: Delete "Entry One" via API
-    await deleteEntryViaAPI(page, testUser, `FolderOne/${entryOneName}`);
-
-    // Verify "Entry One" is gone from UI
-    const entryOneAfterDelete = await entryExists(page, 'FolderOne', entryOneName);
-    expect(entryOneAfterDelete).toBeFalsy();
-
-    // Step 4: Create "Entry Two" and "Entry Three"
-    await createEntry(page, 'FolderTwo', entryTwoName, 'PasswordTwo123!');
-    await page.waitForTimeout(2000);
-    await createEntry(page, 'FolderThree', entryThreeName, 'PasswordThree123!');
-    await page.waitForTimeout(2000);
-
-    // Reopen git sync modal and push
-    await openGitSync(page);
-    await page.waitForTimeout(2000);
-
-    // Push (should overwrite remote with Entry Two + Entry Three only)
-    await page.getByRole('button', { name: /Push Now/i }).click();
-    await page.getByTestId('git-confirm-push').click();
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    await page.waitForTimeout(15000);
-    await forceIfConflict(page);
-
-    // Close modal
-    await closeModal(page);
-
-    // Step 5: Delete "Entry Two" via API (before pull, Entry Three still exists locally)
-    await deleteEntryViaAPI(page, testUser, `FolderTwo/${entryTwoName}`);
-
-    // Verify "Entry Two" is gone locally, "Entry Three" still exists
-    const entryTwoAfterDelete = await entryExists(page, 'FolderTwo', entryTwoName);
-    expect(entryTwoAfterDelete).toBeFalsy();
-    
-    const entryThreeStillExists = await entryExists(page, 'FolderThree', entryThreeName);
-    expect(entryThreeStillExists).toBeTruthy();
-
-    // Step 6: Pull from remote (should import Entry Two + Entry Three from remote)
-    await openGitSync(page);
-    await page.waitForTimeout(2000);
-    
-    await page.getByRole('button', { name: /Pull Now/i }).click();
-    await page.getByTestId('git-confirm-pull').click();
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    // Local Entry Two was deleted after the last push, so pull must ask to force.
-    await page.getByTestId('git-conflict-box').waitFor({ timeout: 15000 });
-    await page.getByTestId('git-force-action').click();
-    await page.waitForTimeout(15000);
-
-    // Close modal
-    await closeModal(page);
-    
-    // Wait for UI to update after pull
-    await page.waitForTimeout(5000);
-    
-    // Reload page to ensure UI is fresh
+    // Step 2: delete Entry One locally, add Entry Two + Entry Three, push again.
+    await deleteEntryViaSession(page, pathOne);
     await page.reload();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-    await page.waitForTimeout(3000);
 
-    // Step 7: Verify one-way sync behavior
-    // "Entry One" should be GONE (was deleted before second push, overwritten on remote)
-    const entryOneAfterPull = await entryExists(page, 'FolderOne', entryOneName);
-    expect(entryOneAfterPull).toBeFalsy();
+    await createEntry(page, 'FolderTwo', entryTwoName, 'PasswordTwo123!');
+    await createEntry(page, 'FolderThree', entryThreeName, 'PasswordThree123!');
+    await openGitSyncManage(page);
+    await pushFromModal(page, pgpPassphrase);
 
-    // "Entry Two" should EXISTS (pulled from remote, even though deleted locally before pull)
-    const entryTwoAfterPull = await entryExists(page, 'FolderTwo', entryTwoName);
-    expect(entryTwoAfterPull).toBeTruthy();
+    expect(remoteHas(remote.path, `HEAD:${pathOne}.gpg`)).toBe(false);
+    expect(remoteHas(remote.path, `HEAD:${pathTwo}.gpg`)).toBe(true);
+    expect(remoteHas(remote.path, `HEAD:${pathThree}.gpg`)).toBe(true);
+    expect((await listEntryPaths(page)).sort()).toEqual([pathTwo, pathThree].sort());
 
-    // "Entry Three" should EXISTS (pulled from remote)
-    const entryThreeAfterPull = await entryExists(page, 'FolderThree', entryThreeName);
-    expect(entryThreeAfterPull).toBeTruthy();
+    // Step 3: delete Entry Two locally, then Pull must ask to force and restore it.
+    await deleteEntryViaSession(page, pathTwo);
+    expect(await listEntryPaths(page)).toEqual([pathThree]);
 
-    // Verify no error messages appeared
-    const errorMsg = page.locator('.error-msg');
-    const errorVisible = await errorMsg.isVisible().catch(() => false);
-    expect(errorVisible).toBeFalsy();
+    await openGitSyncManage(page);
+    await page.getByTestId('git-pull-btn').click();
+    await page.getByTestId('git-confirm-pull').click();
+    await fillPassphraseAndConfirm(page, pgpPassphrase);
+
+    const conflictBox = page.getByTestId('git-conflict-box');
+    await expect(conflictBox).toBeVisible({ timeout: 15000 });
+    await expect(conflictBox).toContainText('local entries changed since your last sync');
+    await page.getByTestId('git-force-action').click();
+    await expect(page.locator('.modal h2:has-text("Git Sync")')).toHaveCount(0, { timeout: 20000 });
+
+    // Pull replaced local data with the remote snapshot: One stays gone, Two is back.
+    expect((await listEntryPaths(page)).sort()).toEqual([pathTwo, pathThree].sort());
+    expect(remoteHas(remote.path, `HEAD:${pathOne}.gpg`)).toBe(false);
+    expect(remoteHas(remote.path, `HEAD:${pathTwo}.gpg`)).toBe(true);
+    expect(remoteHas(remote.path, `HEAD:${pathThree}.gpg`)).toBe(true);
   });
 });

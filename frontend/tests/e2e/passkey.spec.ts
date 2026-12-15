@@ -3,6 +3,7 @@
  */
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount } from '../helpers/api';
 
@@ -30,7 +31,7 @@ async function registerAndLogin(page: any, testUser: TestUser, pgpPassphrase: st
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-  await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+  await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 

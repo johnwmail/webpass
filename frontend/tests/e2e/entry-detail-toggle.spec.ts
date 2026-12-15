@@ -5,13 +5,9 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-  apiCreateEntry,
-} from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
 /**
  * Helper function to register and login via UI
@@ -28,7 +24,7 @@ async function registerAndLogin(page: any, testUser: any): Promise<string> {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -46,10 +42,6 @@ async function registerAndLogin(page: any, testUser: any): Promise<string> {
   await page.getByPlaceholder('Enter your login password').fill(testUser.password);
   await page.getByRole('button', { name: /Login/i }).click();
   await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-  
-  // Wait for IndexedDB to fully initialize and keys to be stored
-  // This prevents race conditions when running tests in parallel
-  await page.waitForTimeout(1500);
   
   return pgpPassphrase;
 }
@@ -148,20 +140,16 @@ test.describe('Entry Detail Toggle Visibility', () => {
 
     // Click to show password
     await passwordToggleBtn.click();
-    await page.waitForTimeout(300);
 
-    // Password should now be visible with countdown timer
-    const passwordText = await passwordElement.textContent();
-    expect(passwordText).toContain('testpass123');
-    expect(passwordText).toContain('s'); // countdown timer
+    // Password should now be visible with a countdown timer on the toggle.
+    await expect(passwordElement).toContainText('testpass123');
+    await expect(passwordToggleBtn).toContainText(/\d+s/);
 
     // Click hide button
     await passwordToggleBtn.click();
-    await page.waitForTimeout(300);
 
     // Password should be hidden again
-    const hiddenTextAfter = await passwordElement.textContent();
-    expect(hiddenTextAfter).toContain('•');
+    await expect(passwordElement).toContainText('•');
   });
 
   test('notes show/hide toggle works', async ({ page }) => {
@@ -184,81 +172,39 @@ test.describe('Entry Detail Toggle Visibility', () => {
     const notesToggleBtn = page.getByTestId('notes-toggle-btn');
     await notesToggleBtn.waitFor({ state: 'visible', timeout: 5000 });
 
-    // Notes should be hidden by default - click to show
-    await notesToggleBtn.click();
-    await page.waitForTimeout(300);
-
-    // Notes should now be visible with countdown timer
+    // Notes should be hidden by default.
     const notesValue = page.locator('.entry-field').filter({ hasText: 'Notes' }).locator('.value');
-    await expect(notesValue).toContainText('Test notes');
-    const notesContainer = page.locator('.entry-field').filter({ hasText: 'Notes' });
-    const notesText = await notesContainer.first().textContent();
-    expect(notesText).toContain('s'); // countdown timer
+    await expect(notesValue).toContainText('•');
+
+    // Click to show notes
+    await notesToggleBtn.click();
+
+    // Notes should now be visible with a countdown timer on the toggle.
+    await expect(notesValue).toContainText('Test notes content');
+    await expect(notesToggleBtn).toContainText(/\d+s/);
 
     // Click to hide again
     await notesToggleBtn.click();
-    await page.waitForTimeout(300);
-
-    // Notes should be hidden again
-    const hiddenNotesText = await notesValue.textContent();
-    expect(hiddenNotesText).toContain('•');
+    await expect(notesValue).toContainText('•');
   });
 
-  test('password copy button is clickable', async ({ page }) => {
+  test('password copy button copies the password to the clipboard', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     testUser = await generateTestUser();
     const pgpPassphrase = await registerAndLogin(page, testUser);
 
-    // Create an entry
     await createEntryWithNotesAndTOTP(page, 'CopyTest', 'test-entry');
-
-    // Click on the folder to expand
     await page.getByText('CopyTest', { exact: false }).first().click();
-
-    // Click on the entry to view details
     await page.getByText('test-entry', { exact: true }).click();
-
-    // Decrypt the entry
     await decryptEntry(page, pgpPassphrase);
 
-    // Wait for password copy button to be visible
     const copyBtn = page.getByTestId('password-copy-btn');
     await copyBtn.waitFor({ state: 'visible', timeout: 5000 });
-
-    // Click copy button - should be enabled
-    await expect(copyBtn).toBeEnabled();
     await copyBtn.click();
 
-    // Button should still be visible after click
-    await expect(copyBtn).toBeVisible();
-  });
-
-  test('entry detail container has correct structure', async ({ page }) => {
-    testUser = await generateTestUser();
-    const pgpPassphrase = await registerAndLogin(page, testUser);
-
-    // Create an entry
-    await createEntryWithNotesAndTOTP(page, 'ActivityTest', 'test-entry');
-
-    // Click on the folder to expand
-    await page.getByText('ActivityTest', { exact: false }).first().click();
-
-    // Click on the entry to view details
-    await page.getByText('test-entry', { exact: true }).click();
-
-    // Decrypt the entry
-    await decryptEntry(page, pgpPassphrase);
-
-    // Wait for content to be fully loaded
-    await page.waitForTimeout(500);
-
-    // Verify the entry-detail container exists
-    const entryDetailContainer = page.locator('.entry-detail');
-    await expect(entryDetailContainer).toBeVisible();
-
-    // Verify it contains the expected elements
-    await expect(entryDetailContainer.locator('.entry-detail-header')).toBeVisible();
-    // Check that there are multiple entry-field elements (password, notes, etc.)
-    await expect(entryDetailContainer.locator('.entry-field').first()).toBeVisible();
+    await expect(page.getByText(/Password copied/)).toBeVisible({ timeout: 5000 });
+    const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+    expect(clipboard).toBe('testpass123');
   });
 
   test('auto-hide after 15 seconds', async ({ page }) => {
@@ -284,47 +230,12 @@ test.describe('Entry Detail Toggle Visibility', () => {
 
     // Click to show password using getByTitle
     await page.getByTitle('Show').first().click();
-    await page.waitForTimeout(500);
 
-    // Password should be visible now
     const passwordElement = page.locator('.password-display').first();
-    const visibleText = await passwordElement.textContent();
-    expect(visibleText).toContain('testpass123');
+    await expect(passwordElement).toContainText('testpass123');
 
-    // Wait for 15 seconds auto-hide (with small buffer for timer precision)
-    await page.waitForTimeout(15500);
-
-    // Password should be hidden now - use polling to handle timing variations
-    await expect(async () => {
-      const hiddenText = await passwordElement.textContent();
-      expect(hiddenText).toContain('•');
-    }).toPass({ timeout: 3000 });
-  });
-
-  test('notes hidden by default after decrypt', async ({ page }) => {
-    testUser = await generateTestUser();
-    const pgpPassphrase = await registerAndLogin(page, testUser);
-
-    // Create an entry with notes
-    await createEntryWithNotesAndTOTP(page, 'NotesDefaultTest', 'test-entry');
-
-    // Click on the folder to expand
-    await page.getByText('NotesDefaultTest', { exact: false }).first().click();
-    
-    // Click on the entry to view details
-    await page.getByText('test-entry', { exact: true }).click();
-
-    // Decrypt the entry
-    await decryptEntry(page, pgpPassphrase);
-
-    // Wait for content to be fully loaded
-    await page.waitForTimeout(500);
-
-    // Notes should be hidden by default (masked with bullets)
-    const notesContainer = page.locator('.entry-field').filter({ hasText: 'Notes' }).first();
-    const notesValue = notesContainer.locator('.value');
-    const notesText = await notesValue.textContent();
-    expect(notesText).toContain('•');
+    // The auto-hide timer is 15 seconds; poll until it masks the password again.
+    await expect(passwordElement).toContainText('•', { timeout: 20000 });
   });
 
   test('OTP always visible with manual toggle', async ({ page }) => {

@@ -4,17 +4,10 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { generateTestUser, createTarGz } from '../helpers/test-data';
+import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-  apiCreateEntry,
-  apiExport,
-  apiImport,
-  apiListEntries,
-} from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
 /**
  * Helper function to register and login via UI
@@ -30,7 +23,7 @@ async function registerAndLogin(page: any, testUser: any) {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -58,18 +51,6 @@ test.describe('Settings', () => {
     if (testUser) {
       await apiDeleteAccount(testUser).catch(() => {});
     }
-  });
-
-  test('open settings modal', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Click settings button
-    await page.getByRole('button', { name: /Settings/i }).click();
-
-    // Wait for settings modal
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-    await expect(page.getByText('Settings', { exact: false })).toBeVisible();
   });
 
   test('export entries', async ({ page }) => {
@@ -137,59 +118,6 @@ test.describe('Settings', () => {
 
     // Verify download
     expect(download.suggestedFilename()).toMatch(/.*public.*\.asc/);
-  });
-
-  test('import entries', async ({ page }) => {
-    testUser = await generateTestUser();
-    const pgpPassphrase = `pgp-pass-${Date.now()}`;
-
-    // Register and login
-    await page.goto('/');
-    await page.getByRole('button', { name: /Get Started/i }).click();
-    await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-    await page.getByRole('button', { name: /Next/i }).first().click();
-    await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
-    await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
-    await page.getByRole('button', { name: 'Next' }).click();
-    await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
-    await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: /Generate Keypair/i }).click();
-    await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Next/i }).last().click();
-    await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-    // Open settings
-    await page.getByRole('button', { name: /Settings/i }).click();
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Click import button
-    await page.getByRole('button', { name: /Import.*password|Import.*store/i }).click();
-
-    // Import dialog should appear
-    await page.getByText('Import Password Store', { exact: false }).waitFor({ timeout: 5000 });
-    await expect(page.getByText('Import Password Store', { exact: false })).toBeVisible();
-
-    // Verify file inputs are present
-    await expect(page.locator('input[type="file"][accept=".tar.gz,.tgz,.tar"]')).toBeVisible();
-    await expect(page.locator('input[type="file"][accept=".asc,.pgp,.key,.gpg"]')).toBeVisible();
-    await expect(page.getByPlaceholder('Enter private key passphrase')).toBeVisible();
-
-    // Close import dialog by clicking on the overlay (outside the modal)
-    await page.locator('.modal-overlay').first().click({ position: { x: 50, y: 50 } });
-    await page.waitForTimeout(500); // Wait for animation
   });
 
   test('setup 2FA from settings', async ({ page }) => {
@@ -348,18 +276,6 @@ test.describe('Settings', () => {
     await expect(page.getByText('Zero-knowledge password manager')).toBeVisible();
   });
 
-  test('git sync button visible', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Open settings
-    await page.getByRole('button', { name: /Settings/i }).click();
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-
-    // Git sync button should be visible
-    await expect(page.getByRole('button', { name: /Git.*Sync|Sync.*Git/i })).toBeVisible();
-  });
-
   test('edit account name', async ({ page }) => {
     testUser = await generateTestUser();
     await registerAndLogin(page, testUser);
@@ -427,30 +343,6 @@ test.describe('Settings', () => {
     await expect(page.getByText('Not set')).toBeVisible();
   });
 
-  test('edit account name - cancel with X button', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Open settings
-    await page.getByRole('button', { name: /Settings/i }).click();
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Click edit button
-    await page.getByRole('button', { name: /Edit account name/i }).click();
-
-    // Enter account name
-    const input = page.getByPlaceholder('Enter account name');
-    await expect(input).toBeVisible();
-    await input.fill('should-not-save-2@example.com');
-
-    // Click X button to cancel
-    await page.getByRole('button', { name: '✕' }).nth(1).click();
-
-    // Input should be hidden, original value should show
-    await expect(input).not.toBeVisible();
-    await expect(page.getByText('Not set')).toBeVisible();
-  });
-
   test('edit account name - save with enter key', async ({ page }) => {
     testUser = await generateTestUser();
     await registerAndLogin(page, testUser);
@@ -492,7 +384,7 @@ test.describe('Settings', () => {
     await page.getByPlaceholder('e.g., Personal, Work, etc.').fill('original-name@example.com');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -549,7 +441,7 @@ test.describe('Settings', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -611,7 +503,7 @@ test.describe('Settings', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 

@@ -294,6 +294,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
                         <label class="label">{useRecovery ? 'Recovery Code' : '2FA Code'}</label>
                         {useRecovery ? (
                           <input
+                            key="recovery-code"
                             class="input input-mono"
                             type="text"
                             ref={recoveryInputRef}
@@ -307,6 +308,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
                           />
                         ) : (
                           <input
+                            key="totp-code"
                             class="input input-mono"
                             type="text"
                             ref={totpInputRef}
