@@ -88,7 +88,7 @@ func hashSyncEntries(entries []syncEntry) string {
 
 	h := sha256.New()
 	for _, e := range sorted {
-		fmt.Fprintf(h, "%d:%s:%d:", len(e.path), e.path, len(e.content))
+		_, _ = fmt.Fprintf(h, "%d:%s:%d:", len(e.path), e.path, len(e.content))
 		_, _ = h.Write(e.content)
 	}
 	return hex.EncodeToString(h.Sum(nil))
