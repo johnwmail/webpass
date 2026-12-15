@@ -611,6 +611,7 @@ All endpoints require JWT authentication except where noted.
 | POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
 | POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in body; `force` overrides a conflict) |
 | POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/merge`    | JWT   | 3-way merge (`token`, optional per-path `resolutions`); 409 `merge_conflict` lists conflicting entries and both ciphertext sides |
 | GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
 
 ### System
@@ -739,6 +740,11 @@ One-way overwrite sync with fresh clone/export:
   - push is compare-and-swap against the cloned remote tip, so a concurrent `pass git push` is not silently overwritten;
   - both sync operations record the last synced remote commit and entry snapshot in `git_config`
 - **Sync log** — both successful and failed operations (with sanitized error messages) are stored in `git_sync_log` and counted in Settings
+- **3-way merge** — `POST /api/{fingerprint}/git/merge` compares per-path ciphertext hashes against `git_sync_base` (last synced snapshot):
+  - changes made on only one side merge automatically;
+  - paths changed differently on both sides (including delete/modify) return HTTP 409 `{code:"merge_conflict", conflicts:[...]}` with metadata and both base64 ciphertext sides, and nothing is written;
+  - the client picks per entry (`resolutions: {path: "local" | "remote"}`) and calls merge again; the merged set is committed on top of the remote tip (CAS push), then DB entries, sync state and merge base update in one transaction;
+  - without a baseline (first merge) the union is merged and differing same-path entries conflict as `both_added`.
 - **Fresh operations** — Local git repo is temporary, cleaned before/after each operation
 - **Bounded** — clones are shallow (`depth 1`, single branch, no tags), cancelled once they exceed `GIT_MAX_REPO_MB` / 100,000 files, and push/pull share a per-account budget (`GIT_SYNC_RATE_LIMIT`); the remote's history is still extended, never rewritten, by a push
 - **Per-user configuration** — Each user has their own repo URL

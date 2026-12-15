@@ -76,6 +76,12 @@ func (e *SyncConflictError) Error() string { return e.Message }
 type syncEntry struct {
 	path    string
 	content []byte
+	updated time.Time
+}
+
+func entryContentHash(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
 }
 
 // hashSyncEntries returns a stable digest of the entry set. The same encoding
@@ -101,20 +107,50 @@ func (g *GitService) localSyncEntries(ctx context.Context, fingerprint string) (
 	}
 	entries := make([]syncEntry, 0, len(rows))
 	for _, row := range rows {
-		entries = append(entries, syncEntry{path: row.Path, content: row.Content})
+		entry := syncEntry{path: row.Path, content: row.Content}
+		if row.Updated != nil {
+			entry.updated = *row.Updated
+		}
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }
 
 // updateSyncState records the remote commit and entry snapshot that local
-// state now matches.
-func (g *GitService) updateSyncState(ctx context.Context, fingerprint, commit, entriesHash string) {
-	if err := g.q.UpdateGitSyncState(ctx, dbgen.UpdateGitSyncStateParams{
+// state now matches, including the per-path base used for 3-way merges.
+func (g *GitService) updateSyncState(ctx context.Context, fingerprint, commit, entriesHash string, entries []syncEntry) {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		slog.Warn("git sync: failed to begin state update", "fingerprint", fingerprint, "error", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	qtx := g.q.WithTx(tx)
+
+	if err := qtx.UpdateGitSyncState(ctx, dbgen.UpdateGitSyncStateParams{
 		LastSyncedCommit:      commit,
 		LastSyncedEntriesHash: entriesHash,
 		Fingerprint:           fingerprint,
 	}); err != nil {
 		slog.Warn("git sync: failed to record sync state", "fingerprint", fingerprint, "error", err)
+		return
+	}
+	if err := qtx.DeleteGitSyncBase(ctx, fingerprint); err != nil {
+		slog.Warn("git sync: failed to reset merge base", "fingerprint", fingerprint, "error", err)
+		return
+	}
+	for _, entry := range entries {
+		if err := qtx.UpsertGitSyncBase(ctx, dbgen.UpsertGitSyncBaseParams{
+			Fingerprint: fingerprint,
+			Path:        entry.path,
+			ContentHash: entryContentHash(entry.content),
+		}); err != nil {
+			slog.Warn("git sync: failed to record merge base entry", "fingerprint", fingerprint, "path", entry.path, "error", err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Warn("git sync: failed to commit state update", "fingerprint", fingerprint, "error", err)
 	}
 }
 
@@ -956,7 +992,7 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string, force 
 
 	if !force {
 		if localHash == remoteHash {
-			g.updateSyncState(ctx, fingerprint, remoteTip, localHash)
+			g.updateSyncState(ctx, fingerprint, remoteTip, localHash, localEntries)
 			msg := "already up to date"
 			g.logSyncSuccess(ctx, fingerprint, "push", msg, 0)
 			return &PullResult{Status: "success", Operation: "push", EntriesChanged: 0, Message: msg}, nil
@@ -1018,7 +1054,7 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string, force 
 		},
 	})
 	if errors.Is(err, git.ErrEmptyCommit) {
-		g.updateSyncState(ctx, fingerprint, remoteTip, localHash)
+		g.updateSyncState(ctx, fingerprint, remoteTip, localHash, localEntries)
 		msg := "already up to date"
 		g.logSyncSuccess(ctx, fingerprint, "push", msg, 0)
 		return &PullResult{Status: "success", Operation: "push", EntriesChanged: 0, Message: msg}, nil
@@ -1063,7 +1099,7 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string, force 
 		slog.Info("[PUSH] Pushed --force", "branch", branchName)
 	}
 
-	g.updateSyncState(ctx, fingerprint, headRef.Hash().String(), localHash)
+	g.updateSyncState(ctx, fingerprint, headRef.Hash().String(), localHash, localEntries)
 	g.logSyncSuccess(ctx, fingerprint, "push", commitMsg, count)
 
 	return &PullResult{
@@ -1127,7 +1163,7 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string, force 
 	}
 
 	if localHash == remoteHash {
-		g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash)
+		g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash, staged)
 		msg := "already up to date"
 		g.logSyncSuccess(ctx, fingerprint, "pull", msg, 0)
 		return &PullResult{Status: "success", Operation: "pull", EntriesChanged: 0, Message: msg}, nil
@@ -1161,7 +1197,7 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string, force 
 		return nil, fmt.Errorf("sync database: %w", err)
 	}
 
-	g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash)
+	g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash, staged)
 	msg := fmt.Sprintf("synced %d entries from remote", count)
 	g.logSyncSuccess(ctx, fingerprint, "pull", msg, count)
 

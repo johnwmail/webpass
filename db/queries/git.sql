@@ -25,6 +25,18 @@ UPDATE git_config
 SET last_synced_commit = ?, last_synced_entries_hash = ?, updated_at = CURRENT_TIMESTAMP
 WHERE fingerprint = ?;
 
+-- name: ListGitSyncBase :many
+SELECT path, content_hash FROM git_sync_base WHERE fingerprint = ? ORDER BY path;
+
+-- name: DeleteGitSyncBase :exec
+DELETE FROM git_sync_base WHERE fingerprint = ?;
+
+-- name: UpsertGitSyncBase :exec
+INSERT INTO git_sync_base (fingerprint, path, content_hash)
+VALUES (?, ?, ?)
+ON CONFLICT (fingerprint, path) DO UPDATE
+SET content_hash = excluded.content_hash;
+
 -- name: LogGitSync :exec
 INSERT INTO git_sync_log (fingerprint, operation, status, message, entries_changed)
 VALUES (?, ?, ?, ?, ?);
