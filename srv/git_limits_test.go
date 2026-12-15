@@ -112,11 +112,11 @@ func TestGitPushPullShallowRoundTrip(t *testing.T) {
 		}
 	}
 	put("a/one", "blob-1")
-	if _, err := s.GitService.Push(ctx, fp, "tok"); err != nil {
+	if _, err := s.GitService.Push(ctx, fp, "tok", false); err != nil {
 		t.Fatalf("first push: %v", err)
 	}
 	put("a/two", "blob-2")
-	res, err := s.GitService.Push(ctx, fp, "tok") // on top of an existing remote tip
+	res, err := s.GitService.Push(ctx, fp, "tok", false) // on top of an existing remote tip
 	if err != nil {
 		t.Fatalf("second push: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestGitPushPullShallowRoundTrip(t *testing.T) {
 	if err := s.Q.DeleteEntry(ctx, dbgen.DeleteEntryParams{Fingerprint: fp, Path: "a/two"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.GitService.Pull(ctx, fp, "tok"); err != nil {
+	if _, err := s.GitService.Pull(ctx, fp, "tok", true); err != nil {
 		t.Fatalf("pull: %v", err)
 	}
 	entries, err := s.Q.ListEntries(ctx, fp)

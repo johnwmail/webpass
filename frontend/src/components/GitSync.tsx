@@ -6,6 +6,7 @@ import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey
 interface GitStatus {
   configured: boolean;
   repo_url?: string;
+  branch?: string;
   auth_type?: string;
   has_encrypted_pat?: boolean;
   has_encrypted_ssh_key?: boolean;
@@ -44,6 +45,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
 
   // Config form
   const [repoUrl, setRepoUrl] = useState('');
+  const [branch, setBranch] = useState('HEAD');
   const [authType, setAuthType] = useState('https');
   const [pat, setPat] = useState('');
   const [sshKey, setSshKey] = useState('');
@@ -65,8 +67,13 @@ export function GitSync({ onClose, onSuccess }: Props) {
     old_fingerprint?: string;
     isChanged: boolean;
   } | null>(null);
-  // Pending push/pull token to retry after trusting host
+  // Pending push/pull token to retry after trusting host or forcing a conflict
   const pendingTokenRef = useRef<string>('');
+  const pendingForceRef = useRef(false);
+
+  // Destructive actions are confirmed first; conflicts can be forced explicitly.
+  const [confirmAction, setConfirmAction] = useState<'push' | 'pull' | null>(null);
+  const [conflict, setConflict] = useState<{ action: 'push' | 'pull'; message: string } | null>(null);
 
   // Trusted hosts management
   const [showTrustedHosts, setShowTrustedHosts] = useState(false);
@@ -107,11 +114,13 @@ export function GitSync({ onClose, onSuccess }: Props) {
       if (s.configured && s.repo_url) {
         setRepoUrl(s.repo_url);
         setAuthType(s.auth_type || 'https');
+        if (s.branch) setBranch(s.branch);
       }
 
       // Fetch encrypted credentials from config endpoint
       const config = await session.api.getGitConfig();
       if (config.configured) {
+        if (config.branch) setBranch(config.branch);
         if (config.encrypted_pat) setEncryptedPat(config.encrypted_pat);
         if (config.encrypted_ssh_key) setEncryptedSshKey(config.encrypted_ssh_key);
       }
@@ -158,34 +167,88 @@ export function GitSync({ onClose, onSuccess }: Props) {
     });
   };
 
+  const executeSync = async (action: 'push' | 'pull', token: string, force: boolean) => {
+    if (!session.api) return;
+    pendingTokenRef.current = token;
+    pendingForceRef.current = force;
+    setLoading(true);
+    setError('');
+    try {
+      const result = action === 'push'
+        ? await session.api.gitPush(token, force)
+        : await session.api.gitPull(token, force);
+
+      if (result.status === 'host_key_unknown' || result.status === 'host_key_changed') {
+        setHostKeyInfo({
+          host: result.host!,
+          fingerprint: result.status === 'host_key_changed' ? result.new_fingerprint! : result.fingerprint!,
+          old_fingerprint: result.old_fingerprint,
+          isChanged: result.status === 'host_key_changed',
+        });
+        setShowHostKeyPrompt(true);
+        setLoading(false);
+        return;
+      }
+
+      if (result.status === 'success') {
+        setSuccess(result.message || `${action} completed`);
+        setTimeout(() => setSuccess(''), 3000);
+        setConflict(null);
+        setConfirmAction(null);
+        pendingTokenRef.current = '';
+        loadStatus();
+        onSuccess?.();
+      } else {
+        setError(result.message || `${action} returned unexpected status`);
+        pendingTokenRef.current = '';
+      }
+    } catch (e: any) {
+      if (e?.code === 'sync_conflict') {
+        // Keep the decrypted token so "Force" can retry without re-prompting.
+        setConflict({ action, message: e.message || 'Sync conflict' });
+      } else {
+        setError(e.message || `${action} failed`);
+        pendingTokenRef.current = '';
+      }
+    }
+    setLoading(false);
+  };
+
   // Auto-retry push/pull after trusting a host
   const retryAfterTrust = async (action: 'push' | 'pull', token: string) => {
     setShowHostKeyPrompt(false);
     setHostKeyInfo(null);
-    setLoading(true);
-    try {
-      let result: any;
-      if (action === 'push') {
-        result = await session.api!.gitPush(token);
-      } else {
-        result = await session.api!.gitPull(token);
-      }
-      if (result.status === 'success') {
-        setSuccess(result.message || `${action} completed`);
-        setTimeout(() => setSuccess(''), 3000);
-        loadStatus();
-        onSuccess?.();
-      } else if (result.status === 'host_key_unknown' || result.status === 'host_key_changed') {
-        // Should not happen after trusting, but handle gracefully
-        setError(`Host key issue: ${result.status}`);
-      } else {
-        setError(result.message || `${action} returned unexpected status`);
-      }
-    } catch (e: any) {
-      setError(e.message || `${action} failed`);
+    await executeSync(action, token, pendingForceRef.current);
+  };
+
+  const requestSync = (action: 'push' | 'pull') => {
+    setError('');
+    setConflict(null);
+    setConfirmAction(action);
+  };
+
+  const confirmSync = async () => {
+    const action = confirmAction;
+    setConfirmAction(null);
+    if (!action) return;
+    if (action === 'push') {
+      await handlePush();
+    } else {
+      await handlePull();
     }
-    setLoading(false);
-    pendingTokenRef.current = '';
+  };
+
+  const forceSync = async () => {
+    if (!conflict) return;
+    const token = pendingTokenRef.current;
+    const action = conflict.action;
+    if (!token) {
+      setConflict(null);
+      setError('Please try the sync again');
+      return;
+    }
+    setConflict(null);
+    await executeSync(action, token, true);
   };
 
   const handleConfigure = async () => {
@@ -222,7 +285,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
       }
 
       // Configure server (auto-detect auth type from URL too)
-      await session.api.configureGit(repoUrl, encryptedPatData, authType, encryptedSshKeyData);
+      await session.api.configureGit(repoUrl, encryptedPatData, authType, encryptedSshKeyData, branch);
 
       setStatus({
         configured: true,
@@ -305,42 +368,12 @@ export function GitSync({ onClose, onSuccess }: Props) {
         }
       }
 
-      pendingTokenRef.current = token;
-
-      // Push
-      const result = await session.api.gitPush(token);
-
-      // Handle host key TOFU
-      if (result.status === 'host_key_unknown') {
-        setHostKeyInfo({
-          host: result.host!,
-          fingerprint: result.fingerprint!,
-          isChanged: false,
-        });
-        setShowHostKeyPrompt(true);
-        setLoading(false);
-        return;
-      }
-      if (result.status === 'host_key_changed') {
-        setHostKeyInfo({
-          host: result.host!,
-          fingerprint: result.new_fingerprint!,
-          old_fingerprint: result.old_fingerprint!,
-          isChanged: true,
-        });
-        setShowHostKeyPrompt(true);
-        setLoading(false);
-        return;
-      }
-
-      setSuccess(result.message || 'Pushed to remote');
-      setTimeout(() => setSuccess(''), 3000);
-      loadStatus();
-      onSuccess?.();
+      await executeSync('push', token, false);
     } catch (e: any) {
       setError(e.message || 'Push failed');
+      setLoading(false);
+      pendingTokenRef.current = '';
     }
-    setLoading(false);
     setShowPassphrasePrompt(false);
   };
 
@@ -396,41 +429,12 @@ export function GitSync({ onClose, onSuccess }: Props) {
         }
       }
 
-      pendingTokenRef.current = token;
-
-      const result = await session.api.gitPull(token);
-
-      // Handle host key TOFU
-      if (result.status === 'host_key_unknown') {
-        setHostKeyInfo({
-          host: result.host!,
-          fingerprint: result.fingerprint!,
-          isChanged: false,
-        });
-        setShowHostKeyPrompt(true);
-        setLoading(false);
-        return;
-      }
-      if (result.status === 'host_key_changed') {
-        setHostKeyInfo({
-          host: result.host!,
-          fingerprint: result.new_fingerprint!,
-          old_fingerprint: result.old_fingerprint!,
-          isChanged: true,
-        });
-        setShowHostKeyPrompt(true);
-        setLoading(false);
-        return;
-      }
-
-      setSuccess(result.message || 'Pulled from remote');
-      setTimeout(() => setSuccess(''), 3000);
-      loadStatus();
-      onSuccess?.();
+      await executeSync('pull', token, false);
     } catch (e: any) {
       setError(e.message || 'Pull failed');
+      setLoading(false);
+      pendingTokenRef.current = '';
     }
-    setLoading(false);
     setShowPassphrasePrompt(false);
   };
 
@@ -629,7 +633,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
                 <div class="settings-buttons">
                   <button
                     class="btn btn-sm"
-                    onClick={handlePush}
+                    onClick={() => requestSync('push')}
                     disabled={loading || configuring}
                     data-testid="git-push-btn"
                   >
@@ -637,7 +641,7 @@ export function GitSync({ onClose, onSuccess }: Props) {
                   </button>
                   <button
                     class="btn btn-sm"
-                    onClick={handlePull}
+                    onClick={() => requestSync('pull')}
                     disabled={loading || configuring}
                     data-testid="git-pull-btn"
                   >
@@ -658,6 +662,62 @@ export function GitSync({ onClose, onSuccess }: Props) {
                     🔑 Trusted Hosts
                   </button>
                 </div>
+
+                {confirmAction && (
+                  <div class="notice notice-warning" data-testid="git-confirm-box" style="margin-top: 12px;">
+                    <div>
+                      <strong>
+                        {confirmAction === 'push'
+                          ? 'Overwrite the remote branch?'
+                          : 'Replace all local entries?'}
+                      </strong>
+                      <p style="font-size: 12px; margin: 6px 0 12px;">
+                        {confirmAction === 'push'
+                          ? `Push replaces ${branch && branch !== 'HEAD' ? `branch "${branch}"` : 'the default branch'} on the remote with your local entries. Newer commits from other devices or pass will be overwritten.`
+                          : 'Pull deletes every entry stored on this server and replaces them with the repository contents. Unpushed local changes will be lost.'}
+                      </p>
+                      <div style="display: flex; gap: 8px;">
+                        <button
+                          class="btn btn-primary btn-sm"
+                          onClick={confirmSync}
+                          data-testid={`git-confirm-${confirmAction}`}
+                        >
+                          {confirmAction === 'push' ? 'Confirm Push' : 'Confirm Pull'}
+                        </button>
+                        <button class="btn btn-ghost btn-sm" onClick={() => setConfirmAction(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {conflict && (
+                  <div class="notice notice-warning" data-testid="git-conflict-box" style="margin-top: 12px;">
+                    <div>
+                      <strong>Sync conflict</strong>
+                      <p style="font-size: 12px; margin: 6px 0 12px;">{conflict.message}</p>
+                      <div style="display: flex; gap: 8px;">
+                        <button
+                          class="btn btn-danger btn-sm"
+                          onClick={forceSync}
+                          data-testid="git-force-action"
+                        >
+                          Force {conflict.action} anyway
+                        </button>
+                        <button
+                          class="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            setConflict(null);
+                            pendingTokenRef.current = '';
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div class="settings-section">
@@ -690,6 +750,18 @@ export function GitSync({ onClose, onSuccess }: Props) {
                       value={repoUrl}
                       onInput={(e) => handleUrlChange((e.target as HTMLInputElement).value)}
                       style="width: 100%; margin-top: 4px;"
+                    />
+                  </div>
+                  <div>
+                    <label class="label-text">Branch (HEAD uses the remote's default branch)</label>
+                    <input
+                      class="input"
+                      type="text"
+                      value={branch}
+                      onInput={(e) => setBranch((e.target as HTMLInputElement).value)}
+                      placeholder="HEAD"
+                      style="width: 100%; margin-top: 4px;"
+                      data-testid="git-branch-input"
                     />
                   </div>
                   {authType === 'https' ? (

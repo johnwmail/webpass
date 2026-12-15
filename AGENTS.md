@@ -196,9 +196,16 @@ Password and notes fields auto-hide after **15 seconds** of being visible:
 Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
 
 - **PGP-encrypted PAT**: PAT → PGP encrypt → stored in `git_config.encrypted_pat`
-- **Manual sync only**: User clicks Push/Pull buttons in Settings
+- **Manual sync only**: User clicks Push/Pull buttons in Settings (confirmation
+  dialog first)
 - **Zero-knowledge**: Server stores encrypted blob, can't decrypt
-- **Simplified conflict handling**: Git errors guide users ("pull first" / "push first")
+- **Overwrite guards**: push/pull compare the remote tip and entry hashes with
+  `git_config.last_synced_commit` / `last_synced_entries_hash`; conflicts return
+  HTTP 409 `{code:"sync_conflict", reason}` and the UI offers an explicit Force
+  action. Push also uses go-git `RequireRemoteRefs` against the cloned tip.
+  Failed operations are recorded in `git_sync_log` with the token redacted.
+- **Branch**: `git_config.branch` is honored by clone/push (`HEAD` = remote
+  default); configured branch is selectable in Git Sync → Update Configuration.
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 

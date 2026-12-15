@@ -492,7 +492,11 @@ func TestSyncDatabase_IgnoresSymlinksAndOversizedFiles(t *testing.T) {
 		t.Fatalf("write oversized entry: %v", err)
 	}
 
-	count, err := s.GitService.syncDatabase(ctx, fp, repoDir)
+	staged, err := collectRepoEntries(repoDir)
+	if err != nil {
+		t.Fatalf("collectRepoEntries: %v", err)
+	}
+	count, err := s.GitService.syncDatabase(ctx, fp, staged)
 	if err != nil {
 		t.Fatalf("syncDatabase: %v", err)
 	}
@@ -804,7 +808,11 @@ func TestSyncDatabaseRefusesEmptyRepo(t *testing.T) {
 	}
 
 	repoDir := t.TempDir() // empty repository (only an empty dir)
-	if _, err := s.GitService.syncDatabase(ctx, fp, repoDir); err == nil {
+	staged, err := collectRepoEntries(repoDir)
+	if err != nil {
+		t.Fatalf("collectRepoEntries: %v", err)
+	}
+	if _, err := s.GitService.syncDatabase(ctx, fp, staged); err == nil {
 		t.Fatal("expected empty repository to be refused")
 	}
 

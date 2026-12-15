@@ -35,14 +35,16 @@ type Entry struct {
 }
 
 type GitConfig struct {
-	Fingerprint     string    `json:"fingerprint"`
-	RepoUrl         string    `json:"repo_url"`
-	EncryptedPat    string    `json:"encrypted_pat"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	Branch          string    `json:"branch"`
-	AuthType        string    `json:"auth_type"`
-	EncryptedSshKey string    `json:"encrypted_ssh_key"`
+	Fingerprint           string    `json:"fingerprint"`
+	RepoUrl               string    `json:"repo_url"`
+	EncryptedPat          string    `json:"encrypted_pat"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
+	Branch                string    `json:"branch"`
+	AuthType              string    `json:"auth_type"`
+	EncryptedSshKey       string    `json:"encrypted_ssh_key"`
+	LastSyncedCommit      string    `json:"last_synced_commit"`
+	LastSyncedEntriesHash string    `json:"last_synced_entries_hash"`
 }
 
 type GitKnownHost struct {

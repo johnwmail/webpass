@@ -23,6 +23,15 @@ import { isGitServerAvailable } from '../helpers/git-server';
 const WEBPASS_REPO_URL = process.env.WEBPASS_REPO_URL || '';
 const WEBPASS_REPO_PAT = process.env.WEBPASS_REPO_PAT || '';
 
+/** Force through a sync conflict dialog when the shared test remote diverged. */
+async function forceIfConflict(page: any) {
+  const box = page.getByTestId('git-conflict-box');
+  if (await box.isVisible().catch(() => false)) {
+    await page.getByTestId('git-force-action').click();
+    await page.waitForTimeout(10000);
+  }
+}
+
 /**
  * Helper function to register and login via UI
  */
@@ -180,6 +189,7 @@ test.describe('Git Sync - Pull Error Handling', () => {
 
     // Click pull button
     await page.getByRole('button', { name: /Pull Now/i }).click();
+    await page.getByTestId('git-confirm-pull').click();
 
     // Passphrase prompt should appear
     await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
@@ -243,6 +253,7 @@ test.describe('Git Sync - Pull Error Handling', () => {
 
     // Click pull button
     await page.getByRole('button', { name: /Pull Now/i }).click();
+    await page.getByTestId('git-confirm-pull').click();
 
     // Passphrase prompt should appear
     await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
@@ -367,10 +378,12 @@ test.describe('Git Sync - Push/Pull Workflow', () => {
 
     // Push
     await page.getByRole('button', { name: /Push Now/i }).click();
+    await page.getByTestId('git-confirm-push').click();
     await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
     await page.getByRole('button', { name: 'OK' }).click();
     await page.waitForTimeout(10000);
+    await forceIfConflict(page);
 
     // Modal may have closed after successful push - just verify no error
     const errorMsg = page.locator('.error-msg');
@@ -396,6 +409,7 @@ test.describe('Git Sync - Push/Pull Workflow', () => {
 
     // Step 2: Pull (should sync any existing entries from remote)
     await page.getByRole('button', { name: /Pull Now/i }).click();
+    await page.getByTestId('git-confirm-pull').click();
     await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
     await page.getByRole('button', { name: 'OK' }).click();
@@ -439,6 +453,7 @@ test.describe('Git Sync - Push/Pull Workflow', () => {
     const pullButton = page.getByRole('button', { name: /Pull/ }).first();
     await pullButton.waitFor({ timeout: 10000 });
     await pullButton.click();
+    await page.getByTestId('settings-git-confirm-pull').click();
 
     // The inline pull prompt must focus its passphrase field.
     const passphraseInput = page.getByPlaceholder('Enter your PGP passphrase');

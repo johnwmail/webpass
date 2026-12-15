@@ -609,8 +609,8 @@ All endpoints require JWT authentication except where noted.
 | GET    | `/api/{fingerprint}/git/status`   | JWT   | Get git sync status                              |
 | GET    | `/api/{fingerprint}/git/config`   | JWT   | Get git configuration                            |
 | POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
-| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in request body)    |
-| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in request body)  |
+| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in body; `force` overrides a conflict) |
 | GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
 
 ### System
@@ -732,7 +732,13 @@ One-way overwrite sync with fresh clone/export:
 
 - **Pull**: Remote → Local (clone remote, replace local DB)
 - **Push**: Local → Remote (export local DB, force-push to remote)
-- **No merge conflicts** — Last write wins
+- **No merge** — Last write wins, but destructive overwrites are guarded:
+  - both actions ask for confirmation before running;
+  - push refuses to replace a remote that changed since the last sync (or already has different entries with no baseline), unless the user explicitly forces it;
+  - pull refuses to discard local entries changed since the last sync, unless the user explicitly forces it;
+  - push is compare-and-swap against the cloned remote tip, so a concurrent `pass git push` is not silently overwritten;
+  - both sync operations record the last synced remote commit and entry snapshot in `git_config`
+- **Sync log** — both successful and failed operations (with sanitized error messages) are stored in `git_sync_log` and counted in Settings
 - **Fresh operations** — Local git repo is temporary, cleaned before/after each operation
 - **Bounded** — clones are shallow (`depth 1`, single branch, no tags), cancelled once they exceed `GIT_MAX_REPO_MB` / 100,000 files, and push/pull share a per-account budget (`GIT_SYNC_RATE_LIMIT`); the remote's history is still extended, never rewritten, by a push
 - **Per-user configuration** — Each user has their own repo URL
@@ -756,12 +762,13 @@ repo-root/
 - Files at repo root (no `.password-store/` subdirectory)
 - Compatible with standard `pass` CLI after cloning
 
-### Branch Detection
+### Branch
 
-**Default branch auto-detection** (branch = "HEAD"):
-1. Read remote HEAD symbolic reference
-2. If HEAD not found → try `main`
-3. If `main` not found → try `master`
+- `branch = "HEAD"` (default) uses the remote's default branch.
+- Set an explicit branch name (Git Sync → Update Configuration → **Branch**) to
+  clone and push that branch instead; push never touches other branches.
+- An empty remote is initialised on the configured branch (or `master` for
+  `HEAD`).
 
 ## 🔑 2FA / TOTP Entries
 

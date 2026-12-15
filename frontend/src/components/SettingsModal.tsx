@@ -84,6 +84,9 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [patAction, setPatAction] = useState<'push' | 'pull' | null>(null);
   const [patLoading, setPatLoading] = useState(false);
   const patPassphraseInputRef = useRef<HTMLInputElement>(null);
+  const pendingGitTokenRef = useRef('');
+  const [gitConfirmAction, setGitConfirmAction] = useState<'push' | 'pull' | null>(null);
+  const [gitConflict, setGitConflict] = useState<{ action: 'push' | 'pull'; message: string } | null>(null);
 
   // Focus the passphrase field when the prompt opens (push/pull). The modal is
   // mounted on demand, so the browser's autofocus handling is not reliable.
@@ -260,12 +263,44 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     }
   };
 
+  const runInlineGitAction = async (
+    action: 'push' | 'pull',
+    pat: string,
+    force: boolean
+  ): Promise<'ok' | 'conflict'> => {
+    if (!session.api) throw new Error('Not logged in');
+    pendingGitTokenRef.current = pat;
+    try {
+      if (action === 'push') {
+        await session.api.gitPush(pat, force);
+        setGitSuccess('Push successful!');
+      } else {
+        await session.api.gitPull(pat, force);
+        setGitSuccess('Pull successful!');
+      }
+    } catch (e: any) {
+      if (e?.code === 'sync_conflict') {
+        // Keep the decrypted PAT so "Force" can retry without asking again.
+        setGitConflict({ action, message: e.message || 'Sync conflict' });
+        return 'conflict';
+      }
+      pendingGitTokenRef.current = '';
+      throw e;
+    }
+    setTimeout(() => setGitSuccess(''), 3000);
+    setGitConflict(null);
+    pendingGitTokenRef.current = '';
+    onEntriesChanged?.();
+    return 'ok';
+  };
+
   const handlePassphraseSubmit = async () => {
     if (!patPassphrase || !patAction) return;
-    
+    const action = patAction;
+
     setPatLoading(true);
     setGitError('');
-    
+
     try {
       const pat = await fetchAndDecryptPAT(patPassphrase);
       if (!pat) {
@@ -274,38 +309,57 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         setShowPassphrasePrompt(false);
         return;
       }
-      
-      // Execute the action
-      if (patAction === 'push') {
-        if (session.api) await session.api.gitPush(pat);
-        setGitSuccess('Push successful!');
-        setTimeout(() => setGitSuccess(''), 3000);
-        onEntriesChanged?.();
-      } else if (patAction === 'pull') {
-        if (session.api) await session.api.gitPull(pat);
-        setGitSuccess('Pull successful!');
-        setTimeout(() => setGitSuccess(''), 3000);
-        onEntriesChanged?.();
-      }
-      
+
+      await runInlineGitAction(action, pat, false);
       setShowPassphrasePrompt(false);
       setPatPassphrase('');
       setPatAction(null);
     } catch (e: any) {
-      setGitError(e.message || (patAction === 'push' ? 'Push failed' : 'Pull failed'));
+      setGitError(e.message || (action === 'push' ? 'Push failed' : 'Pull failed'));
     }
     setPatLoading(false);
   };
 
-  const handleGitPush = async () => {
-    setPatAction('push');
-    setPatPassphrase('');
+  const handleForceGitAction = async () => {
+    if (!gitConflict) return;
+    const token = pendingGitTokenRef.current;
+    const action = gitConflict.action;
+    if (!token) {
+      setGitConflict(null);
+      setGitError('Please try the sync again');
+      return;
+    }
+    setPatLoading(true);
     setGitError('');
-    setShowPassphrasePrompt(true);
+    try {
+      const outcome = await runInlineGitAction(action, token, true);
+      if (outcome === 'ok') setGitConflict(null);
+    } catch (e: any) {
+      setGitConflict(null);
+      setGitError(e.message || (action === 'push' ? 'Push failed' : 'Pull failed'));
+    }
+    setPatLoading(false);
   };
 
-  const handleGitPull = async () => {
-    setPatAction('pull');
+  const handleGitPush = () => {
+    setGitError('');
+    setGitSuccess('');
+    setGitConflict(null);
+    setGitConfirmAction('push');
+  };
+
+  const handleGitPull = () => {
+    setGitError('');
+    setGitSuccess('');
+    setGitConflict(null);
+    setGitConfirmAction('pull');
+  };
+
+  const confirmGitAction = () => {
+    const action = gitConfirmAction;
+    setGitConfirmAction(null);
+    if (!action) return;
+    setPatAction(action);
     setPatPassphrase('');
     setGitError('');
     setShowPassphrasePrompt(true);
@@ -1043,6 +1097,62 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
               <button class="btn btn-sm" onClick={() => setShowGitSync(true)}>
                 {showGitSync ? 'Configuring...' : '⚙️ Configure Git Sync'}
               </button>
+            )}
+            {gitConfirmAction && (
+              <div class="notice notice-warning" data-testid="settings-git-confirm-box" style="margin-bottom: 12px;">
+                <div>
+                  <strong>
+                    {gitConfirmAction === 'push'
+                      ? 'Overwrite the remote branch?'
+                      : 'Replace all local entries?'}
+                  </strong>
+                  <p style="font-size: 12px; margin: 6px 0 12px;">
+                    {gitConfirmAction === 'push'
+                      ? 'Push replaces the remote branch with your local entries. Newer commits from other devices or pass will be overwritten.'
+                      : 'Pull deletes every entry stored on this server and replaces them with the repository contents. Unpushed local changes will be lost.'}
+                  </p>
+                  <div style="display: flex; gap: 8px;">
+                    <button
+                      class="btn btn-primary btn-sm"
+                      onClick={confirmGitAction}
+                      data-testid={`settings-git-confirm-${gitConfirmAction}`}
+                    >
+                      {gitConfirmAction === 'push' ? 'Confirm Push' : 'Confirm Pull'}
+                    </button>
+                    <button class="btn btn-ghost btn-sm" onClick={() => setGitConfirmAction(null)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            {gitConflict && (
+              <div class="notice notice-warning" data-testid="settings-git-conflict-box" style="margin-bottom: 12px;">
+                <div>
+                  <strong>Sync conflict</strong>
+                  <p style="font-size: 12px; margin: 6px 0 12px;">{gitConflict.message}</p>
+                  <div style="display: flex; gap: 8px;">
+                    <button
+                      class="btn btn-danger btn-sm"
+                      onClick={handleForceGitAction}
+                      disabled={patLoading}
+                      data-testid="settings-git-force-action"
+                    >
+                      Force {gitConflict.action} anyway
+                    </button>
+                    <button
+                      class="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        setGitConflict(null);
+                        pendingGitTokenRef.current = '';
+                      }}
+                      disabled={patLoading}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
             )}
             {gitError && <p class="error-msg" style="margin-bottom: 8px;">{gitError}</p>}
             {gitSuccess && <p class="success-msg" style="margin-bottom: 8px;">{gitSuccess}</p>}

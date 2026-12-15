@@ -34,7 +34,7 @@ func (q *Queries) DeleteKnownHost(ctx context.Context, arg DeleteKnownHostParams
 }
 
 const getGitConfig = `-- name: GetGitConfig :one
-SELECT fingerprint, repo_url, encrypted_pat, created_at, updated_at, branch, auth_type, encrypted_ssh_key FROM git_config WHERE fingerprint = ?
+SELECT fingerprint, repo_url, encrypted_pat, created_at, updated_at, branch, auth_type, encrypted_ssh_key, last_synced_commit, last_synced_entries_hash FROM git_config WHERE fingerprint = ?
 `
 
 func (q *Queries) GetGitConfig(ctx context.Context, fingerprint string) (GitConfig, error) {
@@ -49,6 +49,8 @@ func (q *Queries) GetGitConfig(ctx context.Context, fingerprint string) (GitConf
 		&i.Branch,
 		&i.AuthType,
 		&i.EncryptedSshKey,
+		&i.LastSyncedCommit,
+		&i.LastSyncedEntriesHash,
 	)
 	return i, err
 }
@@ -225,6 +227,23 @@ type UpdateGitEncryptedPatParams struct {
 
 func (q *Queries) UpdateGitEncryptedPat(ctx context.Context, arg UpdateGitEncryptedPatParams) error {
 	_, err := q.db.ExecContext(ctx, updateGitEncryptedPat, arg.EncryptedPat, arg.Fingerprint)
+	return err
+}
+
+const updateGitSyncState = `-- name: UpdateGitSyncState :exec
+UPDATE git_config
+SET last_synced_commit = ?, last_synced_entries_hash = ?, updated_at = CURRENT_TIMESTAMP
+WHERE fingerprint = ?
+`
+
+type UpdateGitSyncStateParams struct {
+	LastSyncedCommit      string `json:"last_synced_commit"`
+	LastSyncedEntriesHash string `json:"last_synced_entries_hash"`
+	Fingerprint           string `json:"fingerprint"`
+}
+
+func (q *Queries) UpdateGitSyncState(ctx context.Context, arg UpdateGitSyncStateParams) error {
+	_, err := q.db.ExecContext(ctx, updateGitSyncState, arg.LastSyncedCommit, arg.LastSyncedEntriesHash, arg.Fingerprint)
 	return err
 }
 
