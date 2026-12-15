@@ -264,6 +264,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/{fingerprint}/git/config", s.requireAuth(s.handleGitConfig))
 	mux.HandleFunc("POST /api/{fingerprint}/git/push", s.requireAuth(s.gitSyncLimit(s.handleGitPush)))
 	mux.HandleFunc("POST /api/{fingerprint}/git/pull", s.requireAuth(s.gitSyncLimit(s.handleGitPull)))
+	mux.HandleFunc("POST /api/{fingerprint}/git/merge", s.requireAuth(s.gitSyncLimit(s.handleGitMerge)))
 	mux.HandleFunc("GET /api/{fingerprint}/git/log", s.requireAuth(s.handleGitLog))
 	// SSH known hosts routes
 	mux.HandleFunc("POST /api/{fingerprint}/git/trust-hostkey", s.requireAuth(s.handleTrustHostKey))
@@ -2857,6 +2858,77 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jsonError(w, "pull failed", http.StatusInternalServerError)
+		return
+	}
+
+	jsonOK(w, result)
+}
+
+// POST /api/{fingerprint}/git/merge — three-way merge with remote
+func (s *Server) handleGitMerge(w http.ResponseWriter, r *http.Request) {
+	fp := r.PathValue("fingerprint")
+
+	var body struct {
+		Token       string            `json:"token"`
+		Resolutions map[string]string `json:"resolutions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		jsonError(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if body.Token == "" {
+		jsonError(w, "git token required", http.StatusBadRequest)
+		return
+	}
+	for _, choice := range body.Resolutions {
+		if choice != "local" && choice != "remote" {
+			jsonError(w, "invalid resolution", http.StatusBadRequest)
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+
+	result, err := s.GitService.Merge(ctx, fp, body.Token, body.Resolutions)
+	if err != nil {
+		var mergeErr *MergeConflictError
+		if errors.As(err, &mergeErr) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":        "conflicts",
+				"code":          "merge_conflict",
+				"error":         mergeErr.Error(),
+				"auto_merged":   mergeErr.AutoMerged,
+				"remote_commit": mergeErr.RemoteCommit,
+				"conflicts":     mergeErr.Conflicts,
+			})
+			return
+		}
+		var hkErr *HostKeyUnknownError
+		if errors.As(err, &hkErr) {
+			jsonOK(w, map[string]interface{}{
+				"status":      "host_key_unknown",
+				"host":        hkErr.Host,
+				"port":        hkErr.Port,
+				"fingerprint": hkErr.Fingerprint,
+			})
+			return
+		}
+		var hkcErr *HostKeyChangedError
+		if errors.As(err, &hkcErr) {
+			jsonOK(w, map[string]interface{}{
+				"status":          "host_key_changed",
+				"host":            hkcErr.Host,
+				"port":            hkcErr.Port,
+				"old_fingerprint": hkcErr.OldFingerprint,
+				"new_fingerprint": hkcErr.NewFingerprint,
+			})
+			return
+		}
+		slog.Error("git merge", "error", err)
+		jsonError(w, "merge failed", http.StatusInternalServerError)
 		return
 	}
 

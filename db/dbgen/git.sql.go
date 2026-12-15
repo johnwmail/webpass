@@ -19,6 +19,15 @@ func (q *Queries) DeleteGitConfig(ctx context.Context, fingerprint string) error
 	return err
 }
 
+const deleteGitSyncBase = `-- name: DeleteGitSyncBase :exec
+DELETE FROM git_sync_base WHERE fingerprint = ?
+`
+
+func (q *Queries) DeleteGitSyncBase(ctx context.Context, fingerprint string) error {
+	_, err := q.db.ExecContext(ctx, deleteGitSyncBase, fingerprint)
+	return err
+}
+
 const deleteKnownHost = `-- name: DeleteKnownHost :exec
 DELETE FROM git_known_hosts WHERE fingerprint = ? AND hostname = ?
 `
@@ -118,6 +127,38 @@ func (q *Queries) GetKnownHost(ctx context.Context, arg GetKnownHostParams) (Git
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const listGitSyncBase = `-- name: ListGitSyncBase :many
+SELECT path, content_hash FROM git_sync_base WHERE fingerprint = ? ORDER BY path
+`
+
+type ListGitSyncBaseRow struct {
+	Path        string `json:"path"`
+	ContentHash string `json:"content_hash"`
+}
+
+func (q *Queries) ListGitSyncBase(ctx context.Context, fingerprint string) ([]ListGitSyncBaseRow, error) {
+	rows, err := q.db.QueryContext(ctx, listGitSyncBase, fingerprint)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListGitSyncBaseRow{}
+	for rows.Next() {
+		var i ListGitSyncBaseRow
+		if err := rows.Scan(&i.Path, &i.ContentHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listGitSyncLog = `-- name: ListGitSyncLog :many
@@ -277,6 +318,24 @@ func (q *Queries) UpsertGitConfig(ctx context.Context, arg UpsertGitConfigParams
 		arg.EncryptedSshKey,
 		arg.AuthType,
 	)
+	return err
+}
+
+const upsertGitSyncBase = `-- name: UpsertGitSyncBase :exec
+INSERT INTO git_sync_base (fingerprint, path, content_hash)
+VALUES (?, ?, ?)
+ON CONFLICT (fingerprint, path) DO UPDATE
+SET content_hash = excluded.content_hash
+`
+
+type UpsertGitSyncBaseParams struct {
+	Fingerprint string `json:"fingerprint"`
+	Path        string `json:"path"`
+	ContentHash string `json:"content_hash"`
+}
+
+func (q *Queries) UpsertGitSyncBase(ctx context.Context, arg UpsertGitSyncBaseParams) error {
+	_, err := q.db.ExecContext(ctx, upsertGitSyncBase, arg.Fingerprint, arg.Path, arg.ContentHash)
 	return err
 }
 

@@ -206,6 +206,14 @@ Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
   Failed operations are recorded in `git_sync_log` with the token redacted.
 - **Branch**: `git_config.branch` is honored by clone/push (`HEAD` = remote
   default); configured branch is selectable in Git Sync → Update Configuration.
+- **3-way merge**: `POST /api/{fp}/git/merge` uses the per-path ciphertext hash
+  snapshot in `git_sync_base` (updated after every successful push/pull/merge)
+  to auto-merge one-sided changes. Conflicts return HTTP 409
+  `{code:"merge_conflict", conflicts:[{path, reason, local?, remote?}]}` with
+  base64 ciphertext sides and no writes; callers retry with
+  `resolutions: {path: "local"|"remote"}`. Server never decrypts. Merge commits
+  go on top of the remote tip with `RequireRemoteRefs` CAS; DB entries, state
+  and base update together only after the push succeeds. Code: `srv/git_merge.go`.
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 

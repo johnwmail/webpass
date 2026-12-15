@@ -54,6 +54,12 @@ type GitKnownHost struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
+type GitSyncBase struct {
+	Fingerprint string `json:"fingerprint"`
+	Path        string `json:"path"`
+	ContentHash string `json:"content_hash"`
+}
+
 type GitSyncLog struct {
 	ID             int64     `json:"id"`
 	Fingerprint    string    `json:"fingerprint"`
