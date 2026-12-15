@@ -113,6 +113,45 @@ function remoteShow(rel: string): Buffer {
   return execFileSync('git', ['-C', remotePath, 'show', `HEAD:${rel}`]);
 }
 
+function remoteHas(rel: string): boolean {
+  try {
+    execFileSync('git', ['-C', remotePath, 'cat-file', '-e', `HEAD:${rel}`], { stdio: 'pipe' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function deleteRemoteFiles(paths: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), 'webpass-merge-remote-del-'));
+  try {
+    execFileSync('git', ['clone', '--quiet', remotePath, dir]);
+    execFileSync('git', ['-C', dir, 'config', 'user.name', 'Other']);
+    execFileSync('git', ['-C', dir, 'config', 'user.email', 'other@example.com']);
+    for (const rel of paths) {
+      execFileSync('git', ['-C', dir, 'rm', '--quiet', rel]);
+    }
+    execFileSync('git', ['-C', dir, 'commit', '--quiet', '-m', 'other delete']);
+    const branch = execFileSync('git', ['-C', dir, 'symbolic-ref', '--short', 'HEAD']).toString().trim();
+    execFileSync('git', ['-C', dir, 'push', '--quiet', 'origin', `HEAD:${branch}`]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function apiEntryExists(page: any, path: string): Promise<boolean> {
+  return await page.evaluate(async (p) => {
+    const api = (window as any).__webpass?.session?.api;
+    if (!api) throw new Error('No API client in session');
+    try {
+      await api.getEntry(p);
+      return true;
+    } catch {
+      return false;
+    }
+  }, path);
+}
+
 async function readCiphertext(page: any, path: string): Promise<number[]> {
   return await page.evaluate(async (p) => {
     const api = (window as any).__webpass?.session?.api;
@@ -312,4 +351,175 @@ test.describe('Git Sync - Merge', () => {
     const extra = await readCiphertext(page, 'm/extra');
     expect(extra).toEqual(remoteVersionBytes);
   });
+
+  test('resolves multiple conflicts independently and re-plans when the remote moves', async ({ page }) => {
+    const pgpPassphrase = await registerAndLogin(page);
+
+    // Baseline entries (paths sort as: delmod, late, left, moddel, right).
+    await createEntry(page, 'm', 'delmod', 'base-delmod');
+    await createEntry(page, 'm', 'late', 'base-late');
+    await createEntry(page, 'm', 'left', 'base-left');
+    await createEntry(page, 'm', 'moddel', 'base-moddel');
+    await createEntry(page, 'm', 'right', 'base-right');
+
+    // Configure git + push baseline.
+    await closeModal(page);
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+    await page.waitForTimeout(1200);
+    await page.getByRole('button', { name: /Configure Git Sync/i }).click();
+    await page.getByTestId('git-auth-https-tab').click();
+    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
+    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
+    await page.getByTestId('git-configure-btn').click();
+    await page.getByRole('button', { name: /Push Now/i }).waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByTestId('git-push-btn').click();
+    await page.getByTestId('git-confirm-push').click();
+    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: 'OK' }).click();
+    await page.waitForTimeout(10000);
+    await forceIfConflict(page);
+    await page.waitForTimeout(1000);
+    await closeModal(page);
+
+    // Temporary entries provide valid ciphertexts for every side.
+    await createEntry(page, 'tmp', 'leftlocal', 'left-local');
+    await createEntry(page, 'tmp', 'leftremote', 'left-remote');
+    await createEntry(page, 'tmp', 'rightlocal', 'right-local');
+    await createEntry(page, 'tmp', 'rightremote', 'right-remote');
+    await createEntry(page, 'tmp', 'latelocal', 'late-local');
+    await createEntry(page, 'tmp', 'lateremote', 'late-remote');
+
+    const leftLocal = await readCiphertext(page, 'tmp/leftlocal');
+    const leftRemote = await readCiphertext(page, 'tmp/leftremote');
+    const rightLocal = await readCiphertext(page, 'tmp/rightlocal');
+    const rightRemote = await readCiphertext(page, 'tmp/rightremote');
+    const lateLocal = await readCiphertext(page, 'tmp/latelocal');
+    const lateRemote = await readCiphertext(page, 'tmp/lateremote');
+
+    // Local changes: both-modified (left, right), delete-vs-modify (delmod),
+    // modify-vs-delete (moddel), and local-only (late) for the re-plan step.
+    await page.evaluate(async ({ mapping, deletes }) => {
+      const api = (window as any).__webpass.session.api;
+      for (const [target, source] of Object.entries(mapping)) {
+        const bytes: Uint8Array = await api.getEntry(source as string);
+        await api.putEntry(target, bytes);
+      }
+      for (const p of deletes) {
+        await api.deleteEntry(p);
+      }
+    }, {
+      mapping: {
+        'm/left': 'tmp/leftlocal',
+        'm/right': 'tmp/rightlocal',
+        'm/moddel': 'tmp/leftlocal',
+        'm/late': 'tmp/latelocal',
+      },
+      deletes: [
+        'm/delmod',
+        'tmp/leftlocal',
+        'tmp/leftremote',
+        'tmp/rightlocal',
+        'tmp/rightremote',
+        'tmp/latelocal',
+        'tmp/lateremote',
+      ],
+    });
+
+    // Remote changes: modify left/right/delmod, delete moddel; late stays at
+    // base for now so it auto-merges until the mid-resolution change below.
+    writeRemoteFiles({
+      'm/left.gpg': leftRemote,
+      'm/right.gpg': rightRemote,
+      'm/delmod.gpg': leftRemote,
+    });
+    deleteRemoteFiles(['m/moddel.gpg']);
+
+    // Open merge conflict view.
+    await openGitSyncManage(page);
+    await page.getByTestId('git-merge-btn').click();
+    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: 'OK' }).click();
+
+    await expect(page.getByTestId('git-merge-conflicts')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('merge-conflict-3')).toBeVisible();
+    await expect(page.getByTestId('merge-conflict-4')).toHaveCount(0);
+    await expect(page.getByTestId('merge-path-0')).toHaveText('m/delmod');
+    await expect(page.getByTestId('merge-path-1')).toHaveText('m/left');
+    await expect(page.getByTestId('merge-path-2')).toHaveText('m/moddel');
+    await expect(page.getByTestId('merge-path-3')).toHaveText('m/right');
+
+    // Delete-vs-modify cards: deleted side has no preview and the choice is
+    // labelled as a deletion.
+    await expect(page.getByTestId('merge-side-local-0')).toContainText('Deleted on this server');
+    await expect(page.getByTestId('merge-preview-local-0')).toHaveCount(0);
+    await expect(page.getByTestId('merge-preview-remote-0')).toBeVisible();
+    await expect(page.getByTestId('merge-conflict-0')).toContainText('Keep left (delete)');
+
+    await expect(page.getByTestId('merge-side-remote-2')).toContainText('Deleted in the Git remote');
+    await expect(page.getByTestId('merge-preview-remote-2')).toHaveCount(0);
+    await expect(page.getByTestId('merge-preview-local-2')).toBeVisible();
+    await expect(page.getByTestId('merge-conflict-2')).toContainText('Keep right (delete)');
+
+    // Decrypt a preview, then verify a new remote conflict clears previews.
+    await page.getByTestId('merge-preview-remote-0').click();
+    await page.getByTestId('merge-preview-passphrase').fill(pgpPassphrase);
+    await page.getByTestId('merge-preview-decrypt').click();
+    await expect(page.getByTestId('merge-content-remote-0')).toContainText('left-remote', { timeout: 15000 });
+    await expect(page.locator('.git-merge-preview')).toHaveCount(1);
+
+    // Per-entry choices: delete, keep left, delete, keep right.
+    await page.getByTestId('merge-choice-local-0').check();
+    await page.getByTestId('merge-choice-local-1').check();
+    await page.getByTestId('merge-choice-remote-2').check();
+    await page.getByTestId('merge-choice-remote-3').check();
+    await expect(page.getByTestId('merge-apply-btn')).toBeEnabled();
+
+    // Remote moves while resolving: late becomes a new conflict.
+    writeRemoteFiles({ 'm/late.gpg': lateRemote });
+    await page.getByTestId('merge-apply-btn').click();
+
+    // Re-planned conflict list: m/late is inserted at index 1, previous
+    // choices for unchanged conflicts are preserved, previews are cleared.
+    await expect(page.getByTestId('merge-conflict-4')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('merge-path-0')).toHaveText('m/delmod');
+    await expect(page.getByTestId('merge-path-1')).toHaveText('m/late');
+    await expect(page.getByTestId('merge-path-2')).toHaveText('m/left');
+    await expect(page.getByTestId('merge-path-3')).toHaveText('m/moddel');
+    await expect(page.getByTestId('merge-path-4')).toHaveText('m/right');
+
+    await expect(page.getByTestId('merge-choice-local-0')).toBeChecked();
+    await expect(page.getByTestId('merge-choice-local-2')).toBeChecked();
+    await expect(page.getByTestId('merge-choice-remote-3')).toBeChecked();
+    await expect(page.getByTestId('merge-choice-remote-4')).toBeChecked();
+    await expect(page.getByTestId('merge-choice-local-1')).not.toBeChecked();
+    await expect(page.getByTestId('merge-choice-remote-1')).not.toBeChecked();
+    await expect(page.locator('.git-merge-preview')).toHaveCount(0);
+    await expect(page.getByTestId('merge-apply-btn')).toBeDisabled();
+
+    // Resolve the new conflict (keep remote) and apply.
+    await page.getByTestId('merge-choice-remote-1').check();
+    await expect(page.getByTestId('merge-apply-btn')).toBeEnabled();
+    await page.getByTestId('merge-apply-btn').click();
+
+    await expect(page.getByTestId('git-merge-conflicts')).toHaveCount(0, { timeout: 20000 });
+    await expect(page.locator('.modal h2:has-text("Git Sync")')).toHaveCount(0, { timeout: 20000 });
+    await page.waitForTimeout(1000);
+
+    // Verify local + remote results per entry.
+    expect(await readCiphertext(page, 'm/left')).toEqual(leftLocal);
+    expect(await readCiphertext(page, 'm/right')).toEqual(rightRemote);
+    expect(await readCiphertext(page, 'm/late')).toEqual(lateRemote);
+    expect(await apiEntryExists(page, 'm/delmod')).toBe(false);
+    expect(await apiEntryExists(page, 'm/moddel')).toBe(false);
+
+    expect(remoteHas('m/delmod.gpg')).toBe(false);
+    expect(remoteHas('m/moddel.gpg')).toBe(false);
+    expect([...remoteShow('m/left.gpg')]).toEqual(leftLocal);
+    expect([...remoteShow('m/right.gpg')]).toEqual(rightRemote);
+    expect([...remoteShow('m/late.gpg')]).toEqual(lateRemote);
+  });
 });
+
