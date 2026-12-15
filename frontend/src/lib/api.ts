@@ -9,6 +9,16 @@ export class PolicyConflictError extends Error {
   }
 }
 
+/** Error returned by git push/pull, including sync_conflict metadata. */
+export type GitSyncApiError = Error & { code?: string; reason?: string };
+
+function gitSyncError(data: { error?: string; code?: string; reason?: string }, fallback: string): GitSyncApiError {
+  const err = new Error(data.error || fallback) as GitSyncApiError;
+  err.code = data.code;
+  err.reason = data.reason;
+  return err;
+}
+
 export class ApiClient {
   baseUrl: string;
   token: string | null = null; // Kept for backward compatibility, not used for auth
@@ -813,6 +823,7 @@ export class ApiClient {
   async getGitStatus(): Promise<{
     configured: boolean;
     repo_url?: string;
+    branch?: string;
     auth_type?: string;
     has_encrypted_pat?: boolean;
     has_encrypted_ssh_key?: boolean;
@@ -834,6 +845,7 @@ export class ApiClient {
   async getGitConfig(): Promise<{
     configured: boolean;
     repo_url: string;
+    branch: string;
     auth_type: string;
     encrypted_pat: string;
     has_encrypted_pat: boolean;
@@ -856,7 +868,8 @@ export class ApiClient {
     repoUrl: string,
     encryptedPat: string,
     authType?: string,
-    encryptedSSHKey?: string
+    encryptedSSHKey?: string,
+    branch?: string
   ): Promise<{ status: string }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/git/config`),
@@ -869,7 +882,7 @@ export class ApiClient {
           encrypted_pat: encryptedPat || '',
           encrypted_ssh_key: encryptedSSHKey || '',
           auth_type: authType || '',
-          branch: 'HEAD',
+          branch: branch || 'HEAD',
         }),
       }
     );
@@ -881,7 +894,7 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/git/push */
-  async gitPush(token: string): Promise<{
+  async gitPush(token: string, force = false): Promise<{
     status: string;
     operation: string;
     message: string;
@@ -898,7 +911,7 @@ export class ApiClient {
         method: 'POST',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ token: token || '' }),
+        body: JSON.stringify({ token: token || '', force }),
       }
     );
     const data = await res.json().catch(() => ({ error: 'Request failed' }));
@@ -907,13 +920,13 @@ export class ApiClient {
       return data;
     }
     if (!res.ok) {
-      throw new Error(data.error || `Git push failed (${res.status})`);
+      throw gitSyncError(data, `Git push failed (${res.status})`);
     }
     return data;
   }
 
   /** POST /api/:fp/git/pull */
-  async gitPull(token: string): Promise<{
+  async gitPull(token: string, force = false): Promise<{
     status: string;
     operation: string;
     entries_changed?: number;
@@ -930,7 +943,7 @@ export class ApiClient {
         method: 'POST',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ token: token || '' }),
+        body: JSON.stringify({ token: token || '', force }),
       }
     );
     const data = await res.json().catch(() => ({ error: 'Request failed' }));
@@ -939,7 +952,7 @@ export class ApiClient {
       return data;
     }
     if (!res.ok) {
-      throw new Error(data.error || `Git pull failed (${res.status})`);
+      throw gitSyncError(data, `Git pull failed (${res.status})`);
     }
     return data;
   }

@@ -20,6 +20,11 @@ WHERE fingerprint = ?;
 -- name: DeleteGitConfig :exec
 DELETE FROM git_config WHERE fingerprint = ?;
 
+-- name: UpdateGitSyncState :exec
+UPDATE git_config
+SET last_synced_commit = ?, last_synced_entries_hash = ?, updated_at = CURRENT_TIMESTAMP
+WHERE fingerprint = ?;
+
 -- name: LogGitSync :exec
 INSERT INTO git_sync_log (fingerprint, operation, status, message, entries_changed)
 VALUES (?, ?, ?, ?, ?);

@@ -94,7 +94,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	// Step 2: Push with unknown host → should get HostKeyUnknownError
 	// -----------------------------------------------------------------------
 	t.Log("--- Step 2: Push with unknown host ---")
-	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	var hkue *HostKeyUnknownError
 	if !errors.As(err, &hkue) {
 		t.Fatalf("expected HostKeyUnknownError, got %T: %v", err, err)
@@ -143,7 +143,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	// Step 4: Push should now work with trusted host
 	// -----------------------------------------------------------------------
 	t.Log("--- Step 4: Push with trusted host ---")
-	result, err := s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	result, err := s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	if err != nil {
 		t.Fatalf("Push after trust: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	}
 
 	// Push again - should include the new entries
-	result, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	result, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	if err != nil {
 		t.Fatalf("Push entries: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	}
 
 	// Pull should restore them
-	result, err = s.GitService.Pull(ctx, fingerprint, string(clientKeyPEM))
+	result, err = s.GitService.Pull(ctx, fingerprint, string(clientKeyPEM), true)
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	}
 
 	// Push should fail with HostKeyChangedError because the old fingerprint doesn't match
-	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	var hkce *HostKeyChangedError
 	if !errors.As(err, &hkce) {
 		t.Fatalf("expected HostKeyChangedError, got %T: %v", err, err)
@@ -290,7 +290,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	}
 
 	// Push should now work (with new content)
-	result, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	result, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	if err != nil {
 		t.Fatalf("Push after re-trust: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestGitServiceSSHIntegration(t *testing.T) {
 	}
 
 	// Push should fail again (host unknown)
-	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM))
+	_, err = s.GitService.Push(ctx, fingerprint, string(clientKeyPEM), false)
 	if !errors.As(err, &hkue) {
 		t.Fatalf("expected HostKeyUnknownError after delete, got %T: %v", err, err)
 	}

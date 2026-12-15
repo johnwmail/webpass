@@ -2743,6 +2743,7 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Token string `json:"token"`
+		Force bool   `json:"force"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
@@ -2756,7 +2757,7 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
-	result, err := s.GitService.Push(ctx, fp, token)
+	result, err := s.GitService.Push(ctx, fp, token, body.Force)
 	if err != nil {
 		slog.Error("git push", "error", err)
 		// Check for structured host key errors
@@ -2781,6 +2782,17 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		var conflict *SyncConflictError
+		if errors.As(err, &conflict) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":  conflict.Message,
+				"code":   "sync_conflict",
+				"reason": conflict.Reason,
+			})
+			return
+		}
 		jsonError(w, "push failed", http.StatusInternalServerError)
 		return
 	}
@@ -2794,6 +2806,7 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		Token string `json:"token"`
+		Force bool   `json:"force"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
@@ -2807,7 +2820,7 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
-	result, err := s.GitService.Pull(ctx, fp, token)
+	result, err := s.GitService.Pull(ctx, fp, token, body.Force)
 	if err != nil {
 		slog.Error("git pull", "error", err)
 		// Check for structured host key errors
@@ -2829,6 +2842,17 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 				"port":            hkcErr.Port,
 				"old_fingerprint": hkcErr.OldFingerprint,
 				"new_fingerprint": hkcErr.NewFingerprint,
+			})
+			return
+		}
+		var conflict *SyncConflictError
+		if errors.As(err, &conflict) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":  conflict.Message,
+				"code":   "sync_conflict",
+				"reason": conflict.Reason,
 			})
 			return
 		}

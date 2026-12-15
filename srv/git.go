@@ -2,7 +2,9 @@ package srv
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
@@ -55,6 +59,100 @@ type HostKeyChangedError struct {
 
 func (e *HostKeyChangedError) Error() string {
 	return fmt.Sprintf("host key changed for %s: was %s, now %s", e.Host, e.OldFingerprint, e.NewFingerprint)
+}
+
+// SyncConflictError means push or pull would discard changes that were not
+// part of the last successful sync. Callers may retry with force=true after
+// confirming with the user.
+type SyncConflictError struct {
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+func (e *SyncConflictError) Error() string { return e.Message }
+
+// syncEntry is a single encrypted entry as stored in the DB or exported to
+// the repository (path without the .gpg suffix).
+type syncEntry struct {
+	path    string
+	content []byte
+}
+
+// hashSyncEntries returns a stable digest of the entry set. The same encoding
+// is used for local DB entries and repository .gpg files so the two can be
+// compared without decrypting anything.
+func hashSyncEntries(entries []syncEntry) string {
+	sorted := make([]syncEntry, len(entries))
+	copy(sorted, entries)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].path < sorted[j].path })
+
+	h := sha256.New()
+	for _, e := range sorted {
+		fmt.Fprintf(h, "%d:%s:%d:", len(e.path), e.path, len(e.content))
+		_, _ = h.Write(e.content)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (g *GitService) localSyncEntries(ctx context.Context, fingerprint string) ([]syncEntry, error) {
+	rows, err := g.q.ListEntriesContent(ctx, fingerprint)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]syncEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, syncEntry{path: row.Path, content: row.Content})
+	}
+	return entries, nil
+}
+
+// updateSyncState records the remote commit and entry snapshot that local
+// state now matches.
+func (g *GitService) updateSyncState(ctx context.Context, fingerprint, commit, entriesHash string) {
+	if err := g.q.UpdateGitSyncState(ctx, dbgen.UpdateGitSyncStateParams{
+		LastSyncedCommit:      commit,
+		LastSyncedEntriesHash: entriesHash,
+		Fingerprint:           fingerprint,
+	}); err != nil {
+		slog.Warn("git sync: failed to record sync state", "fingerprint", fingerprint, "error", err)
+	}
+}
+
+// logSyncFailure records a failed operation without leaking credentials and
+// with a fresh context so a cancelled request still leaves an audit trail.
+func (g *GitService) logSyncFailure(fingerprint, operation, token string, err error) {
+	msg := err.Error()
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+	}
+	if len(msg) > 500 {
+		msg = msg[:500] + "..."
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed := int64(0)
+	if logErr := g.q.LogGitSync(ctx, dbgen.LogGitSyncParams{
+		Fingerprint:    fingerprint,
+		Operation:      operation,
+		Status:         "failed",
+		Message:        &msg,
+		EntriesChanged: &changed,
+	}); logErr != nil {
+		slog.Warn("git sync: failed to record failure", "fingerprint", fingerprint, "error", logErr)
+	}
+}
+
+func (g *GitService) logSyncSuccess(ctx context.Context, fingerprint, operation, message string, changed int) {
+	entriesChanged := int64(changed)
+	if err := g.q.LogGitSync(ctx, dbgen.LogGitSyncParams{
+		Fingerprint:    fingerprint,
+		Operation:      operation,
+		Status:         "success",
+		Message:        &message,
+		EntriesChanged: &entriesChanged,
+	}); err != nil {
+		slog.Warn("log git sync failed", "error", err)
+	}
 }
 
 // GitService handles git operations for password store sync
@@ -644,17 +742,30 @@ func maxRepoBytes() int64 {
 	return mb << 20
 }
 
-// shallowCloneOptions fetches only the tip of the default branch: history is
-// never needed (pull imports the worktree, push adds a commit on top of the
-// tip), and it bounds both transfer size and time.
-func shallowCloneOptions(url string, auth transport.AuthMethod) *git.CloneOptions {
-	return &git.CloneOptions{
+// shallowCloneOptions fetches only the tip of the configured branch (or the
+// remote default when branch is "HEAD"): history is never needed (pull
+// imports the worktree, push adds a commit on top of the tip), and it bounds
+// both transfer size and time.
+func shallowCloneOptions(url string, auth transport.AuthMethod, branch string) *git.CloneOptions {
+	opts := &git.CloneOptions{
 		URL:          url,
 		Auth:         auth,
 		Depth:        1,
 		SingleBranch: true,
 		Tags:         git.NoTags,
 	}
+	if branch != "" && branch != "HEAD" {
+		opts.ReferenceName = plumbing.NewBranchReferenceName(branch)
+	}
+	return opts
+}
+
+// initBranch is the branch a brand-new empty remote is initialised with.
+func initBranch(branch string) plumbing.ReferenceName {
+	if branch != "" && branch != "HEAD" {
+		return plumbing.NewBranchReferenceName(branch)
+	}
+	return plumbing.Master
 }
 
 // repoUsage walks dir and reports whether it exceeds the byte or file budget.
@@ -744,9 +855,19 @@ func (g *GitService) prepareSync(ctx context.Context, fingerprint, token string)
 	return config, auth, repoDir, nil
 }
 
-// Push exports local DB to git and force-pushes to remote (one-way sync)
-func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*PullResult, error) {
+// Push exports local DB to git and pushes to remote (one-way sync).
+//
+// Without force it refuses to overwrite a remote that changed since the last
+// sync, or that already contains different entries without a known baseline.
+// The push itself is compare-and-swap against the cloned tip so a concurrent
+// push cannot be silently overwritten.
+func (g *GitService) Push(ctx context.Context, fingerprint, token string, force bool) (result *PullResult, err error) {
 	defer g.lockRepo(fingerprint)()
+	defer func() {
+		if err != nil {
+			g.logSyncFailure(fingerprint, "push", token, err)
+		}
+	}()
 
 	slog.Info("[PUSH] Starting git push", "fingerprint", fingerprint)
 	config, auth, repoDir, err := g.prepareSync(ctx, fingerprint, token)
@@ -759,16 +880,25 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	}()
 
+	localEntries, err := g.localSyncEntries(ctx, fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("list entries: %w", err)
+	}
+	localHash := hashSyncEntries(localEntries)
+
 	if err := os.MkdirAll(repoDir, 0700); err != nil {
 		return nil, fmt.Errorf("create dir: %w", err)
 	}
 
 	slog.Info("[PUSH] Cloning remote to get history", "url", config.RepoUrl)
 	var repo *git.Repository
+	var clonedTip plumbing.Hash
+	hasClonedTip := false
+	remoteEntries := []syncEntry{}
 	cloneErr := runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
-		var err error
-		repo, err = git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
-		return err
+		var e error
+		repo, e = git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth, config.Branch))
+		return e
 	})
 	if errors.Is(cloneErr, errRepoTooLarge) {
 		return nil, cloneErr
@@ -781,7 +911,9 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 			return nil, fmt.Errorf("git clone: %w", cloneErr)
 		}
 		slog.Info("[PUSH] Remote empty, initializing fresh repo")
-		repo, err = git.PlainInit(repoDir, false)
+		repo, err = git.PlainInitWithOptions(repoDir, &git.PlainInitOptions{
+			InitOptions: git.InitOptions{DefaultBranch: initBranch(config.Branch)},
+		})
 		if err != nil {
 			return nil, fmt.Errorf("git init: %w", err)
 		}
@@ -794,6 +926,14 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	} else {
 		slog.Info("[PUSH] Cloned remote successfully")
+		if head, headErr := repo.Head(); headErr == nil {
+			clonedTip = head.Hash()
+			hasClonedTip = true
+		}
+		remoteEntries, err = collectRepoEntries(repoDir)
+		if err != nil {
+			return nil, fmt.Errorf("read remote entries: %w", err)
+		}
 		entries, err := os.ReadDir(repoDir)
 		if err != nil {
 			return nil, fmt.Errorf("read dir: %w", err)
@@ -804,6 +944,41 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 			}
 			if err := os.RemoveAll(filepath.Join(repoDir, entry.Name())); err != nil {
 				return nil, fmt.Errorf("remove file %s: %w", entry.Name(), err)
+			}
+		}
+	}
+
+	remoteTip := ""
+	if hasClonedTip {
+		remoteTip = clonedTip.String()
+	}
+	remoteHash := hashSyncEntries(remoteEntries)
+
+	if !force {
+		if localHash == remoteHash {
+			g.updateSyncState(ctx, fingerprint, remoteTip, localHash)
+			msg := "already up to date"
+			g.logSyncSuccess(ctx, fingerprint, "push", msg, 0)
+			return &PullResult{Status: "success", Operation: "push", EntriesChanged: 0, Message: msg}, nil
+		}
+		if len(remoteEntries) > 0 {
+			if config.LastSyncedCommit == "" {
+				return nil, &SyncConflictError{
+					Reason:  "remote_has_entries",
+					Message: "remote repository already contains entries; pull first or force push",
+				}
+			}
+			if config.LastSyncedCommit != remoteTip {
+				if config.LastSyncedEntriesHash != "" && localHash == config.LastSyncedEntriesHash {
+					return nil, &SyncConflictError{
+						Reason:  "remote_changed",
+						Message: "remote has new commits since your last sync; pull first or force push",
+					}
+				}
+				return nil, &SyncConflictError{
+					Reason:  "diverged",
+					Message: "local and remote both changed since your last sync; pull first or force push",
+				}
 			}
 		}
 	}
@@ -842,6 +1017,12 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 			When:  time.Now(),
 		},
 	})
+	if errors.Is(err, git.ErrEmptyCommit) {
+		g.updateSyncState(ctx, fingerprint, remoteTip, localHash)
+		msg := "already up to date"
+		g.logSyncSuccess(ctx, fingerprint, "push", msg, 0)
+		return &PullResult{Status: "success", Operation: "push", EntriesChanged: 0, Message: msg}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git commit: %w", err)
 	}
@@ -858,12 +1039,20 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 	branchName := headRef.Name().Short()
 
 	refSpec := gitconfig.RefSpec(fmt.Sprintf("+refs/heads/%s:refs/heads/%s", branchName, branchName))
-	pushErr := remote.PushContext(ctx, &git.PushOptions{
+	pushOpts := &git.PushOptions{
 		RemoteName: "origin",
 		Auth:       auth,
 		RefSpecs:   []gitconfig.RefSpec{refSpec},
 		Force:      true,
-	})
+	}
+	if hasClonedTip {
+		// Compare-and-swap: fail instead of overwriting if the remote branch
+		// moved after we cloned it (for example, pass git push just ran).
+		pushOpts.RequireRemoteRefs = []gitconfig.RefSpec{
+			gitconfig.RefSpec(fmt.Sprintf("%s:refs/heads/%s", clonedTip.String(), branchName)),
+		}
+	}
+	pushErr := remote.PushContext(ctx, pushOpts)
 	if pushErr != nil {
 		if pushErr == git.NoErrAlreadyUpToDate {
 			slog.Info("[PUSH] Already up-to-date")
@@ -874,16 +1063,8 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 		slog.Info("[PUSH] Pushed --force", "branch", branchName)
 	}
 
-	entriesChanged := int64(count)
-	if err := g.q.LogGitSync(ctx, dbgen.LogGitSyncParams{
-		Fingerprint:    fingerprint,
-		Operation:      "push",
-		Status:         "success",
-		Message:        &commitMsg,
-		EntriesChanged: &entriesChanged,
-	}); err != nil {
-		slog.Warn("log git sync failed", "error", err)
-	}
+	g.updateSyncState(ctx, fingerprint, headRef.Hash().String(), localHash)
+	g.logSyncSuccess(ctx, fingerprint, "push", commitMsg, count)
 
 	return &PullResult{
 		Status:         "success",
@@ -893,9 +1074,17 @@ func (g *GitService) Push(ctx context.Context, fingerprint, token string) (*Pull
 	}, nil
 }
 
-// Pull clones remote and imports to local DB (one-way sync)
-func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*PullResult, error) {
+// Pull clones remote and imports to local DB (one-way sync).
+//
+// Without force it refuses to replace local entries that changed since the
+// last sync; otherwise the repository replaces the local entry set.
+func (g *GitService) Pull(ctx context.Context, fingerprint, token string, force bool) (result *PullResult, err error) {
 	defer g.lockRepo(fingerprint)()
+	defer func() {
+		if err != nil {
+			g.logSyncFailure(fingerprint, "pull", token, err)
+		}
+	}()
 
 	slog.Info("[PULL] Starting git pull", "fingerprint", fingerprint)
 	config, auth, repoDir, err := g.prepareSync(ctx, fingerprint, token)
@@ -908,15 +1097,51 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	}()
 
+	localEntries, err := g.localSyncEntries(ctx, fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("list entries: %w", err)
+	}
+	localHash := hashSyncEntries(localEntries)
+
+	var repo *git.Repository
 	err = runWithRepoLimit(ctx, repoDir, maxRepoBytes(), func(ctx context.Context) error {
-		_, err := git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth))
-		return err
+		var e error
+		repo, e = git.PlainCloneContext(ctx, repoDir, false, shallowCloneOptions(config.RepoUrl, auth, config.Branch))
+		return e
 	})
 	if errors.Is(err, errRepoTooLarge) {
 		return nil, err
 	}
 	if err != nil {
 		return nil, fmt.Errorf("git clone: %w", err)
+	}
+
+	staged, err := collectRepoEntries(repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("read remote entries: %w", err)
+	}
+	remoteHash := hashSyncEntries(staged)
+	remoteTip := ""
+	if head, headErr := repo.Head(); headErr == nil {
+		remoteTip = head.Hash().String()
+	}
+
+	if localHash == remoteHash {
+		g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash)
+		msg := "already up to date"
+		g.logSyncSuccess(ctx, fingerprint, "pull", msg, 0)
+		return &PullResult{Status: "success", Operation: "pull", EntriesChanged: 0, Message: msg}, nil
+	}
+
+	if !force {
+		localUnsynced := (config.LastSyncedEntriesHash == "" && len(localEntries) > 0) ||
+			(config.LastSyncedEntriesHash != "" && localHash != config.LastSyncedEntriesHash)
+		if localUnsynced {
+			return nil, &SyncConflictError{
+				Reason:  "local_changed",
+				Message: "local entries changed since your last sync; pull would discard them. Push first or force pull",
+			}
+		}
 	}
 
 	if gpgIDData, err := readRegularFile(filepath.Join(repoDir, ".gpg-id"), 4096); err == nil {
@@ -931,22 +1156,14 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*Pull
 		}
 	}
 
-	count, err := g.syncDatabase(ctx, fingerprint, repoDir)
+	count, err := g.syncDatabase(ctx, fingerprint, staged)
 	if err != nil {
 		return nil, fmt.Errorf("sync database: %w", err)
 	}
 
-	entriesChanged := int64(count)
+	g.updateSyncState(ctx, fingerprint, remoteTip, remoteHash)
 	msg := fmt.Sprintf("synced %d entries from remote", count)
-	if err := g.q.LogGitSync(ctx, dbgen.LogGitSyncParams{
-		Fingerprint:    fingerprint,
-		Operation:      "pull",
-		Status:         "success",
-		Message:        &msg,
-		EntriesChanged: &entriesChanged,
-	}); err != nil {
-		slog.Warn("log git sync failed", "error", err)
-	}
+	g.logSyncSuccess(ctx, fingerprint, "pull", msg, count)
 
 	return &PullResult{
 		Status:         "success",
@@ -956,19 +1173,11 @@ func (g *GitService) Pull(ctx context.Context, fingerprint, token string) (*Pull
 	}, nil
 }
 
-// syncDatabase imports the repository into the DB inside a single transaction.
-// The repository is fully read and validated first; if anything fails (or the
-// remote is unexpectedly empty), the existing local entries are left intact.
-func (g *GitService) syncDatabase(ctx context.Context, fingerprint, repoDir string) (int, error) {
-	if _, err := os.Stat(repoDir); os.IsNotExist(err) {
-		return 0, nil
-	}
-
-	type repoEntry struct {
-		path    string
-		content []byte
-	}
-	var staged []repoEntry
+// collectRepoEntries reads and validates every .gpg file in a checked-out
+// repository. Non-regular files (symlinks, devices) are ignored so a hostile
+// repository cannot make the server read local files.
+func collectRepoEntries(repoDir string) ([]syncEntry, error) {
+	var staged []syncEntry
 	var totalBytes int64
 
 	err := filepath.Walk(repoDir, func(path string, info os.FileInfo, walkErr error) error {
@@ -985,11 +1194,11 @@ func (g *GitService) syncDatabase(ctx context.Context, fingerprint, repoDir stri
 		// could otherwise ship "x.gpg -> /etc/shadow" (or the SQLite DB) and
 		// have the server copy arbitrary local files into the user's entries.
 		if !info.Mode().IsRegular() {
-			slog.Warn("[PULL] Skipping non-regular file", "fingerprint", fingerprint, "path", path)
+			slog.Warn("[GIT] Skipping non-regular file", "path", path)
 			return nil
 		}
 		if info.Size() > maxEntrySize {
-			slog.Warn("[PULL] Skipping oversized entry", "fingerprint", fingerprint, "path", path, "size", info.Size())
+			slog.Warn("[GIT] Skipping oversized entry", "path", path, "size", info.Size())
 			return nil
 		}
 		if !strings.HasSuffix(path, ".gpg") {
@@ -1003,7 +1212,7 @@ func (g *GitService) syncDatabase(ctx context.Context, fingerprint, repoDir stri
 		entryPath = filepath.ToSlash(entryPath)
 		cleanPath, err := validateEntryPath(entryPath)
 		if err != nil {
-			slog.Warn("[PULL] Skipping entry with invalid path", "fingerprint", fingerprint, "path", entryPath, "error", err)
+			slog.Warn("[GIT] Skipping entry with invalid path", "path", entryPath, "error", err)
 			return nil
 		}
 		if len(staged) >= maxImportEntries {
@@ -1017,13 +1226,19 @@ func (g *GitService) syncDatabase(ctx context.Context, fingerprint, repoDir stri
 		if totalBytes > maxImportTotalBytes {
 			return fmt.Errorf("repository exceeds the maximum import size")
 		}
-		staged = append(staged, repoEntry{path: cleanPath, content: content})
+		staged = append(staged, syncEntry{path: cleanPath, content: content})
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	return staged, nil
+}
 
+// syncDatabase imports the repository entries into the DB inside a single
+// transaction. Existing local entries are replaced only if every validation
+// passed; an unexpectedly empty repository never deletes local data.
+func (g *GitService) syncDatabase(ctx context.Context, fingerprint string, staged []syncEntry) (int, error) {
 	tx, err := g.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin transaction: %w", err)
