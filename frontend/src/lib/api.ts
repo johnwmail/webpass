@@ -19,6 +19,52 @@ function gitSyncError(data: { error?: string; code?: string; reason?: string }, 
   return err;
 }
 
+export type GitMergeChoice = 'local' | 'remote';
+
+export interface GitMergeSide {
+  size: number;
+  updated_at?: string;
+  content: string; // base64 ciphertext; decrypted only on demand by the client
+}
+
+export interface GitMergeConflict {
+  path: string;
+  reason: string;
+  local?: GitMergeSide;
+  remote?: GitMergeSide;
+}
+
+export type GitMergeResult =
+  | {
+      status: 'success';
+      operation: 'merge';
+      entries_changed: number;
+      auto_merged: number;
+      conflicts_resolved: number;
+      message: string;
+    }
+  | {
+      status: 'conflicts';
+      code: 'merge_conflict';
+      error: string;
+      auto_merged: number;
+      remote_commit: string;
+      conflicts: GitMergeConflict[];
+    }
+  | {
+      status: 'host_key_unknown';
+      host: string;
+      port?: number;
+      fingerprint: string;
+    }
+  | {
+      status: 'host_key_changed';
+      host: string;
+      port?: number;
+      old_fingerprint: string;
+      new_fingerprint: string;
+    };
+
 export class ApiClient {
   baseUrl: string;
   token: string | null = null; // Kept for backward compatibility, not used for auth
@@ -953,6 +999,36 @@ export class ApiClient {
     }
     if (!res.ok) {
       throw gitSyncError(data, `Git pull failed (${res.status})`);
+    }
+    return data;
+  }
+
+  /** POST /api/:fp/git/merge — three-way merge; 409 conflicts are returned as data */
+  async gitMerge(
+    token: string,
+    resolutions?: Record<string, GitMergeChoice>
+  ): Promise<GitMergeResult> {
+    const res = await this.guardedFetch(
+      this.url(`/api/${this.fingerprint}/git/merge`),
+      {
+        method: 'POST',
+        headers: this.headers(),
+        credentials: 'include',
+        body: JSON.stringify({
+          token: token || '',
+          ...(resolutions ? { resolutions } : {}),
+        }),
+      }
+    );
+    const data = await res.json().catch(() => ({ error: 'Request failed' }));
+    if (data.status === 'host_key_unknown' || data.status === 'host_key_changed') {
+      return data;
+    }
+    if (res.status === 409 && data.status === 'conflicts') {
+      return data;
+    }
+    if (!res.ok) {
+      throw gitSyncError(data, `Git merge failed (${res.status})`);
     }
     return data;
   }
