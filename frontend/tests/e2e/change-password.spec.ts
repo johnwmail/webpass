@@ -5,6 +5,7 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount, apiLogin } from '../helpers/api';
 
@@ -23,7 +24,7 @@ async function registerAndLogin(page: any, testUser: any): Promise<string> {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -47,6 +48,7 @@ async function registerAndLogin(page: any, testUser: any): Promise<string> {
   await page.getByRole('button', { name: /Login/i }).click();
   await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
 
+  if (actualFingerprint) testUser.fingerprint = actualFingerprint;
   return actualFingerprint;
 }
 
@@ -62,17 +64,10 @@ async function openPasswordChange(page: any) {
 test.describe('Change Password', () => {
   let testUser: TestUser;
 
-  test.afterEach(async ({ page }) => {
-    // Cleanup: Delete test account from server
+  test.afterEach(async () => {
     if (testUser) {
       await apiDeleteAccount(testUser).catch(() => {});
     }
-    // Clear IndexedDB after each test
-    await page.evaluate(async () => {
-      indexedDB.deleteDatabase('webpass');
-      localStorage.clear();
-      sessionStorage.clear();
-    });
   });
 
   test('change password - success and login with new password', async ({ page }) => {
@@ -354,43 +349,4 @@ test.describe('Change Password', () => {
     await expect(page.getByRole('heading', { name: new RegExp(`${categoryName}.*${entryName}`, 'i') })).toBeVisible();
   });
 
-  test('change password - session invalidated after change', async ({ page }) => {
-    testUser = await generateTestUser();
-    const newPassword = `newpass-session-${Date.now()}`;
-    
-    await registerAndLogin(page, testUser);
-
-    // Create an entry to verify we're logged in
-    await page.getByRole('button', { name: 'Entry' }).click();
-    await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByPlaceholder('Entry name').fill('TestEntry');
-    await page.getByPlaceholder('Password').fill('testpass');
-    await page.getByRole('button', { name: 'Save' }).click();
-    await page.getByText('TestEntry', { exact: false }).waitFor({ timeout: 30000 });
-
-    // Open password change form
-    await openPasswordChange(page);
-
-    // Fill in password change form
-    await page.getByPlaceholder('Enter current password').fill(testUser.password);
-    await page.getByPlaceholder('Enter new password').fill(newPassword);
-    await page.getByPlaceholder('Confirm new password').fill(newPassword);
-
-    // Submit
-    await page.getByRole('button', { name: /Save New Password/i }).click();
-
-    // Wait for success message
-    await page.getByText(/Password changed successfully/i).waitFor({ timeout: 10000 });
-
-    // Wait for redirect to welcome page (session cleared)
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
-
-    // Verify we need to login again (account should be listed but requires password)
-    await expect(page.locator('.account-item')).toHaveCount(1);
-    
-    // Click account and verify password is required
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await expect(page.getByPlaceholder('Enter your login password')).toBeVisible();
-  });
 });

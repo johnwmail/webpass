@@ -485,7 +485,7 @@ cd frontend && npm test
 
 ### E2E Tests (Playwright)
 
-88 browser-based integration tests across 5 phases:
+Browser-based integration tests across 4 phases:
 
 ```bash
 # Run comprehensive test suite
@@ -505,11 +505,14 @@ npx playwright show-report
 ```
 
 **Test Coverage:**
-- Phase 1: Rate limit tests (3 tests)
-- Phase 2: All other tests in Protected mode (69 tests)
-- Phase 3: Registration tests in Open mode (6 tests)
-- Phase 4: Registration tests in Protected mode (8 tests)
-- Phase 5: Registration tests in Disabled mode (2 tests)
+- Phase 1: All non-registration tests in Protected mode
+- Phase 2: Registration tests in Open mode
+- Phase 3: Registration tests in Protected mode
+- Phase 4: Registration tests in Disabled mode
+
+Rate-limit and core crypto/merge logic are covered by Go/unit tests
+(`go test ./...`, `cd frontend && npm test`); the Playwright suite focuses on
+user-visible browser flows.
 
 ### Test builds vs production builds
 
@@ -522,19 +525,24 @@ bundle. When running `npx playwright test` by hand, build first with
 
 ### Git Sync Test Configuration
 
-`./playwright-e2e-test.sh` creates a temporary local bare repository
-(`file:///tmp/webpass-git-sync-test.git`) automatically, so git-sync tests run
-without an external server or PAT. CI uses the same approach.
+Each Git E2E test (sync, one-way overwrite and merge) creates its own
+temporary bare repository under the OS temp directory and configures the app
+with its `file://` URL. No external Git server or PAT is needed, and tests are
+isolated from each other.
 
-To run against a real remote instead, override the defaults:
+These tests require `git` on the host and `GIT_ALLOW_LOCAL_REPOS=true` for the
+server. `./frontend/playwright-e2e-test.sh` and the *Integration Tests*
+workflow set this automatically; when running `npx playwright test` by hand,
+export it first:
 
 ```bash
-export WEBPASS_REPO_URL="https://gitea.example.com/user/password-store.git"
-export WEBPASS_REPO_PAT="your-personal-access-token"
+cd frontend
+VITE_E2E=true npm run build
+GIT_ALLOW_LOCAL_REPOS=true npx playwright test
 ```
 
-If the configured remote is unreachable or returns 5xx, git-sync tests are
-skipped rather than failing the whole suite.
+If `GIT_ALLOW_LOCAL_REPOS` is not `true` or `git` is unavailable, the Git sync
+tests skip rather than fail.
 
 ## 📡 API Endpoints
 

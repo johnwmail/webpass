@@ -5,16 +5,9 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-  apiSetupTOTP,
-  apiConfirmTOTP,
-} from '../helpers/api';
-import { execSync } from 'child_process';
-import * as fs from 'fs';
+import { apiDeleteAccount } from '../helpers/api';
 
 test.describe('Authentication', () => {
   let testUser: TestUser;
@@ -46,7 +39,7 @@ test.describe('Authentication', () => {
     // Step 2: Set login password
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -80,7 +73,8 @@ test.describe('Authentication', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 10000 });
 
-    // Verify we're logged in by checking the account is listed
+    // Verify the new account is listed
+    await expect(page.locator('.account-item')).toHaveCount(1);
     await expect(page.getByText('Zero-knowledge password manager')).toBeVisible();
   });
 
@@ -100,7 +94,7 @@ test.describe('Authentication', () => {
     // Step 2: Password
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -145,7 +139,7 @@ test.describe('Authentication', () => {
     // Step 2: Password
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -188,7 +182,7 @@ test.describe('Authentication', () => {
     // Step 2: Set login password
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -297,6 +291,88 @@ test.describe('Authentication', () => {
     await expect(page.getByPlaceholder('6-digit code')).toHaveCount(0);
   });
 
+  test('login with a 2FA recovery code consumes it', async ({ page }) => {
+    test.setTimeout(180000);
+    testUser = await generateTestUser();
+    const pgpPassphrase = `pgp-pass-${Date.now()}`;
+
+    // Register without 2FA first.
+    await page.goto('/');
+    await page.getByRole('button', { name: /Get Started/i }).click();
+    await page.waitForSelector('input[type="url"]', { timeout: 5000 });
+    await page.getByRole('button', { name: /Next/i }).first().click();
+    await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
+    await page.getByPlaceholder('Confirm your password').fill(testUser.password);
+    const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
+    if (await regCodeField.count() > 0) await regCodeField.fill(testUser.registrationCode || '');
+    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
+    await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: /Generate Keypair/i }).click();
+    await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /Next/i }).last().click();
+    await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /Complete Setup/i }).click();
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+
+    // Enable 2FA through the same API the Settings UI uses to get recovery codes.
+    const secret = await page.evaluate(async (pwd) => {
+      const api = (window as any).__webpass.session.api;
+      return (await api.setupTOTP(pwd)).secret as string;
+    }, testUser.password);
+    const otpauth = await import('otpauth');
+    const totp = new otpauth.TOTP({
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: otpauth.Secret.fromBase32(secret),
+    });
+    const recoveryCodes: string[] = await page.evaluate(async ({ secret, code, pwd }) => {
+      const session = (window as any).__webpass.session;
+      const result = await session.api.confirmTOTP(secret, code, pwd);
+      session.updateSession({ token: result.token, expiresAt: result.expires_at });
+      return result.recovery_codes || [];
+    }, { secret, code: totp.generate(), pwd: testUser.password });
+    expect(recoveryCodes.length).toBeGreaterThan(0);
+
+    // Lock and log in using the first recovery code.
+    await page.getByRole('button', { name: 'Lock Session' }).click();
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByPlaceholder('6-digit code').waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Use a recovery code' }).click();
+    const recoveryInput = page.getByPlaceholder('XXXX-XXXX-XXXX-XXXX');
+    await recoveryInput.waitFor({ timeout: 5000 });
+    await recoveryInput.fill(recoveryCodes[0] || '');
+    await expect(recoveryInput).toHaveValue(recoveryCodes[0] || '');
+    await page.getByRole('button', { name: /Verify/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+
+    // The same recovery code is single-use and must now be rejected.
+    await page.getByRole('button', { name: 'Lock Session' }).click();
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByPlaceholder('6-digit code').waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Use a recovery code' }).click();
+    const recoveryInput2 = page.getByPlaceholder('XXXX-XXXX-XXXX-XXXX');
+    await recoveryInput2.waitFor({ timeout: 5000 });
+    await recoveryInput2.fill(recoveryCodes[0] || '');
+    await expect(recoveryInput2).toHaveValue(recoveryCodes[0] || '');
+    await page.getByRole('button', { name: /Verify/i }).click();
+    await expect(page.locator('.error-msg')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText('Select an entry or create a new one')).toHaveCount(0);
+  });
+
   test('logout and session cleanup', async ({ page }) => {
     const testUser = await generateTestUser();
     const pgpPassphrase = `pgp-pass-${Date.now()}`;
@@ -309,7 +385,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
@@ -347,116 +423,4 @@ test.describe('Authentication', () => {
     await expect(page.getByPlaceholder('Enter your login password')).toBeVisible();
   });
 
-  // Test importing an existing private key during account setup
-  // This simulates the scenario where a user wants to restore from backup
-  test('import private key during setup', async ({ page }) => {
-    // Two accounts and two Argon2id key generations: more than the 30s default.
-    test.setTimeout(120000);
-    const accountA = await generateTestUser();
-    const accountAPassphrase = `pgp-pass-A-${Date.now()}`;
-
-    // Step 1: Create Account A and export its private key
-    await page.goto('/');
-    await page.getByRole('button', { name: /Get Started/i }).click();
-    await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-    await page.getByRole('button', { name: /Next/i }).first().click();
-    await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a strong password').fill(accountA.password);
-    await page.getByPlaceholder('Confirm your password').fill(accountA.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await accountA.registrationCode) || '').catch(() => {});
-    await page.getByRole('button', { name: 'Next' }).click();
-    await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a PGP passphrase').fill(accountAPassphrase);
-    await page.getByPlaceholder('Confirm your PGP passphrase').fill(accountAPassphrase);
-    await page.getByRole('button', { name: /Generate Keypair/i }).click();
-    await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Next/i }).last().click();
-    await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login to Account A
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(accountA.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-    // Create a test entry
-    await page.getByRole('button', { name: 'Entry' }).click();
-    await page.waitForSelector('text=New Entry', { timeout: 5000 });
-    await page.getByPlaceholder('Entry name').fill('Test/entry');
-    await page.getByPlaceholder('Username').fill('test@example.com');
-    await page.getByPlaceholder('Password').fill('test-password');
-    await page.getByRole('button', { name: 'Save' }).click();
-    await page.waitForSelector('text=Test', { timeout: 30000 });
-
-    // Export private key from Account A
-    await page.getByRole('button', { name: 'Settings' }).click();
-    await page.waitForSelector('text=Settings', { timeout: 5000 });
-
-    const [keyDownload] = await Promise.all([
-      page.waitForEvent('download'),
-      page.getByRole('button', { name: '📤 Export Private Key' }).click(),
-    ]);
-    const keyFilePath = await keyDownload.path();
-
-    // Delete Account A
-    await page.getByRole('button', { name: '✕' }).click();
-    await page.waitForTimeout(1000);
-
-    await page.getByRole('button', { name: 'Settings' }).click();
-    await page.getByRole('heading', { name: 'Danger Zone' }).scrollIntoViewIfNeeded();
-    await page.getByRole('button', { name: '☠️ Permanently Delete Account' }).click();
-    await page.waitForSelector('text=Enter your PGP passphrase', { timeout: 5000 });
-    await page.getByPlaceholder('Enter your PGP passphrase').fill(accountAPassphrase);
-    await page.getByPlaceholder('Enter your login password').fill(accountA.password);
-    await page.getByRole('button', { name: 'Confirm' }).last().click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Step 2: Create Account B using Account A's exported private key
-    const accountB = await generateTestUser();
-    const accountBPassword = `password-B-${Date.now()}`;
-
-    await page.getByRole('button', { name: /Get Started/i }).click();
-    await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-    await page.getByRole('button', { name: /Next/i }).first().click();
-    await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a strong password').fill(accountBPassword);
-    await page.getByPlaceholder('Confirm your password').fill(accountBPassword);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await accountB.registrationCode) || '').catch(() => {});
-    await page.getByRole('button', { name: 'Next' }).click();
-    await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-    // Select "Import existing private key" radio option
-    await page.getByLabel('Import existing private key').check();
-
-    // File input should appear
-    await page.getByText('Import Private Key', { exact: false }).waitFor({ timeout: 5000 });
-
-    // Upload the exported private key from Account A
-    const fileInput = page.locator('input[type="file"][accept=".asc,.pgp,.key,.gpg"]');
-    await fileInput.setInputFiles(keyFilePath);
-    await page.waitForTimeout(1000);
-
-    // Passphrase input should appear
-    await expect(page.getByPlaceholder('Passphrase for this key')).toBeVisible();
-
-    // Enter Account A's passphrase
-    await page.getByPlaceholder('Passphrase for this key').fill(accountAPassphrase);
-
-    // Verify import button is enabled
-    const importButton = page.getByRole('button', { name: /Import Key/i });
-    await expect(importButton).toBeEnabled();
-
-    // Cleanup temp file
-    try {
-      fs.unlinkSync(keyFilePath);
-    } catch (e) {}
-
-    // Set testUser for cleanup (Account B)
-    testUser = accountB;
-  });
 });

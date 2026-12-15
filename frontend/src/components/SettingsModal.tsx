@@ -161,19 +161,21 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     loadAccountLabel();
   }, [fp]);
 
+  const refreshGitStatus = async () => {
+    if (!session.api) return;
+    try {
+      const status = await session.api.getGitStatus();
+      setGitConfigured(
+        !!(status.configured && (status.has_encrypted_pat || status.has_encrypted_ssh_key))
+      );
+    } catch {
+      // Ignore errors - git not configured
+    }
+  };
+
   // Fetch git sync status
   useEffect(() => {
-    const fetchGitStatus = async () => {
-      if (session.api) {
-        try {
-          const status = await session.api.getGitStatus();
-          setGitConfigured(!!(status.configured && status.has_encrypted_pat));
-        } catch (err) {
-          // Ignore errors - git not configured
-        }
-      }
-    };
-    fetchGitStatus();
+    void refreshGitStatus();
   }, []);
 
   // Fetch 2FA status so Settings reflects an account that enabled it earlier
@@ -1078,6 +1080,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   class="btn btn-sm"
                   onClick={handleGitPush}
                   disabled={patLoading}
+                  data-testid="settings-git-push-btn"
                 >
                   {patLoading ? <><span class="spinner" /> Pushing...</> : '⬆️ Push'}
                 </button>
@@ -1085,6 +1088,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   class="btn btn-sm"
                   onClick={handleGitPull}
                   disabled={patLoading}
+                  data-testid="settings-git-pull-btn"
                 >
                   {patLoading ? <><span class="spinner" /> Pulling...</> : '⬇️ Pull'}
                 </button>
@@ -1667,6 +1671,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       {/* Git Sync Modal */}
       {showGitSync && <GitSync
         initialAction={gitInitialAction}
+        onConfigChange={() => { void refreshGitStatus(); }}
         onClose={() => {
           setShowGitSync(false);
           setGitInitialAction(null);

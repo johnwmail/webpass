@@ -5,11 +5,9 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiDeleteAccount,
-} from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
 /**
  * Helper function to register and login via UI
@@ -26,7 +24,7 @@ async function registerAndLogin(page: any) {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -54,13 +52,7 @@ async function registerAndLogin(page: any) {
 async function logout(page: any) {
   await page.getByRole('button', { name: /Settings/i }).click();
   await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-  await page.waitForTimeout(1000);
-  
-  // Click logout button
   await page.getByRole('button', { name: /Logout/i }).click();
-  await page.waitForTimeout(2000);
-  
-  // Wait for login screen (use heading to avoid ambiguity)
   await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 }
 
@@ -69,36 +61,22 @@ async function logout(page: any) {
  */
 async function createEntry(page: any, folder: string, name: string, password: string) {
   await page.getByRole('button', { name: /Entry/i }).first().click();
-  await page.waitForTimeout(1000);
+  await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
   await page.getByPlaceholder('e.g. Email (optional)').fill(folder);
   await page.getByPlaceholder('Entry name').fill(name);
   await page.getByPlaceholder('Password').fill(password);
   await page.getByRole('button', { name: /Save/i }).click();
-  // Wait for folder to appear in tree (PGP encryption takes time)
   await page.getByText(folder, { exact: false }).waitFor({ timeout: 30000 });
-  // Additional wait for encryption to complete
-  await page.waitForTimeout(3000);
+  await expect(page.getByRole('button', { name: /Entry/i }).first()).toBeVisible({ timeout: 10000 });
 }
 
-/**
- * Check if an entry exists in the sidebar
- */
-async function entryExists(page: any, folderName: string, entryName: string): Promise<boolean> {
-  // First check if folder is visible
-  const folderVisible = await page.getByText(folderName, { exact: false }).first().isVisible().catch(() => false);
-  if (!folderVisible) return false;
-  
-  // Click folder to expand (it might already be expanded)
-  try {
-    await page.getByText(folderName, { exact: false }).first().click();
-    await page.waitForTimeout(500);
-  } catch (e) {
-    // Folder might already be expanded, continue
-  }
-  
-  // Check if entry is visible (use contains instead of exact match)
-  const exists = await page.getByText(entryName).first().isVisible().catch(() => false);
-  return exists;
+async function entryPaths(page: any): Promise<string[]> {
+  return await page.evaluate(async () => {
+    const api = (window as any).__webpass?.session?.api;
+    if (!api) throw new Error('No API client in session');
+    const entries: Array<{ path: string }> = await api.listEntries();
+    return entries.map((e) => e.path);
+  });
 }
 
 /**
@@ -116,56 +94,19 @@ async function closeModal(page: any) {
  * Delete entry via right-click context menu
  */
 async function deleteViaRightClick(page: any, folderName: string, entryName: string) {
-  // Click folder to expand
-  await page.getByText(folderName, { exact: false }).first().click();
-  await page.waitForTimeout(500);
-  
-  // Right-click on the entry
-  await page.getByText(entryName).first().click({ button: 'right' });
-  await page.waitForTimeout(500);
-  
-  // Click delete in context menu
-  await page.getByRole('button', { name: /Delete/i }).first().click();
-  await page.waitForTimeout(1000);
-  
-  // Click delete again to confirm (button text doesn't change, just becomes red)
-  await page.getByRole('button', { name: /Delete/i }).last().click();
-  await page.waitForTimeout(2000);
-}
-
-/**
- * Delete entry via entry detail view (click entry → delete button)
- */
-async function deleteViaDetail(page: any, folderName: string, entryName: string, pgpPassphrase: string) {
-  // Click folder to expand
-  const folder = page.getByText(folderName).first();
+  const folder = page.getByText(folderName, { exact: false }).first();
   await folder.click();
-  await page.waitForTimeout(1000);
-  
-  // Click on the entry NAME (not the folder) to open detail view
-  const entry = page.getByText(entryName).filter({ hasNot: page.getByRole('heading') }).first();
-  await entry.click();
-  await page.waitForTimeout(3000);
-  
-  // Wait for entry detail view to appear (look for Edit button which is always visible)
-  await page.getByRole('button', { name: /Edit/i }).first().waitFor({ state: 'visible', timeout: 10000 });
-  await page.waitForTimeout(1000);
-  
-  // Enter PGP passphrase to decrypt (if prompt appears)
-  const passphrasePrompt = page.getByText('🔐 Enter PGP Passphrase', { exact: false });
-  if (await passphrasePrompt.isVisible().catch(() => false)) {
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    await page.waitForTimeout(3000);
-  }
-  
-  // Click delete button
-  await page.getByRole('button', { name: /Delete/i }).first().click();
-  await page.waitForTimeout(1000);
-  
-  // Click delete again to confirm
-  await page.getByRole('button', { name: /Delete/i }).last().click();
-  await page.waitForTimeout(2000);
+  const entry = page.getByText(entryName, { exact: true }).first();
+  await entry.waitFor({ timeout: 5000 });
+  await entry.click({ button: 'right' });
+  const menuDelete = page.locator('.context-menu').getByRole('button', { name: /Delete/i });
+  await menuDelete.waitFor({ timeout: 5000 });
+  await menuDelete.click();
+  const confirmDialog = page.locator('.modal').filter({ hasText: 'Delete Entry' });
+  const confirm = confirmDialog.getByRole('button', { name: /Delete/i }).last();
+  await confirm.waitFor({ timeout: 5000 });
+  await confirm.click();
+  await expect(page.getByText(entryName, { exact: true })).toHaveCount(0, { timeout: 10000 });
 }
 
 test.describe('UI Delete - After Logout/Login', () => {
@@ -188,39 +129,26 @@ test.describe('UI Delete - After Logout/Login', () => {
 
     // Step 2: Create two entries in separate folders
     await createEntry(page, 'FolderOne', 'Entry One', 'Password123!');
-    await page.waitForTimeout(2000);
     await createEntry(page, 'FolderTwo', 'Entry Two', 'Password456!');
-    await page.waitForTimeout(2000);
 
-    // Verify both entries exist
-    const entryOneExists = await entryExists(page, 'FolderOne', 'Entry One');
-    expect(entryOneExists).toBeTruthy();
-    const entryTwoExists = await entryExists(page, 'FolderTwo', 'Entry Two');
-    expect(entryTwoExists).toBeTruthy();
+    const pathsBefore = await entryPaths(page);
+    expect(pathsBefore).toContain('FolderOne/Entry One');
+    expect(pathsBefore).toContain('FolderTwo/Entry Two');
 
-    // Step 3: Logout
+    // Step 3 + 4: Logout and re-login
     await logout(page);
-
-    // Step 4: Re-login
     await page.locator('.account-item').first().click({ timeout: 5000 });
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-    await page.waitForTimeout(2000);
 
-    // Step 5: Delete Entry One via right-click
+    // Step 5: Delete Entry One via right-click context menu.
     await deleteViaRightClick(page, 'FolderOne', 'Entry One');
 
-    // Step 6: Verify Entry One is GONE, Entry Two still EXISTS
-    const entryOneAfterDelete = await entryExists(page, 'FolderOne', 'Entry One');
-    expect(entryOneAfterDelete).toBeFalsy();
-
-    const entryTwoAfterDelete = await entryExists(page, 'FolderTwo', 'Entry Two');
-    expect(entryTwoAfterDelete).toBeTruthy();
-
-    // Verify no errors
-    const errorMsg = page.locator('.error-msg');
-    const errorVisible = await errorMsg.isVisible().catch(() => false);
-    expect(errorVisible).toBeFalsy();
+    // Step 6: Entry One is gone and Entry Two still exists (server state).
+    await expect.poll(async () => (await entryPaths(page)).includes('FolderOne/Entry One')).toBe(false);
+    const pathsAfter = await entryPaths(page);
+    expect(pathsAfter).toContain('FolderTwo/Entry Two');
+    await expect(page.locator('.error-msg')).toHaveCount(0);
   });
 });

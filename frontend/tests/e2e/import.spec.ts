@@ -5,6 +5,7 @@
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount } from '../helpers/api';
 import * as fs from 'fs';
@@ -44,7 +45,7 @@ test.describe('Import Entries', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(accountA.password);
     await page.getByPlaceholder('Confirm your password').fill(accountA.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await accountA.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, accountA.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -132,7 +133,7 @@ test.describe('Import Entries', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(accountB.password);
     await page.getByPlaceholder('Confirm your password').fill(accountB.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await accountA.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, accountB.registrationCode);
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -177,42 +178,31 @@ test.describe('Import Entries', () => {
     const importButton = importDialog.getByRole('button', { name: '📥 Import' });
     await importButton.click();
 
-    // Wait for progress indicator to appear (shows "Extracting archive...")
-    // Use a more flexible selector that matches any progress message
-    const progressContainer = page.locator('[style*="background: var(--bg-tertiary)"]').first();
-    await progressContainer.waitFor({ state: 'visible', timeout: 10000 });
+    // Wait for import to complete: the Import dialog closes and entries appear
+    // in the sidebar.
+    await expect(page.locator('.modal:has-text("Import Password Store")')).toHaveCount(0, { timeout: 90000 });
+    await expect(page.locator('.tree-item').filter({ hasText: 'Test' })).toBeVisible({ timeout: 30000 });
 
-    // Wait for import to complete
-    // On success: ImportDialog closes automatically and entries appear in sidebar
-    // We should see the "Test" entry appear in the sidebar (which means import succeeded)
-    
-    // Wait for the imported entries to appear in the sidebar
-    // This is the most reliable indicator that import succeeded
-    await page.waitForSelector('text=Test', { timeout: 90000 });
-    
-    // Also verify success message appears (appears briefly in SettingsModal)
-    const successVisible = await page.getByText(/Imported.*2.*entries/i).isVisible().catch(() => false);
-    if (!successVisible) {
-      // Success message may have already disappeared (5s timeout), which is fine
-      // Just verify no error message is shown
-      const errorMsg = await page.locator('.modal:has-text("Import Password Store") .error-msg').isVisible().catch(() => false);
-      if (errorMsg) {
-        const errorText = await page.locator('.modal:has-text("Import Password Store") .error-msg').textContent();
-        throw new Error(`Import failed with error: ${errorText}`);
-      }
+    // The Settings modal may still be open behind the import dialog.
+    const settingsHeader = page.locator('.modal-header').filter({ hasText: 'Settings' });
+    if (await settingsHeader.isVisible().catch(() => false)) {
+      await settingsHeader.getByRole('button').first().click();
+      await expect(page.locator('.modal-overlay')).toHaveCount(0);
     }
 
-    // The import dialog closes automatically, but Settings modal may still be open
-    // Close Settings modal if it's still open
-    const settingsCloseButton = page.getByRole('button', { name: '✕' }).first();
-    if (await settingsCloseButton.isVisible().catch(() => false)) {
-      await settingsCloseButton.click();
-      await page.waitForTimeout(500);
-    }
+    // Both entries were imported and are listed under the Test folder.
+    await page.getByText('Test', { exact: true }).first().click();
+    await expect(page.getByText('gmail', { exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText('github', { exact: true })).toBeVisible({ timeout: 5000 });
 
-    // Verify entries were imported into Account B
-    await page.waitForSelector('text=Test', { timeout: 10000 });
-    await expect(page.locator('.tree-item').filter({ hasText: 'Test' })).toBeVisible();
+    // Imported entries were re-encrypted to Account B's key; decrypt one.
+    await page.getByText('gmail', { exact: true }).click();
+    await page.getByRole('button', { name: 'Decrypt', exact: true }).click();
+    await page.getByPlaceholder('Enter your PGP passphrase').fill(accountBPassphrase);
+    await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+    await expect(page.locator('.password-display').first()).toBeVisible({ timeout: 15000 });
+    await page.getByTestId('password-toggle-btn').click();
+    await expect(page.locator('.password-display').first()).toContainText('gmail-password-123');
 
     // Cleanup downloaded files
     try {

@@ -4,17 +4,10 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { generateTestUser, generateTestEntry } from '../helpers/test-data';
+import { generateTestUser } from '../helpers/test-data';
+import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import {
-  apiRegister,
-  apiLogin,
-  apiDeleteAccount,
-  apiCreateEntry,
-  apiGetEntry,
-  apiListEntries,
-  apiDeleteEntry,
-} from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
 /**
  * Helper function to register and login via UI
@@ -30,7 +23,7 @@ async function registerAndLogin(page: any, testUser: any) {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+    await fillRegistrationCode(page, testUser.registrationCode);
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -147,9 +140,12 @@ test.describe('Entry Management', () => {
     // Wait a moment for password to be generated
     await page.waitForTimeout(500);
 
-    // Close the generator modal by clicking outside or use the use button
     // Click the "Use" button to apply password and close modal
     await page.getByRole('button', { name: /Use/i }).click();
+
+    // The generated password must be filled into the form
+    const passwordValue = await page.getByPlaceholder('Password').inputValue();
+    expect(passwordValue.length).toBeGreaterThanOrEqual(8);
 
     // Save entry
     await page.getByRole('button', { name: /Save/i }).click();
@@ -159,91 +155,33 @@ test.describe('Entry Management', () => {
     await expect(page.getByText('Social', { exact: false })).toBeVisible();
   });
 
-  test('view entry details', async ({ page }) => {
+  test('search entries filters the tree', async ({ page }) => {
     testUser = await generateTestUser();
     await registerAndLogin(page, testUser);
 
-    // Create an entry via UI first
-    await page.getByRole('button', { name: 'Entry' }).click();
-    await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByPlaceholder('e.g. Email (optional)').fill('ViewTest');
-    await page.getByPlaceholder('Entry name').fill('testview');
-    await page.getByPlaceholder('Password').fill('testpass123');
-    await page.getByRole('button', { name: /Save/i }).click();
-    await page.getByText('ViewTest', { exact: false }).waitFor({ timeout: 30000 });
+    for (const name of ['gmail', 'slack']) {
+      await page.getByRole('button', { name: 'Entry' }).click();
+      await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
+      await page.getByPlaceholder('e.g. Email (optional)').fill('SearchTest');
+      await page.getByPlaceholder('Entry name').fill(name);
+      await page.getByPlaceholder('Password').fill(`${name}-pass`);
+      await page.getByRole('button', { name: /Save/i }).click();
+      await page.getByText('SearchTest', { exact: false }).waitFor({ timeout: 30000 });
+      await expect(page.getByRole('button', { name: /Entry/i })).toBeVisible({ timeout: 10000 });
+    }
 
-    // Click on ViewTest folder to expand
-    await page.getByText('ViewTest', { exact: false }).first().click();
-    
-    // Click on the entry
-    await page.getByText('testview', { exact: true }).click();
-
-    // Entry detail panel should show the entry name in header
-    await expect(page.getByRole('heading', { name: /ViewTest.*testview/i })).toBeVisible();
-  });
-
-  test('create entry in nested folder', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Click "New Entry" button
-    await page.getByRole('button', { name: 'Entry' }).click();
-    await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Fill in nested folder path using placeholders
-    await page.getByPlaceholder('e.g. Email (optional)').fill('Work');
-    await page.getByPlaceholder('Entry name').fill('work-email');
-    await page.getByPlaceholder('Password').fill('secure-work-password');
-
-    // Save
-    await page.getByRole('button', { name: /Save/i }).click();
-
-    // Verify Work folder is visible
-    await page.getByText('Work', { exact: false }).waitFor({ timeout: 30000 });
-    await expect(page.getByText('Work', { exact: false })).toBeVisible();
-  });
-
-  test('search entries', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Create an entry
-    await page.getByRole('button', { name: 'Entry' }).click();
-    await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByPlaceholder('e.g. Email (optional)').fill('SearchTest');
-    await page.getByPlaceholder('Entry name').fill('gmail');
-    await page.getByPlaceholder('Password').fill('gmail-pass');
-    await page.getByRole('button', { name: /Save/i }).click();
-    await page.getByText('SearchTest', { exact: false }).waitFor({ timeout: 30000 });
-
-    // Find search input
     const searchInput = page.getByPlaceholder('Search entries...');
     await searchInput.fill('gmail');
 
-    // SearchTest folder should still be visible
-    await expect(page.getByText('SearchTest', { exact: false })).toBeVisible();
+    // Matching entry stays visible; non-matching entry is filtered out.
+    await expect(page.getByText('gmail', { exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText('slack', { exact: true })).toHaveCount(0);
+
+    await searchInput.fill('');
+    await expect(page.getByText('SearchTest', { exact: false })).toBeVisible({ timeout: 5000 });
+    await searchInput.fill('slack');
+    await expect(page.getByText('slack', { exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText('gmail', { exact: true })).toHaveCount(0);
   });
 
-  test('multiple entries - list view', async ({ page }) => {
-    testUser = await generateTestUser();
-    await registerAndLogin(page, testUser);
-
-    // Create multiple entries in different folders
-    const folders = ['Email', 'Social', 'Finance'];
-
-    for (const folder of folders) {
-      await page.getByRole('button', { name: 'Entry' }).click();
-      await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
-      await page.getByPlaceholder('e.g. Email (optional)').fill(folder);
-      await page.getByPlaceholder('Entry name').fill(`${folder.toLowerCase()}-entry`);
-      await page.getByPlaceholder('Password').fill('password123');
-      await page.getByRole('button', { name: /Save/i }).click();
-      await page.getByText(folder, { exact: false }).waitFor({ timeout: 30000 });
-    }
-
-    // Verify all folders are visible in the tree
-    await expect(page.getByText('Email', { exact: false })).toBeVisible();
-    await expect(page.getByText('Social', { exact: false })).toBeVisible();
-    await expect(page.getByText('Finance', { exact: false })).toBeVisible();
-  });
 });

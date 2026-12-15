@@ -12,15 +12,35 @@ permissions:
 
 jobs:
   # =============================================================================
-  # Comprehensive Test Suite - Matches local ./playwright-e2e-test.sh
-  # Phase 1: All tests (except registration) in Protected mode
+  # Comprehensive Playwright E2E suite - matches local ./frontend/playwright-e2e-test.sh
+  # Phase 1: All tests except registration in Protected mode
   # Phase 2: Registration tests in Open mode
   # Phase 3: Registration tests in Protected mode
   # Phase 4: Registration tests in Disabled mode
+  #
+  # Git sync tests create their own temporary bare repositories (file://) and
+  # therefore need GIT_ALLOW_LOCAL_REPOS=true. No external git server is used.
   # =============================================================================
   integration-test:
     name: Playwright E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      TEST_BASE_URL: http://localhost:18080
+      JWT_SECRET: "test-secret-key-32-bytes-long!!!"
+      STATIC_DIR: frontend/dist
+      DISABLE_FRONTEND: false
+      GIT_REPO_ROOT: /tmp/git-repos
+      GIT_ALLOW_LOCAL_REPOS: true
+      REGISTRATION_ENABLED: true
+      REGISTRATION_TOTP_SECRET: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+      REGISTRATION_TOTP_PERIOD: 3600
+      REGISTRATION_TOTP_ALGO: SHA1
+      REGISTRATION_CODE_FILE: /tmp/registration_code.txt
+      # Relaxed rate limits for E2E tests to prevent false failures
+      RATE_LIMIT_ATTEMPTS: 100
+      RATE_LIMIT_WINDOW_MINUTES: 1
 
     steps:
       - name: Checkout code
@@ -35,7 +55,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: '24.15.0'
+          node-version: '24'
 
       - name: Cache node modules
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -56,147 +76,33 @@ jobs:
       - name: Build frontend (E2E flavour)
         run: cd frontend && VITE_E2E=true npm run build
 
-      # Hermetic Git remote for git-sync E2E tests. go-git supports the
-      # file:// transport, so no external Gitea/GitHub server or PAT is
-      # needed. go-git initialises new repos on the "master" branch, so make
-      # the bare repo HEAD point there.
-      - name: Create local Git test repository
-        run: |
-          rm -rf /tmp/webpass-git-sync-test.git
-          git init --bare /tmp/webpass-git-sync-test.git
-          git -C /tmp/webpass-git-sync-test.git symbolic-ref HEAD refs/heads/master
-
       - name: Install Playwright browsers
         run: cd frontend && npx playwright install --with-deps chromium
 
-      # =============================================================================
-      # Phase 0: Rate limit tests with DEFAULT limits (5 attempts / 15 min)
-      # =============================================================================
-      - name: Phase 0 - Rate Limit Tests (Default Limits)
-        run: cd frontend && npx playwright test tests/e2e/ratelimit.spec.ts
-        env:
-          TEST_BASE_URL: http://localhost:18080
-          JWT_SECRET: "test-secret-key-32-bytes-long!!!"
-          DB_PATH: /tmp/webpass-test-ratelimit.db
-          STATIC_DIR: frontend/dist
-          DISABLE_FRONTEND: false
-          GIT_REPO_ROOT: /tmp/git-repos
-          REGISTRATION_ENABLED: true
-          REGISTRATION_TOTP_SECRET: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
-          REGISTRATION_TOTP_PERIOD: 3600
-          REGISTRATION_TOTP_ALGO: SHA1
-          # Use DEFAULT rate limits for rate limit tests
-          WEBPASS_REPO_URL: file:///tmp/webpass-git-sync-test.git
-          WEBPASS_REPO_PAT: ci-dummy-token
-          # Allow the hermetic file:// remote used by git-sync E2E tests
-          GIT_ALLOW_LOCAL_REPOS: true
-
-      # =============================================================================
-      # Phase 1: All tests EXCEPT registration and rate limit in Protected mode
-      # =============================================================================
+      # Phase 1: All non-registration tests in Protected mode.
+      # Playwright starts/stops its own webServer for each phase.
       - name: Phase 1 - All Tests (Protected Mode, No Registration)
-        run: cd frontend && npx playwright test --grep-invert "Registration|Rate Limiting"
+        run: cd frontend && npx playwright test --grep-invert "Registration"
         env:
-          TEST_BASE_URL: http://localhost:18080
-          JWT_SECRET: "test-secret-key-32-bytes-long!!!"
           DB_PATH: /tmp/webpass-test-protected.db
-          STATIC_DIR: frontend/dist
-          DISABLE_FRONTEND: false
-          GIT_REPO_ROOT: /tmp/git-repos
-          REGISTRATION_ENABLED: true
-          REGISTRATION_TOTP_SECRET: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
-          REGISTRATION_TOTP_PERIOD: 3600
-          REGISTRATION_TOTP_ALGO: SHA1
-          # Relaxed rate limits for E2E tests to prevent false failures
-          RATE_LIMIT_ATTEMPTS: 100
-          RATE_LIMIT_WINDOW_MINUTES: 1
-          WEBPASS_REPO_URL: file:///tmp/webpass-git-sync-test.git
-          WEBPASS_REPO_PAT: ci-dummy-token
-          # Allow the hermetic file:// remote used by git-sync E2E tests
-          GIT_ALLOW_LOCAL_REPOS: true
 
-      # =============================================================================
-      # Phase 2: Registration tests in Open mode (server restarts with new config)
-      # =============================================================================
       - name: Phase 2 - Registration Tests (Open Mode)
-        run: |
-          # Kill server to force restart with new env vars
-          pkill -9 -f "webpass-server" 2>/dev/null || true
-          pkill -9 -f "srv/main.go" 2>/dev/null || true
-          sleep 3
-          cd frontend && npx playwright test tests/e2e/registration-open.spec.ts
+        run: cd frontend && npx playwright test tests/e2e/registration-open.spec.ts
         env:
-          TEST_BASE_URL: http://localhost:18080
-          JWT_SECRET: "test-secret-key-32-bytes-long!!!"
           DB_PATH: /tmp/webpass-test-open.db
-          STATIC_DIR: frontend/dist
-          DISABLE_FRONTEND: false
-          GIT_REPO_ROOT: /tmp/git-repos
-          REGISTRATION_ENABLED: true
           REGISTRATION_TOTP_SECRET: ""
-          # Relaxed rate limits for E2E tests to prevent false failures
-          RATE_LIMIT_ATTEMPTS: 100
-          RATE_LIMIT_WINDOW_MINUTES: 1
-          WEBPASS_REPO_URL: file:///tmp/webpass-git-sync-test.git
-          WEBPASS_REPO_PAT: ci-dummy-token
-          # Allow the hermetic file:// remote used by git-sync E2E tests
-          GIT_ALLOW_LOCAL_REPOS: true
 
-      # =============================================================================
-      # Phase 3: Registration tests in Protected mode (server restarts)
-      # =============================================================================
       - name: Phase 3 - Registration Tests (Protected Mode)
-        run: |
-          # Kill server to force restart with new env vars
-          pkill -9 -f "webpass-server" 2>/dev/null || true
-          pkill -9 -f "srv/main.go" 2>/dev/null || true
-          sleep 3
-          cd frontend && npx playwright test tests/e2e/registration-protected.spec.ts
+        run: cd frontend && npx playwright test tests/e2e/registration-protected.spec.ts
         env:
-          TEST_BASE_URL: http://localhost:18080
-          JWT_SECRET: "test-secret-key-32-bytes-long!!!"
           DB_PATH: /tmp/webpass-test-protected2.db
-          STATIC_DIR: frontend/dist
-          DISABLE_FRONTEND: false
-          GIT_REPO_ROOT: /tmp/git-repos
-          REGISTRATION_ENABLED: true
-          REGISTRATION_TOTP_SECRET: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
-          REGISTRATION_TOTP_PERIOD: 3600
-          REGISTRATION_TOTP_ALGO: SHA1
-          # Relaxed rate limits for E2E tests to prevent false failures
-          RATE_LIMIT_ATTEMPTS: 100
-          RATE_LIMIT_WINDOW_MINUTES: 1
-          WEBPASS_REPO_URL: file:///tmp/webpass-git-sync-test.git
-          WEBPASS_REPO_PAT: ci-dummy-token
-          # Allow the hermetic file:// remote used by git-sync E2E tests
-          GIT_ALLOW_LOCAL_REPOS: true
 
-      # =============================================================================
-      # Phase 4: Registration tests in Disabled mode (server restarts)
-      # =============================================================================
       - name: Phase 4 - Registration Tests (Disabled Mode)
-        run: |
-          # Kill server to force restart with new env vars
-          pkill -9 -f "webpass-server" 2>/dev/null || true
-          pkill -9 -f "srv/main.go" 2>/dev/null || true
-          sleep 3
-          cd frontend && npx playwright test tests/e2e/registration-disabled.spec.ts
+        run: cd frontend && npx playwright test tests/e2e/registration-disabled.spec.ts
         env:
-          TEST_BASE_URL: http://localhost:18080
-          JWT_SECRET: "test-secret-key-32-bytes-long!!!"
           DB_PATH: /tmp/webpass-test-disabled.db
-          STATIC_DIR: frontend/dist
-          DISABLE_FRONTEND: false
-          GIT_REPO_ROOT: /tmp/git-repos
-          REGISTRATION_ENABLED: false
+          REGISTRATION_ENABLED: "false"
           REGISTRATION_TOTP_SECRET: ""
-          # Relaxed rate limits for E2E tests to prevent false failures
-          RATE_LIMIT_ATTEMPTS: 100
-          RATE_LIMIT_WINDOW_MINUTES: 1
-          WEBPASS_REPO_URL: file:///tmp/webpass-git-sync-test.git
-          WEBPASS_REPO_PAT: ci-dummy-token
-          # Allow the hermetic file:// remote used by git-sync E2E tests
-          GIT_ALLOW_LOCAL_REPOS: true
 
       - name: Upload test results (HTML report)
         if: always()
@@ -206,18 +112,10 @@ jobs:
           path: frontend/playwright-report/
           retention-days: 7
 
-      - name: Upload test results (screenshots/videos)
+      - name: Upload test results (screenshots, videos, JSON)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: playwright-test-results
           path: frontend/test-results/
-          retention-days: 7
-
-      - name: Upload test results (JSON)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: playwright-json-results
-          path: frontend/test-results/results.json
           retention-days: 7

@@ -42,11 +42,12 @@ interface TrustedHost {
 interface Props {
   onClose: () => void;
   onSuccess?: () => void;
+  onConfigChange?: () => void;
   /** When set, automatically start that operation once status is loaded. */
   initialAction?: 'merge' | null;
 }
 
-export function GitSync({ onClose, onSuccess, initialAction }: Props) {
+export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: Props) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
   const [logs, setLogs] = useState<GitLogEntry[]>([]);
@@ -603,6 +604,7 @@ export function GitSync({ onClose, onSuccess, initialAction }: Props) {
       setPat('');
       setSshKey('');
       setSshPassphrase('');
+      onConfigChange?.();
       forceUpdate(n => n + 1);
     } catch (e: any) {
       console.error('[GitSync] configureGit error:', e);

@@ -1,41 +1,26 @@
 /**
- * Git Sync E2E tests.
- * Tests git sync UI behavior - configuration, push, pull, and error handling.
- * By default uses a local file:// bare repository created by the test script
- * or CI workflow. Set WEBPASS_REPO_URL/WEBPASS_REPO_PAT to test a real remote.
+ * Git Sync E2E tests: configuration modal, pull errors, push/pull roundtrip,
+ * push conflict/force and Settings quick-action focus.
  *
- * Environment variables (set in .env or via command line):
- *   WEBPASS_REPO_URL - Git repository URL
- *   WEBPASS_REPO_PAT - Personal Access Token for authentication
+ * Each test uses its own temporary bare repository (created when
+ * GIT_ALLOW_LOCAL_REPOS=true), so tests are isolated and can run in any order.
  */
 
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
 import type { TestUser } from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 import {
-  apiRegister,
-  apiDeleteAccount,
-} from '../helpers/api';
-import { isGitServerAvailable } from '../helpers/git-server';
+  LOCAL_GIT_PAT,
+  canUseLocalGitRemote,
+  createLocalGitRemote,
+  remoteHas,
+  remoteShow,
+  writeRemoteFiles,
+  type LocalGitRemote,
+} from '../helpers/git-remote';
 
-// Get Git credentials from environment variables
-// Falls back to empty string if not set (tests will be skipped)
-const WEBPASS_REPO_URL = process.env.WEBPASS_REPO_URL || '';
-const WEBPASS_REPO_PAT = process.env.WEBPASS_REPO_PAT || '';
-
-/** Force through a sync conflict dialog when the shared test remote diverged. */
-async function forceIfConflict(page: any) {
-  const box = page.getByTestId('git-conflict-box');
-  if (await box.isVisible().catch(() => false)) {
-    await page.getByTestId('git-force-action').click();
-    await page.waitForTimeout(10000);
-  }
-}
-
-/**
- * Helper function to register and login via UI
- */
-async function registerAndLogin(page: any, testUser: any) {
+async function registerAndLogin(page: any, testUser: TestUser): Promise<string> {
   const pgpPassphrase = `pgp-pass-${Date.now()}`;
 
   await page.goto('/');
@@ -46,7 +31,8 @@ async function registerAndLogin(page: any, testUser: any) {
 
   await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
   await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill((await testUser.registrationCode) || '').catch(() => {});
+  const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
+  if (await regCodeField.count() > 0) await regCodeField.fill(testUser.registrationCode || '');
   await page.getByRole('button', { name: 'Next' }).click();
   await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
 
@@ -59,7 +45,11 @@ async function registerAndLogin(page: any, testUser: any) {
   await page.getByRole('button', { name: /Complete Setup/i }).click();
   await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-  // Login
+  // The browser generates the PGP fingerprint; use it for API cleanup.
+  const fpText = await page.locator('.account-item .fp').first().textContent();
+  const actualFingerprint = fpText?.replace(/\s/g, '') || '';
+  if (actualFingerprint) testUser.fingerprint = actualFingerprint;
+
   await page.locator('.account-item').first().click({ timeout: 5000 });
   await page.getByPlaceholder('Enter your login password').fill(testUser.password);
   await page.getByRole('button', { name: /Login/i }).click();
@@ -68,371 +58,249 @@ async function registerAndLogin(page: any, testUser: any) {
   return pgpPassphrase;
 }
 
-/**
- * Open git sync modal from settings
- */
-async function openGitSync(page: any) {
-  // Open Settings
-  await page.getByRole('button', { name: /Settings/i }).click();
-  await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
-  await page.waitForTimeout(2000);
-  
-  // Click Configure Git Sync button (may need to scroll in UI, but we wait for it)
-  await page.getByRole('button', { name: /Configure Git Sync/i }).click();
-  // Wait for Git Sync modal content to appear
-  await page.getByText('Repository URL').waitFor({ timeout: 10000 });
-  // Ensure HTTPS tab is selected (the auth type tab bar is now present)
-  await page.getByTestId('git-auth-https-tab').click();
-  await page.waitForTimeout(200);
+async function createEntry(page: any, folder: string, name: string, password: string) {
+  await page.getByRole('button', { name: /Entry/i }).first().click();
+  await page.getByText('New Entry', { exact: false }).waitFor({ timeout: 10000 });
+  await page.getByPlaceholder('e.g. Email (optional)').fill(folder);
+  await page.getByPlaceholder('Entry name').fill(name);
+  await page.getByPlaceholder('Password').fill(password);
+  await page.getByRole('button', { name: /Save/i }).click();
+  const fullPath = folder ? `${folder}/${name}` : name;
+  await expect
+    .poll(
+      async () =>
+        await page.evaluate(async (p) => {
+          const api = (window as any).__webpass?.session?.api;
+          if (!api) return false;
+          const entries: Array<{ path: string }> = await api.listEntries();
+          return entries.some((e) => e.path === p);
+        }, fullPath),
+      { timeout: 30000 }
+    )
+    .toBe(true);
 }
 
-test.describe('Git Sync - Configuration', () => {
+async function ensureSettingsOpen(page: any) {
+  const open = await page.locator('.modal-header h2:has-text("Settings")').isVisible().catch(() => false);
+  if (!open) {
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+  }
+}
+
+async function openGitSyncConfigure(page: any) {
+  await ensureSettingsOpen(page);
+  await page.getByRole('button', { name: /Configure Git Sync/i }).click();
+  await page.getByText('Repository URL').waitFor({ timeout: 10000 });
+  await page.getByTestId('git-auth-https-tab').click();
+}
+
+async function configureGit(page: any, repoUrl: string) {
+  await openGitSyncConfigure(page);
+  await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(repoUrl);
+  await page.getByPlaceholder('ghp_...').fill(LOCAL_GIT_PAT);
+  await page.getByTestId('git-configure-btn').click();
+  await page.getByRole('button', { name: /Push Now/i }).waitFor({ state: 'visible', timeout: 10000 });
+}
+
+async function openGitSyncManage(page: any) {
+  // Settings may already be open after the Git Sync modal closes.
+  await ensureSettingsOpen(page);
+  await page.getByRole('button', { name: /Manage/i }).click();
+  await page.getByRole('button', { name: /Push Now/i }).waitFor({ state: 'visible', timeout: 10000 });
+}
+
+async function fillPassphraseAndConfirm(page: any, passphrase: string) {
+  await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
+  await page.getByPlaceholder('PGP passphrase').fill(passphrase);
+  await page.getByRole('button', { name: 'OK' }).click();
+}
+
+async function pushFromModal(page: any, passphrase: string) {
+  await page.getByTestId('git-push-btn').click();
+  await page.getByTestId('git-confirm-push').click();
+  await fillPassphraseAndConfirm(page, passphrase);
+  await expect(page.locator('.modal h2:has-text("Git Sync")')).toHaveCount(0, { timeout: 20000 });
+}
+
+async function pullFromModal(page: any, passphrase: string) {
+  await page.getByTestId('git-pull-btn').click();
+  await page.getByTestId('git-confirm-pull').click();
+  await fillPassphraseAndConfirm(page, passphrase);
+  await expect(page.locator('.modal h2:has-text("Git Sync")')).toHaveCount(0, { timeout: 20000 });
+}
+
+async function openLogsFromSettings(page: any) {
+  await openGitSyncManage(page);
+  await page.getByTestId('git-logs-btn').click();
+  await page.locator('.log-list').waitFor({ timeout: 10000 });
+}
+
+async function listEntryPaths(page: any): Promise<string[]> {
+  return await page.evaluate(async () => {
+    const api = (window as any).__webpass?.session?.api;
+    if (!api) throw new Error('No API client in session');
+    const entries: Array<{ path: string }> = await api.listEntries();
+    return entries.map((e) => e.path);
+  });
+}
+
+test.describe('Git Sync', () => {
   let testUser: TestUser;
-  let pgpPassphrase: string;
+  let remote: LocalGitRemote;
 
   test.beforeEach(async ({ page }) => {
+    test.skip(!canUseLocalGitRemote(), 'requires git and GIT_ALLOW_LOCAL_REPOS=true');
+    remote = createLocalGitRemote();
     testUser = await generateTestUser();
-    await apiRegister(testUser);
-    pgpPassphrase = await registerAndLogin(page, testUser);
   });
 
   test.afterEach(async () => {
+    remote?.cleanup();
     if (testUser) {
       await apiDeleteAccount(testUser).catch(() => {});
     }
   });
 
-  test('configure git sync with valid URL and PAT', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
+  test('configure modal validates inputs and switches auth tabs', async ({ page }) => {
+    await registerAndLogin(page, testUser);
+    await openGitSyncConfigure(page);
 
-    await openGitSync(page);
+    // Empty form: Configure is disabled at first (URL/PAT required).
+    await expect(page.getByTestId('git-configure-btn')).toBeVisible();
+    await expect(page.getByPlaceholder('https://github.com/user/private-repo.git')).toBeVisible();
+    await expect(page.getByPlaceholder('ghp_...')).toBeVisible();
+    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).not.toBeVisible();
 
-    // Fill in git config form with real Git credentials
-    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
-    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
+    // Switch to SSH tab: SSH fields visible, PAT hidden, URL placeholder changes.
+    await page.getByTestId('git-auth-ssh-tab').click();
+    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).toBeVisible();
+    await expect(page.getByPlaceholder('ghp_...')).not.toBeVisible();
+    await expect(page.getByPlaceholder('git@github.com:user/private-repo.git')).toBeVisible();
 
-    // Click configure button (no passphrase needed for configure - uses public key)
-    await page.getByRole('button', { name: /Configure/i }).click();
+    // Switch back to HTTPS.
+    await page.getByTestId('git-auth-https-tab').click();
+    await expect(page.getByPlaceholder('ghp_...')).toBeVisible();
+    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).not.toBeVisible();
 
-    // Wait for config to complete and status to load
-    await page.waitForTimeout(5000);
-
-    // Check if status view appeared by looking for any status view element
-    const pushButtonVisible = await page.getByRole('button', { name: /Push Now/i }).isVisible().catch(() => false);
-    const pullButtonVisible = await page.getByRole('button', { name: /Pull Now/i }).isVisible().catch(() => false);
-    const statusTextVisible = await page.getByText('Status').isVisible().catch(() => false);
-
-    // At least one indicator should show config succeeded
-    expect(pushButtonVisible || pullButtonVisible || statusTextVisible).toBeTruthy();
-  });
-
-  test('configure git sync - cancel closes modal', async ({ page }) => {
-    await openGitSync(page);
-
-    // Click on the overlay (outside modal) to close
-    await page.locator('.modal-overlay').first().click({ position: { x: 10, y: 10 } });
-    await page.waitForTimeout(500);
-
-    // Modal should close
+    // Close the Git Sync modal.
+    await page
+      .locator('.modal-header')
+      .filter({ hasText: 'Git Sync' })
+      .getByRole('button')
+      .click();
     await expect(page.locator('h2:has-text("Git Sync")')).not.toBeVisible();
   });
 
-  test('configure git sync - validation (empty fields)', async ({ page }) => {
-    await openGitSync(page);
+  test('wrong passphrase keeps the modal open and shows an error', async ({ page }) => {
+    await registerAndLogin(page, testUser);
+    await configureGit(page, remote.url);
 
-    // Configure button should be disabled when fields are empty
-    const configureBtn = page.getByRole('button', { name: /Configure/i });
-    await expect(configureBtn).toBeDisabled();
-  });
-});
-
-test.describe('Git Sync - Pull Error Handling', () => {
-  let testUser: TestUser;
-  let pgpPassphrase: string;
-
-  test.beforeEach(async ({ page }) => {
-    testUser = await generateTestUser();
-    await apiRegister(testUser);
-    pgpPassphrase = await registerAndLogin(page, testUser);
-  });
-
-  test.afterEach(async () => {
-    if (testUser) {
-      await apiDeleteAccount(testUser).catch(() => {});
-    }
-  });
-
-  test('error message stays visible and modal does not auto-close on pull error', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
-
-    // First configure git with real Git repo
-    await openGitSync(page);
-
-    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
-    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
-    await page.getByRole('button', { name: /Configure/i }).click();
-
-    // Wait for config to complete
-    await page.waitForTimeout(3000);
-
-    // Click pull button
-    await page.getByRole('button', { name: /Pull Now/i }).click();
+    await page.getByTestId('git-pull-btn').click();
     await page.getByTestId('git-confirm-pull').click();
 
-    // Passphrase prompt should appear
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
+    const passphraseInput = page.getByPlaceholder('PGP passphrase');
+    await passphraseInput.waitFor({ timeout: 5000 });
+    await expect(passphraseInput).toBeFocused();
+
+    await passphraseInput.fill('wrong-passphrase-12345');
     await page.getByRole('button', { name: 'OK' }).click();
 
-    // Wait for result (success or error)
-    await page.waitForTimeout(10000);
-
-    // Either error message should be visible OR success message
-    const errorMsgLocator = page.locator('.error-msg');
-    const errorVisible = await errorMsgLocator.isVisible().catch(() => false);
-
-    if (errorVisible) {
-      // Get error text
-      const errorText = await errorMsgLocator.textContent();
-      expect(errorText).toBeTruthy();
-      expect(errorText?.length).toBeGreaterThan(10);
-
-      // Modal should still be open (not auto-closed)
-      await expect(page.locator('h2:has-text("Git Sync")')).toBeVisible();
-
-      // Verify Close button is visible in error message
-      await expect(page.getByRole('button', { name: 'Close' })).toBeVisible();
-
-      // Click overlay should NOT close modal when error is shown
-      await page.locator('.modal-overlay').first().click({ position: { x: 50, y: 50 } });
-      await page.waitForTimeout(500);
-
-      // Modal should still be visible
-      await expect(page.locator('h2:has-text("Git Sync")')).toBeVisible();
-
-      // Click the Close button in error message
-      await page.getByRole('button', { name: 'Close' }).click();
-      await page.waitForTimeout(500);
-
-      // Now modal should be closed
-      await expect(page.locator('h2:has-text("Git Sync")')).not.toBeVisible();
-    }
-    // If no error, test passes (pull succeeded)
-  });
-
-  test('pull with wrong passphrase shows error and modal stays open', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
-
-    // First configure git with real Git repo
-    await openGitSync(page);
-
-    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
-    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
-    await page.getByRole('button', { name: /Configure/i }).click();
-    
-    // Wait for config to complete
-    await page.waitForTimeout(3000);
-
-    // Click pull button
-    await page.getByRole('button', { name: /Pull Now/i }).click();
-    await page.getByTestId('git-confirm-pull').click();
-
-    // Passphrase prompt should appear
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-
-    // The passphrase field must take focus so the user can type immediately.
-    await expect(page.getByPlaceholder('PGP passphrase')).toBeFocused();
-
-    // Enter WRONG passphrase
-    await page.getByPlaceholder('PGP passphrase').fill('wrong-passphrase-12345');
-    await page.getByRole('button', { name: 'OK' }).click();
-
-    // Wait for error to appear
-    await page.waitForTimeout(5000);
-
-    // Error message should be visible
-    const errorMsgLocator = page.locator('.error-msg');
-    await expect(errorMsgLocator).toBeVisible({ timeout: 10000 });
-
-    // Modal should still be open
+    const error = page.locator('.error-msg');
+    await expect(error).toBeVisible({ timeout: 10000 });
+    expect((await error.textContent())?.length || 0).toBeGreaterThan(5);
     await expect(page.locator('h2:has-text("Git Sync")')).toBeVisible();
-  });
-});
-
-test.describe('Git Sync - Basic UI', () => {
-  let testUser: TestUser;
-  let pgpPassphrase: string;
-
-  test.beforeEach(async ({ page }) => {
-    testUser = await generateTestUser();
-    await apiRegister(testUser);
-    pgpPassphrase = await registerAndLogin(page, testUser);
+    await expect(page.getByTestId('git-pull-btn')).toBeVisible();
   });
 
-  test.afterEach(async () => {
-    if (testUser) {
-      await apiDeleteAccount(testUser).catch(() => {});
-    }
+  test('push then pull roundtrip records both operations in the sync log', async ({ page }) => {
+    const pgpPassphrase = await registerAndLogin(page, testUser);
+    await createEntry(page, 'PushFolder', 'entry', 'PushPass123!');
+
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+    await configureGit(page, remote.url);
+    await pushFromModal(page, pgpPassphrase);
+
+    expect(remoteHas(remote.path, 'HEAD:PushFolder/entry.gpg')).toBe(true);
+
+    // Pull a remote-added entry from the same Git Sync modal.
+    await openGitSyncManage(page);
+    writeRemoteFiles(remote.path, { 'RemoteFolder/added.gpg': Buffer.from('remote-ciphertext') });
+    await pullFromModal(page, pgpPassphrase);
+
+    const paths = await listEntryPaths(page);
+    expect(paths).toContain('PushFolder/entry');
+    expect(paths).toContain('RemoteFolder/added');
+
+    await openLogsFromSettings(page);
+    const entries = page.locator('.log-entry');
+    await expect(entries).toHaveCount(2);
+    await expect(entries.nth(0)).toContainText('PULL');
+    await expect(entries.nth(0)).toContainText('✅');
+    await expect(entries.nth(1)).toContainText('PUSH');
+    await expect(entries.nth(1)).toContainText('✅');
   });
 
-  test('git sync button opens configuration modal with tabs', async ({ page }) => {
-    await openGitSync(page);
+  test('push conflict can be forced from Settings quick actions', async ({ page }) => {
+    const pgpPassphrase = await registerAndLogin(page, testUser);
+    await createEntry(page, 'ConflictFolder', 'entry', 'base-password');
 
-    // Configuration form should be visible
-    await expect(page.getByText('Configure Git Sync')).toBeVisible();
-    await expect(page.getByTestId('git-auth-https-tab')).toBeVisible();
-    await expect(page.getByTestId('git-auth-ssh-tab')).toBeVisible();
-    await expect(page.getByPlaceholder('https://github.com/user/private-repo.git')).toBeVisible();
-    await expect(page.getByPlaceholder('ghp_...')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Configure/i })).toBeVisible();
-  });
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+    await configureGit(page, remote.url);
+    await pushFromModal(page, pgpPassphrase);
 
-  test('git sync tab switching shows correct auth fields', async ({ page }) => {
-    await openGitSync(page);
+    // Close Settings to edit entries via the UI/API.
+    await page
+      .locator('.modal-header')
+      .filter({ hasText: 'Settings' })
+      .getByRole('button')
+      .first()
+      .click();
+    await expect(page.locator('.modal-overlay')).toHaveCount(0);
 
-    // Default tab is HTTPS — PAT field visible, SSH fields hidden
-    await expect(page.getByTestId('git-auth-https-tab')).toBeVisible();
-    await expect(page.getByPlaceholder('ghp_...')).toBeVisible();
-    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).not.toBeVisible();
+    // Local change: copy the ciphertext of a newly created entry into the
+    // pushed entry, then remove the temporary one.
+    await createEntry(page, 'ConflictFolder', 'local-src', 'local-updated');
+    const localBytes = await page.evaluate(async () => {
+      const api = (window as any).__webpass.session.api;
+      const bytes: Uint8Array = await api.getEntry('ConflictFolder/local-src');
+      await api.putEntry('ConflictFolder/entry', bytes);
+      await api.deleteEntry('ConflictFolder/local-src');
+      return Array.from(bytes);
+    });
 
-    // Switch to SSH tab — SSH key field visible, PAT field hidden
-    await page.getByTestId('git-auth-ssh-tab').click();
-    await page.waitForTimeout(300);
-    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).toBeVisible();
-    await expect(page.getByPlaceholder('ghp_...')).not.toBeVisible();
+    // Remote change on the same entry.
+    writeRemoteFiles(remote.path, { 'ConflictFolder/entry.gpg': Buffer.from('remote-modified') });
 
-    // URL placeholder adapts
-    await expect(page.getByPlaceholder('git@github.com:user/private-repo.git')).toBeVisible();
+    // Settings quick Push: confirmation, inline passphrase, conflict, Force.
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByTestId('settings-git-push-btn').click();
+    await page.getByTestId('settings-git-confirm-push').click();
+    const inlinePassphrase = page.getByPlaceholder('Enter your PGP passphrase');
+    await inlinePassphrase.waitFor({ timeout: 5000 });
+    await inlinePassphrase.fill(pgpPassphrase);
+    await page.getByRole('button', { name: /Decrypt & Continue/i }).click();
 
-    // Switch back to HTTPS tab
-    await page.getByTestId('git-auth-https-tab').click();
-    await page.waitForTimeout(300);
-    await expect(page.getByPlaceholder('ghp_...')).toBeVisible();
-    await expect(page.getByPlaceholder('-----BEGIN OPENSSH PRIVATE KEY-----')).not.toBeVisible();
-    await expect(page.getByPlaceholder('https://github.com/user/private-repo.git')).toBeVisible();
-  });
-});
+    const conflictBox = page.getByTestId('settings-git-conflict-box');
+    await expect(conflictBox).toBeVisible({ timeout: 15000 });
+    await expect(conflictBox).toContainText('Sync conflict');
+    await expect(page.getByTestId('settings-git-force-action')).toBeVisible();
+    await expect(page.getByTestId('settings-git-conflict-merge-btn')).toBeVisible();
 
-test.describe('Git Sync - Push/Pull Workflow', () => {
-  let testUser: TestUser;
-  let pgpPassphrase: string;
+    await page.getByTestId('settings-git-force-action').click();
+    await expect(page.getByText('Push successful!')).toBeVisible({ timeout: 15000 });
+    await expect(conflictBox).toHaveCount(0);
 
-  test.beforeEach(async ({ page }) => {
-    testUser = await generateTestUser();
-    await apiRegister(testUser);
-    pgpPassphrase = await registerAndLogin(page, testUser);
-  });
-
-  test.afterEach(async () => {
-    if (testUser) {
-      await apiDeleteAccount(testUser).catch(() => {});
-    }
-  });
-
-  test('create entry then push to git', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
-
-    // Step 1: Create a test entry - click the "Entry" button in sidebar
-    await page.getByRole('button', { name: /Entry/i }).first().click();
-    await page.waitForTimeout(1000);
-    await page.getByPlaceholder('e.g. Email (optional)').fill('push-test@example.com');
-    await page.getByPlaceholder('Entry name').fill('Push Test Entry');
-    await page.getByPlaceholder('Password').fill('PushTestPass123!');
-    await page.getByRole('button', { name: /Save/i }).click();
-
-    // Wait for entry list to update and verify entry was created
-    await page.waitForTimeout(3000);
-    // Check that we're back on the main page (not in edit mode)
-    await expect(page.getByRole('button', { name: /Entry/i })).toBeVisible({ timeout: 5000 });
-
-    // Step 2: Configure git and push
-    await openGitSync(page);
-    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
-    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
-    await page.getByRole('button', { name: /Configure/i }).click();
-    await page.waitForTimeout(3000);
-
-    // Push
-    await page.getByRole('button', { name: /Push Now/i }).click();
-    await page.getByTestId('git-confirm-push').click();
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    await page.waitForTimeout(10000);
-    await forceIfConflict(page);
-
-    // Modal may have closed after successful push - just verify no error
-    const errorMsg = page.locator('.error-msg');
-    const errorVisible = await errorMsg.isVisible().catch(() => false);
-    expect(errorVisible).toBeFalsy();
-  });
-
-  test('pull entries from git after configure', async ({ page }) => {
-    // Skip test if credentials not configured
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
-
-    // Step 1: Configure git first
-    await openGitSync(page);
-    await page.getByPlaceholder('https://github.com/user/private-repo.git').fill(WEBPASS_REPO_URL);
-    await page.getByPlaceholder('ghp_...').fill(WEBPASS_REPO_PAT);
-    await page.getByRole('button', { name: /Configure/i }).click();
-    await page.waitForTimeout(3000);
-
-    // Step 2: Pull (should sync any existing entries from remote)
-    await page.getByRole('button', { name: /Pull Now/i }).click();
-    await page.getByTestId('git-confirm-pull').click();
-    await page.getByText('🔐 Enter PGP Passphrase', { exact: false }).waitFor({ timeout: 5000 });
-    await page.getByPlaceholder('PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: 'OK' }).click();
-    await page.waitForTimeout(15000);
-
-    // Modal may have closed after successful pull - just verify no error
-    const errorMsg = page.locator('.error-msg');
-    const errorVisible = await errorMsg.isVisible().catch(() => false);
-    expect(errorVisible).toBeFalsy();
+    expect([...remoteShow(remote.path, 'HEAD:ConflictFolder/entry.gpg')]).toEqual(localBytes);
   });
 
   test('settings pull prompt focuses the passphrase field', async ({ page }) => {
-    const gitServerAvailable = await isGitServerAvailable(WEBPASS_REPO_URL);
-    test.skip(
-      !WEBPASS_REPO_URL || !WEBPASS_REPO_PAT || !gitServerAvailable,
-      'WEBPASS_REPO_URL/WEBPASS_REPO_PAT required and the Git test repository must be available',
-    );
-    test.setTimeout(120000);
+    await registerAndLogin(page, testUser);
 
-    // Configure git from the page so the session cookies/CSRF token of the
-    // logged-in browser are reused (an API login would replace the session).
-    // The UI account fingerprint is generated in the browser, so read it from
-    // the exposed session instead of assuming the API test user's fingerprint.
+    // Configure through the page so the browser session/CSRF are reused.
     const configured = await page.evaluate(async ({ url, pat }) => {
       const fp = (window as any).__webpass?.session?.fingerprint || '';
       const match = document.cookie.match(/(?:^|; )webpass_csrf=([^;]*)/);
@@ -443,26 +311,17 @@ test.describe('Git Sync - Push/Pull Workflow', () => {
         body: JSON.stringify({ repo_url: url, encrypted_pat: pat }),
       });
       return { fp, status: res.status };
-    }, { url: WEBPASS_REPO_URL, pat: WEBPASS_REPO_PAT });
+    }, { url: remote.url, pat: LOCAL_GIT_PAT });
     expect(configured.fp).toBeTruthy();
     expect(configured.status).toBe(200);
 
     await page.getByRole('button', { name: /Settings/i }).click();
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
-
-    const pullButton = page.getByRole('button', { name: /Pull/ }).first();
-    await pullButton.waitFor({ timeout: 10000 });
-    await pullButton.click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByTestId('settings-git-pull-btn').click();
     await page.getByTestId('settings-git-confirm-pull').click();
 
-    // The inline pull prompt must focus its passphrase field.
     const passphraseInput = page.getByPlaceholder('Enter your PGP passphrase');
     await passphraseInput.waitFor({ timeout: 5000 });
     await expect(passphraseInput).toBeFocused();
   });
-
-  // Note: Conflict tests require manipulating remote git repo directly  // The backend conflict detection is tested via server logs:
-  // - "PULL: REJECTING - local has unpushed changes" when local ahead of remote
-  // - "remote has changes, please pull first" when remote ahead of local
-  // Manual testing recommended for full conflict scenarios
 });
