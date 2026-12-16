@@ -3,7 +3,7 @@
  */
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
-import { fillRegistrationCode } from '../helpers/ui';
+import { registerAndLogin } from '../helpers/registration';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount } from '../helpers/api';
 
@@ -22,33 +22,6 @@ async function addVirtualAuthenticator(page: any) {
   } as any);
 }
 
-async function registerAndLogin(page: any, testUser: TestUser, pgpPassphrase: string) {
-  await page.goto('/');
-  await page.getByRole('button', { name: /Get Started/i }).click();
-  await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-  await page.getByRole('button', { name: /Next/i }).first().click();
-  await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
-  await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-  await fillRegistrationCode(page, testUser.registrationCode);
-  await page.getByRole('button', { name: 'Next' }).click();
-  await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
-  await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
-  await page.getByRole('button', { name: /Generate Keypair/i }).click();
-  await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Next/i }).last().click();
-  await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Complete Setup/i }).click();
-  await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-  await page.locator('.account-item').first().click({ timeout: 5000 });
-  await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-  await page.getByRole('button', { name: /Login/i }).click();
-  await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-}
 
 test.describe('Passkeys (WebAuthn)', () => {
   let testUser: TestUser;

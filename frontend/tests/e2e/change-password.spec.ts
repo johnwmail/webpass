@@ -4,53 +4,11 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { registerAndLogin } from '../helpers/registration';
 import { generateTestUser } from '../helpers/test-data';
-import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
-import { apiDeleteAccount, apiLogin } from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
 
-/**
- * Helper function to register and login via UI
- * Returns the actual fingerprint (derived from PGP key)
- */
-async function registerAndLogin(page: any, testUser: any): Promise<string> {
-  const pgpPassphrase = `pgp-pass-${Date.now()}`;
-
-  await page.goto('/');
-  await page.getByRole('button', { name: /Get Started/i }).click();
-  await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-  await page.getByRole('button', { name: /Next/i }).first().click();
-  await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
-  await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await fillRegistrationCode(page, testUser.registrationCode);
-  await page.getByRole('button', { name: 'Next' }).click();
-  await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
-  await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
-  await page.getByRole('button', { name: /Generate Keypair/i }).click();
-  await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Next/i }).last().click();
-  await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Complete Setup/i }).click();
-  await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-  // Get the actual fingerprint from the account item
-  const accountFpElement = page.locator('.account-item .fp').first();
-  const accountFpText = await accountFpElement.textContent();
-  const actualFingerprint = accountFpText?.replace(/\s/g, '') || '';
-
-  // Login
-  await page.locator('.account-item').first().click({ timeout: 5000 });
-  await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-  await page.getByRole('button', { name: /Login/i }).click();
-  await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-  if (actualFingerprint) testUser.fingerprint = actualFingerprint;
-  return actualFingerprint;
-}
 
 /**
  * Helper function to open settings and navigate to password change
@@ -75,7 +33,7 @@ test.describe('Change Password', () => {
     const newPassword = `newpass-${Date.now()}`;
     
     // Register and login, get the actual fingerprint
-    const actualFingerprint = await registerAndLogin(page, testUser);
+    await registerAndLogin(page, testUser);
 
     // Open password change form
     await openPasswordChange(page);
@@ -171,7 +129,7 @@ test.describe('Change Password', () => {
     const newPassword = `newpass-2fa-${Date.now()}`;
 
     // Register and login, get the actual fingerprint
-    const actualFingerprint = await registerAndLogin(page, testUser);
+    await registerAndLogin(page, testUser);
 
     // Setup 2FA from settings (requires the login password for re-auth)
     await page.getByRole('button', { name: /Settings/i }).click();
