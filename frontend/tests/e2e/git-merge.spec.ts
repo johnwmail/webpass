@@ -1,5 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { generateTestUser } from '../helpers/test-data';
+import type { TestUser } from '../helpers/api';
+import { apiDeleteAccount } from '../helpers/api';
+import { registerAndLogin } from '../helpers/registration';
 import {
   LOCAL_GIT_PAT,
   canUseLocalGitRemote,
@@ -19,41 +22,6 @@ async function closeModal(page: any) {
   }
 }
 
-async function registerAndLogin(page: any): Promise<string> {
-  const testUser = await generateTestUser();
-  const pgpPassphrase = `pgp-pass-${Date.now()}`;
-
-  await page.goto('/');
-  await page.getByRole('button', { name: /Get Started/i }).click();
-  await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-  await page.getByRole('button', { name: /Next/i }).first().click();
-  await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
-  await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-  const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
-  if (await regCodeField.isVisible().catch(() => false)) {
-    await regCodeField.fill(testUser.registrationCode || '');
-  }
-  await page.getByRole('button', { name: 'Next' }).click();
-  await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-  await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
-  await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
-  await page.getByRole('button', { name: /Generate Keypair/i }).click();
-  await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Next/i }).last().click();
-  await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-  await page.getByRole('button', { name: /Complete Setup/i }).click();
-  await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-  await page.locator('.account-item').first().click({ timeout: 5000 });
-  await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-  await page.getByRole('button', { name: /Login/i }).click();
-  await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-  return pgpPassphrase;
-}
 
 async function openGitSyncManage(page: any) {
   await page.getByRole('button', { name: /Settings/i }).click();
@@ -122,6 +90,7 @@ async function readCiphertext(page: any, path: string): Promise<number[]> {
 
 test.describe('Git Sync - Merge', () => {
   let remote: LocalGitRemote;
+  let testUser: TestUser;
 
   test.beforeEach(async () => {
     test.skip(!canUseLocalGitRemote(), 'requires git and GIT_ALLOW_LOCAL_REPOS=true');
@@ -131,10 +100,14 @@ test.describe('Git Sync - Merge', () => {
 
   test.afterEach(async () => {
     remote?.cleanup();
+    if (testUser) {
+      await apiDeleteAccount(testUser).catch(() => {});
+    }
   });
 
   test('auto-merges one-sided changes and resolves a per-entry conflict', async ({ page }) => {
-    const pgpPassphrase = await registerAndLogin(page);
+    testUser = await generateTestUser();
+    const pgpPassphrase = await registerAndLogin(page, testUser);
 
     // Seed baseline entries.
     await createEntry(page, 'm', 'main', 'local-base');
@@ -307,7 +280,8 @@ test.describe('Git Sync - Merge', () => {
   });
 
   test('resolves multiple conflicts independently and re-plans when the remote moves', async ({ page }) => {
-    const pgpPassphrase = await registerAndLogin(page);
+    testUser = await generateTestUser();
+    const pgpPassphrase = await registerAndLogin(page, testUser);
 
     // Baseline entries (paths sort as: delmod, late, left, moddel, right).
     await createEntry(page, 'm', 'delmod', 'base-delmod');
