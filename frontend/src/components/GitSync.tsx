@@ -1189,7 +1189,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
                 <div class="modal-body">
                   <p class="help-text" style="margin-bottom: 16px;">
                     Enter your PGP passphrase to decrypt the{' '}
-                    {previewTarget.side === 'local' ? 'left (this server)' : 'right (Git remote)'}{' '}
+                    {previewTarget.side === 'local' ? 'local (this server)' : 'remote (Git remote)'}{' '}
                     version of <code style="overflow-wrap: anywhere;">{previewTarget.path}</code>.
                     The passphrase and decrypted content are not stored.
                   </p>
