@@ -1,5 +1,6 @@
 import { expect, type Page, type TestInfo } from '@playwright/test';
 import * as fs from 'fs';
+import { randomUUID } from 'node:crypto';
 import type { TestUser } from './api';
 import { generateTestUser } from './test-data';
 import { fillRegistrationCode } from './ui';
@@ -131,7 +132,7 @@ export async function registerAndLogin(
 ): Promise<string> {
   const testUser = user ?? (await generateTestUser());
   const passphrase =
-    pgpPassphrase ?? `pgp-pass-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    pgpPassphrase ?? `pgp-pass-${Date.now()}-${randomUUID().slice(0, 8)}`;
   await registerNewAccount(page, testUser, passphrase);
   await loginFromWelcome(page, testUser);
   return passphrase;
