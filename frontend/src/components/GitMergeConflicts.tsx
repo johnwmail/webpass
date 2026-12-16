@@ -108,8 +108,8 @@ export function GitMergeConflicts({
                 <div class="git-merge-side-head">
                   <span class="git-merge-side-label">
                     {side === 'local'
-                      ? 'LEFT · This server'
-                      : 'RIGHT · Git remote'}
+                      ? 'LOCAL · This server'
+                      : 'REMOTE · Git remote'}
                   </span>
                 </div>
 
@@ -228,7 +228,7 @@ export function GitMergeConflicts({
                     data-testid={`merge-choice-local-${index}`}
                   />
                   <span>
-                    Keep left
+                    Keep local
                     {conflict.local ? '' : ' (delete)'}
                   </span>
                 </label>
@@ -246,7 +246,7 @@ export function GitMergeConflicts({
                     data-testid={`merge-choice-remote-${index}`}
                   />
                   <span>
-                    Keep right
+                    Keep remote
                     {conflict.remote ? '' : ' (delete)'}
                   </span>
                 </label>

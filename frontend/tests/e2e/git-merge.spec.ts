@@ -261,7 +261,7 @@ test.describe('Git Sync - Merge', () => {
     await page.getByTestId('merge-hide-local-0').click();
     await expect(page.locator('.git-merge-preview')).toHaveCount(1);
 
-    // Keep right for this entry only.
+    // Keep remote for this entry only.
     await page.getByTestId('merge-choice-remote-0').check();
     await expect(page.getByTestId('merge-apply-btn')).toBeEnabled();
     await page.getByTestId('merge-choice-local-0').check();
@@ -382,12 +382,12 @@ test.describe('Git Sync - Merge', () => {
     await expect(page.getByTestId('merge-side-local-0')).toContainText('Deleted on this server');
     await expect(page.getByTestId('merge-preview-local-0')).toHaveCount(0);
     await expect(page.getByTestId('merge-preview-remote-0')).toBeVisible();
-    await expect(page.getByTestId('merge-conflict-0')).toContainText('Keep left (delete)');
+    await expect(page.getByTestId('merge-conflict-0')).toContainText('Keep local (delete)');
 
     await expect(page.getByTestId('merge-side-remote-2')).toContainText('Deleted in the Git remote');
     await expect(page.getByTestId('merge-preview-remote-2')).toHaveCount(0);
     await expect(page.getByTestId('merge-preview-local-2')).toBeVisible();
-    await expect(page.getByTestId('merge-conflict-2')).toContainText('Keep right (delete)');
+    await expect(page.getByTestId('merge-conflict-2')).toContainText('Keep remote (delete)');
 
     // Decrypt a preview, then verify a new remote conflict clears previews.
     await page.getByTestId('merge-preview-remote-0').click();

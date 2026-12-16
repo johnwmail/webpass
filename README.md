@@ -755,9 +755,9 @@ One-way overwrite sync with fresh clone/export:
   - without a baseline (first merge) the union is merged and differing same-path entries conflict as `both_added`.
 - **Merge UI** — `🔀 Merge Now` in the Git Sync modal (and `🔀 Merge` in Settings quick actions, which auto-starts it):
   - one-sided changes merge automatically with no prompts;
-  - only conflicting entries are shown, each as a LEFT (this server) / RIGHT (Git remote) card with metadata only by default;
+  - only conflicting entries are shown, each as a LOCAL (this server) / REMOTE (Git remote) card with metadata only by default;
   - **Show content** asks for the PGP passphrase each time and decrypts the ciphertext client-side (nothing stored); failures (wrong passphrase, wrong key, strict-signing blocked) keep the metadata and show the reason;
-  - each conflict is chosen independently with **Keep left** / **Keep right** (`Apply merge` stays disabled until all are chosen); no repo-wide left/right shortcut;
+  - each conflict is chosen independently with **Keep local** / **Keep remote** (`Apply merge` stays disabled until all are chosen); no repo-wide local/remote shortcut;
   - cards are side-by-side on desktop/tablet and stacked on phones (tested at 320–1440px, including virtual-keyboard height).
 - **Fresh operations** — Local git repo is temporary, cleaned before/after each operation
 - **Bounded** — clones are shallow (`depth 1`, single branch, no tags), cancelled once they exceed `GIT_MAX_REPO_MB` / 100,000 files, and push/pull share a per-account budget (`GIT_SYNC_RATE_LIMIT`); the remote's history is still extended, never rewritten, by a push
@@ -768,7 +768,7 @@ One-way overwrite sync with fresh clone/export:
 
 ### Merge Conflict Resolution
 
-Only entries that changed on both sides are listed, each with an independent **Keep left** / **Keep right** choice. Metadata is shown by default; **Show content** decrypts that side in the browser after the PGP passphrase is entered.
+Only entries that changed on both sides are listed, each with an independent **Keep local** / **Keep remote** choice. Metadata is shown by default; **Show content** decrypts that side in the browser after the PGP passphrase is entered.
 
 ![Git merge conflict resolution on desktop](docs/screenshots/git-merge-conflict-desktop.png)
 
