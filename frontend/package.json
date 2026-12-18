@@ -19,9 +19,9 @@
     "lint": "echo 'No linter configured'"
   },
   "dependencies": {
-    "@simplewebauthn/browser": "^14.0.0",
+    "@simplewebauthn/browser": "^14.2.0",
     "fflate": "^0.8.4",
-    "lucide-preact": "^1.89.0",
+    "lucide-preact": "^1.92.0",
     "openpgp": "^6.3.3",
     "otpauth": "^9.6.0",
     "preact": "^11.3.0",
