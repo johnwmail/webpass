@@ -81,6 +81,32 @@ test.describe('Import Entries', () => {
     await page.getByRole('button', { name: 'Save' }).click();
     await page.waitForSelector('text=Test', { timeout: 30000 });
 
+    // pass allows a root entry X.gpg and a folder X/ at the same level.
+    // Create both plus an entry inside X that also has the same name.
+    for (const [path, password] of [
+      ['infra.team@uinvex.com', 'root-collision-pass'],
+      ['infra.team@uinvex.com/claude', 'claude-pass'],
+      ['infra.team@uinvex.com/infra.team@uinvex.com', 'inner-collision-pass'],
+    ]) {
+      await page.getByRole('button', { name: 'Entry' }).click();
+      await page.waitForSelector('text=New Entry', { timeout: 5000 });
+      await page.getByPlaceholder('Entry name').fill(path);
+      await page.getByPlaceholder('Password').fill(password);
+      await page.getByRole('button', { name: 'Save' }).click();
+      await expect
+        .poll(
+          async () =>
+            await page.evaluate(async (p) => {
+              const api = (window as any).__webpass?.session?.api;
+              if (!api) return false;
+              const entries: Array<{ path: string }> = await api.listEntries();
+              return entries.some((e) => e.path === p);
+            }, path),
+          { timeout: 30000 }
+        )
+        .toBe(true);
+    }
+
     // Open settings and export from Account A
     await page.getByRole('button', { name: 'Settings' }).click();
     await page.waitForSelector('text=Settings', { timeout: 5000 });
@@ -194,6 +220,28 @@ test.describe('Import Entries', () => {
     await page.getByText('Test', { exact: true }).first().click();
     await expect(page.getByText('gmail', { exact: true })).toBeVisible({ timeout: 5000 });
     await expect(page.getByText('github', { exact: true })).toBeVisible({ timeout: 5000 });
+
+    // The same-name root entry and folder both survive import, and expanding
+    // the folder shows its children (including the same-name child entry).
+    const collisionFolder = page.locator(
+      '.sidebar-tree .tree-item[data-node-type="folder"][data-path="infra.team@uinvex.com"]'
+    );
+    const collisionEntry = page.locator(
+      '.sidebar-tree .tree-item[data-node-type="entry"][data-path="infra.team@uinvex.com"]'
+    );
+    await expect(collisionFolder).toBeVisible({ timeout: 30000 });
+    await expect(collisionEntry).toBeVisible();
+    await collisionFolder.click();
+    await expect(
+      page.locator(
+        '.sidebar-tree .tree-item[data-node-type="entry"][data-path="infra.team@uinvex.com/claude"]'
+      )
+    ).toBeVisible({ timeout: 5000 });
+    await expect(
+      page.locator(
+        '.sidebar-tree .tree-item[data-node-type="entry"][data-path="infra.team@uinvex.com/infra.team@uinvex.com"]'
+      )
+    ).toBeVisible({ timeout: 5000 });
 
     // Imported entries were re-encrypted to Account B's key; decrypt one.
     await page.getByText('gmail', { exact: true }).click();

@@ -25,6 +25,8 @@ export interface TreeNode {
   name: string;
   path: string;
   isFolder: boolean;
+  /** True when a sibling entry has the same name (e.g. pass entry X and folder X). */
+  hasEntrySibling?: boolean;
   children: TreeNode[];
 }
 

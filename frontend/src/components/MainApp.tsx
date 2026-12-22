@@ -53,6 +53,15 @@ function MobileBackButton({ onClick }: { onClick: () => void }) {
   );
 }
 
+// selectedPath is set by clicking an entry. An entry and a folder can share
+// the same path (e.g. a pass entry "X" and folder "X/..."), so prefer the
+// entry in that case and only treat the path as a folder when no entry exists.
+function isFolderSelection(selectedPath: string | null, entries: EntryMeta[]): boolean {
+  if (!selectedPath) return false;
+  if (entries.some((e) => e.path === selectedPath)) return false;
+  return entries.some((e) => e.path.startsWith(selectedPath + '/'));
+}
+
 export function MainApp({ onLock }: Props) {
   const [entries, setEntries] = useState<EntryMeta[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -160,11 +169,10 @@ export function MainApp({ onLock }: Props) {
   const handleNewEntry = useCallback(() => {
     let folderPrefix = '';
     if (selectedPath) {
-      const parts = selectedPath.split('/');
-      const isFolder = entries.some((e) => e.path.startsWith(selectedPath + '/'));
-      if (isFolder) {
+      if (isFolderSelection(selectedPath, entries)) {
         folderPrefix = selectedPath;
       } else {
+        const parts = selectedPath.split('/');
         folderPrefix = parts.slice(0, -1).join('/');
       }
     }
@@ -181,8 +189,7 @@ export function MainApp({ onLock }: Props) {
     setShowFolderModal(false);
     let prefix = '';
     if (selectedPath) {
-      const isFolder = entries.some((e) => e.path.startsWith(selectedPath + '/'));
-      if (isFolder) {
+      if (isFolderSelection(selectedPath, entries)) {
         prefix = selectedPath + '/';
       } else {
         const parts = selectedPath.split('/');

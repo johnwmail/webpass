@@ -63,48 +63,109 @@ async function decompressGzip(data: Uint8Array): Promise<Uint8Array> {
  */
 function parseTar(data: Uint8Array): TarEntry[] {
   const entries: TarEntry[] = [];
+  const decoder = new TextDecoder();
   let offset = 0;
+  let pendingPaxPath: string | null = null;
+  let pendingLongName: string | null = null;
 
-  while (offset < data.length) {
+  while (offset + 512 <= data.length) {
     // Check for end of archive (two zero blocks)
     if (isZeroBlock(data, offset)) {
       break;
     }
 
-    // Parse tar header (512 bytes)
     const header = parseTarHeader(data, offset);
-    
-    if (!header || header.size === 0) {
-      // Invalid header or empty entry, skip to next block
+    if (!header) {
+      // Invalid header, skip to the next block.
       offset += 512;
       continue;
     }
 
-    // Move past header
-    offset += 512;
+    const contentStart = offset + 512;
+    if (contentStart + header.size > data.length) {
+      break;
+    }
+    const content = data.slice(contentStart, contentStart + header.size);
+    const nextOffset = contentStart + Math.ceil(header.size / 512) * 512;
+    const typeflag = header.typeflag;
 
-    // Read file content
-    const content = data.slice(offset, offset + header.size);
+    // PAX extended headers override fields (notably long "path" values) for
+    // the following entry. 'g' is a global header.
+    if (typeflag === 'x' || typeflag === 'g') {
+      const records = parsePaxRecords(content, decoder);
+      if (typeflag === 'x' && records.path) {
+        pendingPaxPath = records.path;
+      }
+      offset = nextOffset;
+      continue;
+    }
 
-    // Only include .gpg files
-    if (header.name.endsWith('.gpg')) {
+    // GNU tar long name (>100 bytes) and long link target. Both store their
+    // value in the entry content and apply to the next header.
+    if (typeflag === 'L') {
+      pendingLongName = decoder.decode(content).replace(/\0+$/, '');
+      offset = nextOffset;
+      continue;
+    }
+    if (typeflag === 'K') {
+      offset = nextOffset;
+      continue;
+    }
+
+    // The override belongs to the next regular entry; clear it even for
+    // non-regular entries so a directory cannot leak it onto a later file.
+    const resolvedName = pendingPaxPath ?? pendingLongName ?? header.name;
+    pendingPaxPath = null;
+    pendingLongName = null;
+
+    // Regular file only: typeflag '0' or NUL (old tar format).
+    const isRegular = typeflag === '0' || typeflag === '\0';
+    if (isRegular && header.size > 0 && resolvedName.endsWith('.gpg')) {
       // Clean up path: remove leading ./ and .password-store/ prefix
-      const cleanPath = cleanTarPath(header.name);
-      
+      const cleanPath = cleanTarPath(resolvedName);
+
       if (cleanPath) {
         entries.push({
           path: cleanPath,
-          content: content,
+          content,
         });
       }
     }
 
-    // Move past content (rounded up to 512-byte blocks)
-    const blocks = Math.ceil(header.size / 512);
-    offset += blocks * 512;
+    offset = nextOffset;
   }
 
   return entries;
+}
+
+/**
+ * Parse PAX extended header records ("<len> <key>=<value>\n").
+ */
+function parsePaxRecords(data: Uint8Array, decoder: TextDecoder): Record<string, string> {
+  const records: Record<string, string> = {};
+  let pos = 0;
+
+  while (pos < data.length) {
+    let space = pos;
+    while (space < data.length && data[space] !== 0x20 && space - pos < 10) {
+      space++;
+    }
+    if (space >= data.length || data[space] !== 0x20) break;
+
+    const lenStr = decoder.decode(data.subarray(pos, space));
+    const len = parseInt(lenStr, 10);
+    if (!Number.isFinite(len) || len <= 0 || pos + len > data.length) break;
+
+    let record = decoder.decode(data.subarray(space + 1, pos + len));
+    if (record.endsWith('\n')) record = record.slice(0, -1);
+    const eq = record.indexOf('=');
+    if (eq > 0) {
+      records[record.slice(0, eq)] = record.slice(eq + 1);
+    }
+    pos += len;
+  }
+
+  return records;
 }
 
 /**
@@ -115,31 +176,42 @@ function parseTarHeader(data: Uint8Array, offset: number): TarHeader | null {
     return null;
   }
 
-  const header = data.slice(offset, offset + 512);
+  const header = data.subarray(offset, offset + 512);
 
   // Read header fields (all strings are null-terminated)
   const name = readString(header, 0, 100);
   const sizeStr = readString(header, 124, 12);
-  const typeflag = readString(header, 156, 1);
+  const typeByte = header[156];
+  const typeflag = typeByte ? String.fromCharCode(typeByte) : '\0';
 
-  // Parse size (octal)
-  const size = parseInt(sizeStr.trim(), 8) || 0;
-
-  // Skip non-regular files
-  if (typeflag && typeflag !== '0' && typeflag !== '\0') {
+  // Parse size (octal; base-256 is not used for password-store entries)
+  const sizeText = sizeStr.replace(/\0.*$/, '').trim();
+  const size = sizeText ? parseInt(sizeText, 8) : 0;
+  if (!Number.isFinite(size) || size < 0) {
     return null;
   }
 
-  if (!name || size === 0) {
+  // ustar stores the leading part of long paths in the prefix field.
+  let fullName = name;
+  const magic = readString(header, 257, 6);
+  if (magic.startsWith('ustar')) {
+    const prefix = readString(header, 345, 155);
+    if (prefix) {
+      fullName = name ? `${prefix}/${name}` : prefix;
+    }
+  }
+
+  if (!fullName) {
     return null;
   }
 
-  return { name, size };
+  return { name: fullName, size, typeflag };
 }
 
 interface TarHeader {
   name: string;
   size: number;
+  typeflag: string;
 }
 
 /**
@@ -181,18 +253,18 @@ function isZeroBlock(data: Uint8Array, offset: number): boolean {
  * - "./Email/gmail.com.gpg" → "Email/gmail.com"
  */
 function cleanTarPath(path: string): string {
-  // Remove leading ./
-  let clean = path.replace(/^\.\//, '');
-  
+  // Remove repeated leading ./
+  let clean = path.replace(/^(?:\.\/)+/, '');
+
+  // Remove leading /
+  clean = clean.replace(/^\/+/, '');
+
   // Remove .password-store/ prefix
   clean = clean.replace(/^\.password-store\//, '');
-  
+
   // Remove .gpg suffix
   clean = clean.replace(/\.gpg$/, '');
-  
-  // Remove any leading / or ./
-  clean = clean.replace(/^[/\.]+/, '');
-  
+
   return clean;
 }
 

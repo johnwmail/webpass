@@ -11,6 +11,12 @@ interface Props {
   onContextMenu: (e: MouseEvent | TouchEvent, path: string, isFolder: boolean) => void;
 }
 
+// Folder and entry nodes can share the same path (e.g. pass entries "X.gpg"
+// and "X/..."), so keys must include the node kind as well.
+function treeNodeKey(node: TreeNode): string {
+  return `${node.isFolder ? 'folder' : 'entry'}:${node.path}`;
+}
+
 function buildTree(entries: EntryMeta[]): TreeNode[] {
   const root: TreeNode[] = [];
 
@@ -24,10 +30,8 @@ function buildTree(entries: EntryMeta[]): TreeNode[] {
       const isLast = i === parts.length - 1;
 
       let existing = current.find((n) => n.name === name && n.isFolder === !isLast);
-      if (!existing) {
-        if (!isLast) {
-          existing = current.find((n) => n.name === name && n.isFolder);
-        }
+      if (!existing && !isLast) {
+        existing = current.find((n) => n.name === name && n.isFolder);
       }
 
       if (!existing) {
@@ -44,14 +48,21 @@ function buildTree(entries: EntryMeta[]): TreeNode[] {
     }
   }
 
-  const sortNodes = (nodes: TreeNode[]) => {
+  const sortAndMarkCollisions = (nodes: TreeNode[]) => {
+    for (const folder of nodes) {
+      if (folder.isFolder) {
+        folder.hasEntrySibling = nodes.some(
+          (n) => !n.isFolder && n.name === folder.name
+        );
+      }
+    }
     nodes.sort((a, b) => {
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
-    nodes.forEach((n) => sortNodes(n.children));
+    nodes.forEach((n) => sortAndMarkCollisions(n.children));
   };
-  sortNodes(root);
+  sortAndMarkCollisions(root);
   return root;
 }
 
@@ -140,6 +151,9 @@ const TreeNodeView = memo(function TreeNodeView({
       <div
         class={`tree-item ${isSelected ? 'selected' : ''} ${node.isFolder && isExpanded ? 'expanded' : ''}`}
         style={{ paddingLeft: `${12 + depth * 16}px` }}
+        data-node-type={node.isFolder ? 'folder' : 'entry'}
+        data-path={node.path}
+        title={node.isFolder ? `Folder: ${node.path}` : node.path}
         onClick={handleClick}
         onContextMenu={handleContext}
         onTouchStart={handleTouchStart}
@@ -163,13 +177,15 @@ const TreeNodeView = memo(function TreeNodeView({
             <Key size={14} />
           )}
         </span>
-        <span class="name">{node.name}</span>
+        <span class="name">
+          {node.name}{node.isFolder && node.hasEntrySibling ? '/' : ''}
+        </span>
       </div>
       {node.isFolder && isExpanded && (
         <div class="tree-children">
           {node.children.map((child) => (
             <TreeNodeView
-              key={child.path}
+              key={treeNodeKey(child)}
               node={child}
               selectedPath={selectedPath}
               expandedFolders={expandedFolders}
@@ -243,7 +259,7 @@ export function TreeView({ entries, selectedPath, searchQuery, onSelect, onConte
     <div>
       {filtered.map((node) => (
         <TreeNodeView
-          key={node.path}
+          key={treeNodeKey(node)}
           node={node}
           selectedPath={selectedPath}
           expandedFolders={effectiveExpanded}
