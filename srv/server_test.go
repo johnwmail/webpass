@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1086,8 +1087,12 @@ func TestChangePasswordWith2FA(t *testing.T) {
 	expectStatus(t, login2faResp, http.StatusOK)
 	token := loginCookie(t, login2faResp)
 
-	// 5. Change password (requires CSRF)
-	changeBody := `{"current_password":"pass123456789","new_password":"newpass78901"}`
+	// 5. Change password (requires CSRF + existing second factor while 2FA is on)
+	if _, err := s.DB.Exec(`UPDATE users SET last_totp_step = 0 WHERE fingerprint = ?`, fp); err != nil {
+		t.Fatalf("reset totp step: %v", err)
+	}
+	changeCode, _ := totp.GenerateCode(totpSecret, time.Now())
+	changeBody := `{"current_password":"pass123456789","new_password":"newpass78901","current_code":"` + changeCode + `"}`
 	resp = doReqWithCSRF(t, ts, "POST", "/api/"+fp+"/password", changeBody, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
 
@@ -2676,7 +2681,8 @@ func TestRecoveryCodesPurgedOnAccountDelete(t *testing.T) {
 		t.Fatal("expected rotated auth cookie after TOTP confirm")
 	}
 
-	resp = doReqWithCSRF(t, ts, "DELETE", "/api/recoverydel1/account", `{"current_password":"password1234"}`, token, csrf)
+	deleteCode, _ := totp.GenerateCode(secret, time.Now())
+	resp = doReqWithCSRF(t, ts, "DELETE", "/api/recoverydel1/account", fmt.Sprintf(`{"current_password":"password1234","current_code":%q}`, deleteCode), token, csrf)
 	expectStatus(t, resp, http.StatusNoContent)
 	_ = resp.Body.Close()
 

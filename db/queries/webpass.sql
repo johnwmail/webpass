@@ -1,6 +1,6 @@
 -- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id)
-VALUES (?, ?, ?, ?);
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version)
+VALUES (?, ?, ?, ?, ?);
 
 -- name: GetUser :one
 SELECT * FROM users WHERE fingerprint = ?;
