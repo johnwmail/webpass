@@ -233,7 +233,19 @@ if [[ -n "$PRIVATE_KEY_FILE" ]]; then
 	fingerprint=$(gpg --homedir "$gpg_home" --batch --with-colons --list-secret-keys |
 		awk -F: '/^fpr:/ {print $10; exit}' || true)
 	[[ -n "$fingerprint" ]] || die "no secret key found in $PRIVATE_KEY_FILE"
-	export_keys "$gpg_home" "$fingerprint"
+	if grep -q '^-----BEGIN PGP PRIVATE KEY BLOCK-----' "$PRIVATE_KEY_FILE"; then
+		# Keep an already-armored private key verbatim. Exporting it again
+		# requires unlocking it through gpg-agent, which is flaky on some GnuPG
+		# builds when the key was just imported into a fresh home directory.
+		# The public key does not need the passphrase.
+		gpg --homedir "$gpg_home" --batch --armor --export "$fingerprint" >"$workdir/public.asc" ||
+			die "failed to export public key for $fingerprint"
+		cp "$PRIVATE_KEY_FILE" "$workdir/private.asc"
+		[[ -s "$workdir/public.asc" && -s "$workdir/private.asc" ]] ||
+			die "key export failed"
+	else
+		export_keys "$gpg_home" "$fingerprint"
+	fi
 elif [[ -n "$GPG_KEY" ]]; then
 	printf 'Using GnuPG key %s ...\n' "$GPG_KEY"
 	fingerprint=$(gpg --batch --with-colons --list-secret-keys "$GPG_KEY" 2>/dev/null |

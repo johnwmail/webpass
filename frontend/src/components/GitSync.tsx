@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
-import { getPublicKey, getDecryptedPrivateKey, getAccount } from '../lib/storage';
+import { getPublicKey, getStoredPrivateKey, getAccount } from '../lib/storage';
 import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey, decryptBinaryVerified } from '../lib/crypto';
 import { splitEntryContent } from '../lib/otp';
 import type { GitMergeChoice, GitMergeConflict, GitMergeResult } from '../lib/api';
@@ -396,7 +396,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
         setLoading(false);
         return;
       }
-      const armoredPrivateKey = await getDecryptedPrivateKey(fp, passphrase);
+      const armoredPrivateKey = await getStoredPrivateKey(fp);
       if (!armoredPrivateKey) {
         setError('Failed to get private key. Check passphrase.');
         setLoading(false);
@@ -478,7 +478,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found.');
 
-      const armoredPrivateKey = await getDecryptedPrivateKey(fp, previewPassphrase);
+      const armoredPrivateKey = await getStoredPrivateKey(fp);
       if (!armoredPrivateKey) throw new Error('Private key not found.');
 
       let privateKey;
@@ -629,7 +629,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
         return;
       }
 
-      const armoredPrivateKey = await getDecryptedPrivateKey(fp, passphrase);
+      const armoredPrivateKey = await getStoredPrivateKey(fp);
       if (!armoredPrivateKey) {
         setError('Failed to get private key. Check passphrase.');
         setLoading(false);
@@ -693,7 +693,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
         return;
       }
 
-      const armoredPrivateKey = await getDecryptedPrivateKey(fp, passphrase);
+      const armoredPrivateKey = await getStoredPrivateKey(fp);
       if (!armoredPrivateKey) {
         setError('Failed to get private key. Check passphrase.');
         setLoading(false);

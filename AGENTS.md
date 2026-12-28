@@ -362,6 +362,18 @@ client-side re-wrap:
  Disabling 2FA (`POST /totp/disable`) requires the login password plus a current
  TOTP code or an unused recovery code, and clears both the secret and the
  recovery codes; existing sessions stay valid.
+- When an account already has MFA (TOTP or a passkey), sensitive changes must
+ prove the existing factor in addition to the login password: `/totp/confirm`,
+ `/webauthn/register/begin`, `DELETE /webauthn/credentials/{id}`,
+ `/password` and `DELETE /account` accept `current_code` (TOTP or recovery) or
+ `mfa_reauth_token` from `POST /webauthn/reauth/{begin,finish}`. TOTP codes
+ used for these checks and for `/totp/disable` are atomically consumed
+ (`ClaimTOTPStep` / `MarkRecoveryCodeUsed`) so they cannot be replayed.
+- `webpass_csrf` is host-only (never sends `COOKIE_DOMAIN`) and CSRF validation
+ only accepts the `X-CSRF-Token` header; there is no form-field fallback.
+- New accounts start with a random non-zero `session_version`, so a JWT from a
+ deleted account never becomes valid again if the same fingerprint is
+ re-registered.
 - Never send private keys to server
 - Authenticated API calls must go through `ApiClient.guardedFetch`: it dispatches
   `session-expired` on 401 and refreshes the idle clock (`onActivity`) on success.

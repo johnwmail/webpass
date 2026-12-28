@@ -274,7 +274,10 @@ test.describe('Authentication', () => {
     await expect(page.getByTestId('totp-enabled-notice')).toBeVisible({ timeout: 10000 });
     await expect(page.getByRole('button', { name: /Enable 2FA/ })).toHaveCount(0);
 
-    // Disable 2FA with the login password and a current authenticator code.
+    // Disable 2FA with the login password and an unused authenticator code.
+    // The login code was already claimed; wait for a fresh time step so replay
+    // protection does not reject the disable request.
+    await page.waitForTimeout(30000 - (Date.now() % 30000) + 1000);
     await page.getByTestId('disable-2fa').click();
     await page.getByPlaceholder('Enter login password').fill(testUser.password);
     await page.getByPlaceholder('6-digit code or recovery code').fill(totp.generate());

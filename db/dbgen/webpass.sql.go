@@ -43,15 +43,16 @@ func (q *Queries) ClaimTOTPStep(ctx context.Context, arg ClaimTOTPStepParams) (i
 }
 
 const createUser = `-- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id)
-VALUES (?, ?, ?, ?)
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version)
+VALUES (?, ?, ?, ?, ?)
 `
 
 type CreateUserParams struct {
-	Fingerprint  string  `json:"fingerprint"`
-	PasswordHash string  `json:"password_hash"`
-	PublicKey    string  `json:"public_key"`
-	GpgID        *string `json:"gpg_id"`
+	Fingerprint    string  `json:"fingerprint"`
+	PasswordHash   string  `json:"password_hash"`
+	PublicKey      string  `json:"public_key"`
+	GpgID          *string `json:"gpg_id"`
+	SessionVersion int64   `json:"session_version"`
 }
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
@@ -60,6 +61,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 		arg.PasswordHash,
 		arg.PublicKey,
 		arg.GpgID,
+		arg.SessionVersion,
 	)
 	return err
 }

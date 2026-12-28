@@ -232,6 +232,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/finish", s.requireAuth(s.handleWebAuthnRegisterFinish))
 	mux.HandleFunc("GET /api/{fingerprint}/webauthn/credentials", s.requireAuth(s.handleListWebAuthnCredentials))
 	mux.HandleFunc("DELETE /api/{fingerprint}/webauthn/credentials/{id}", s.requireAuth(s.reauthRateLimit(s.handleDeleteWebAuthnCredential)))
+	// Step-up passkey assertion used before sensitive MFA changes.
+	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthBegin)))
+	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/finish", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthFinish)))
 	// Temporary, client-encrypted key transfer between devices. Authenticate
 	// first so unauthenticated requests cannot exhaust a victim's budget.
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
@@ -613,8 +616,9 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					HttpOnly: false,
 					Secure:   true,
 					SameSite: http.SameSiteStrictMode,
-					Domain:   s.cookieDomain,
-					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
+					// Deliberately host-only (no COOKIE_DOMAIN): a sibling
+					// subdomain must not be able to read the CSRF token.
+					MaxAge: int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
@@ -627,12 +631,9 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 		// attaches the session cookie automatically even on cross-site forms.
 		// An Authorization header does not bypass this check.
 
-		// For state-changing requests (POST, PUT, DELETE, PATCH), validate CSRF token
+		// For state-changing requests (POST, PUT, DELETE, PATCH), validate CSRF token.
+		// Only the custom header is accepted: a cross-site HTML form cannot set it.
 		token := r.Header.Get(csrfTokenHeader)
-		if token == "" {
-			// Also check form parameter as fallback
-			token = r.FormValue("csrf_token")
-		}
 		if token == "" {
 			slog.Warn("CSRF validation failed: missing CSRF token",
 				"method", r.Method,
@@ -928,10 +929,11 @@ func rateLimitScope(path string) string {
 	switch {
 	case path == "/api":
 		return "register"
-	case strings.HasSuffix(path, "/login/2fa"):
-		return "login2fa"
-	case strings.HasSuffix(path, "/login/recovery"):
-		return "recovery"
+	case strings.HasSuffix(path, "/login/2fa"),
+		strings.HasSuffix(path, "/login/recovery"):
+		// These endpoints verify the login password; share the login budget
+		// so they cannot multiply password-guessing attempts.
+		return "login"
 	case strings.HasSuffix(path, "/key-transfer/envelope"):
 		return "keytransferfetch"
 	case strings.HasSuffix(path, "/key-transfer/request"):
@@ -945,7 +947,10 @@ func rateLimitScope(path string) string {
 	case strings.HasSuffix(path, "/key-transfer"):
 		return "keytransfer"
 	case strings.HasSuffix(path, "/login/webauthn/begin"), strings.HasSuffix(path, "/login/webauthn/finish"):
-		return "webauthn"
+		// begin verifies the login password; share the login budget with the
+		// other password-checking endpoints. finish has no password check but
+		// completing a login refunds the budget below.
+		return "login"
 	case strings.HasSuffix(path, "/login"):
 		return "login"
 	case path == "/api/registration/validate":
@@ -1307,11 +1312,18 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sessionVersion, err := newSessionVersion()
+	if err != nil {
+		slog.Error("create session version", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	if err := s.Q.CreateUser(r.Context(), dbgen.CreateUserParams{
-		Fingerprint:  fp,
-		PasswordHash: string(hash),
-		PublicKey:    body.PublicKey,
-		GpgID:        &fp,
+		Fingerprint:    fp,
+		PasswordHash:   string(hash),
+		PublicKey:      body.PublicKey,
+		GpgID:          &fp,
+		SessionVersion: sessionVersion,
 	}); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			jsonError(w, "user already exists", http.StatusConflict)
@@ -1606,7 +1618,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 	// Rotate the CSRF cookie instead of clearing it: the SPA stays on the
 	// same page after logout and needs a token for the next login. The CSRF
-	// cookie is a double-submit token, not an authentication credential.
+	// cookie is a double-submit token, not an authentication credential and
+	// is deliberately host-only (no COOKIE_DOMAIN).
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
 		Value:    generateCSRFToken(),
@@ -1614,7 +1627,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: false,
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
 		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
@@ -1675,6 +1687,8 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		Secret          string `json:"secret"`
 		Code            string `json:"code"`
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1692,6 +1706,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	// Replacing/adding a second factor must prove the existing factor when
+	// one is already configured (prevents stolen-session + password takeover).
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
 		return
 	}
 
@@ -2014,6 +2033,8 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -2033,6 +2054,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
 		return
 	}
 
@@ -2121,6 +2145,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("Permanently Delete Account: user and entries removed from database", "fingerprint", fp)
+	s.clearAuthCookie(w, r)
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2147,6 +2172,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		logFailure("invalid_json")
@@ -2177,6 +2204,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		logFailure("invalid_current_password")
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
+		logFailure("mfa_required")
 		return
 	}
 

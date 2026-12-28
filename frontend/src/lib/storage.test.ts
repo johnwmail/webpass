@@ -20,7 +20,7 @@ import {
   savePublicKey,
   getPublicKey,
   savePrivateKey,
-  getDecryptedPrivateKey,
+  getStoredPrivateKey,
 } from './storage';
 
 describe('Account CRUD', () => {
@@ -235,7 +235,7 @@ describe('PGP Key Storage', () => {
     const privKey = '-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate\n-----END PGP PRIVATE KEY BLOCK-----';
 
     await savePrivateKey(fp, privKey);
-    const retrieved = await getDecryptedPrivateKey(fp, 'any-passphrase');
+    const retrieved = await getStoredPrivateKey(fp);
     expect(retrieved).toBe(privKey);
   });
 
@@ -252,12 +252,12 @@ describe('PGP Key Storage', () => {
     };
 
     await saveAccount(account);
-    const retrieved = await getDecryptedPrivateKey(fp, 'any-passphrase');
+    const retrieved = await getStoredPrivateKey(fp);
     expect(retrieved).toBe(privKey);
   });
 
   it('returns null for missing private key', async () => {
-    const retrieved = await getDecryptedPrivateKey('nonexistent', 'pass');
+    const retrieved = await getStoredPrivateKey('nonexistent');
     expect(retrieved).toBeNull();
   });
 });
