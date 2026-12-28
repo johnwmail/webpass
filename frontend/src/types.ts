@@ -39,7 +39,6 @@ export interface EntryContent {
 // Session state
 export interface SessionState {
   fingerprint: string | null;
-  token: string | null;
   expiresAt: number | null;
   /** Epoch ms of this tab's last API request (idle-limit display only). */
   lastActivity?: number | null;

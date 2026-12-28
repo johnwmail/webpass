@@ -28,12 +28,16 @@ jobs:
 
       - name: Set short SHA for non-tag builds
         id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            echo "version=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            echo "version=${REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-            echo "version=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
+            SHORT_SHA=$(echo "$COMMIT_SHA" | cut -c1-7)
+            echo "version=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build frontend
@@ -50,23 +54,25 @@ jobs:
         id: check-project
         run: |
           echo "Checking if Cloudflare Pages project exists..."
-          if wrangler pages project list 2>/dev/null | grep -q "${{ vars.CLOUDFLARE_PAGES_PROJECT }}"; then
-            echo "project_exists=true" >> $GITHUB_OUTPUT
+          if wrangler pages project list 2>/dev/null | grep -Fq "$CLOUDFLARE_PAGES_PROJECT"; then
+            echo "project_exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "project_exists=false" >> $GITHUB_OUTPUT
+            echo "project_exists=false" >> "$GITHUB_OUTPUT"
           fi
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
 
       - name: Create Pages project if not exists
         if: steps.check-project.outputs.project_exists == 'false'
         run: |
-          echo "Creating Cloudflare Pages project: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}"
-          wrangler pages project create ${{ vars.CLOUDFLARE_PAGES_PROJECT }} --production-branch main
+          echo "Creating Cloudflare Pages project: $CLOUDFLARE_PAGES_PROJECT"
+          wrangler pages project create "$CLOUDFLARE_PAGES_PROJECT" --production-branch main
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
 
       - name: Deploy to Cloudflare Pages (Production)
         if: github.event_name == 'push'

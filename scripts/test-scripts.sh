@@ -156,18 +156,20 @@ ok "import-passstore --dry-run"
 grep -q 'Imported    : 2 entries' "$WORK/import.log" || fail "expected 2 imported entries"
 ok "import-passstore uploaded 2 entries"
 
-TOKEN_A=$(curl -sS -X POST "http://127.0.0.1:$PORT1/api/$FPR_A/login" \
-	-H 'Content-Type: application/json' \
-	-d "$(jq -nc --arg pw "$LOGIN_PW" '{password: $pw}')" | jq -r '.token // empty')
-[[ -n "$TOKEN_A" ]] || fail "login did not return a bearer token"
-paths=$(curl -sS "http://127.0.0.1:$PORT1/api/$FPR_A/entries" \
-	-H "Authorization: Bearer $TOKEN_A" | jq -r '.entries[].path')
+COOKIE_JAR_A="$WORK/cookies-a.txt"
+curl -sS -c "$COOKIE_JAR_A" -b "$COOKIE_JAR_A" "http://127.0.0.1:$PORT1/api/health" >/dev/null
+CSRF_A=$(awk '$6 == "webpass_csrf" {print $7}' "$COOKIE_JAR_A" | tail -1)
+[[ -n "$CSRF_A" ]] || fail "login did not receive a CSRF cookie"
+curl -sS -c "$COOKIE_JAR_A" -b "$COOKIE_JAR_A" -X POST "http://127.0.0.1:$PORT1/api/$FPR_A/login" \
+	-H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF_A" \
+	-d "$(jq -nc --arg pw "$LOGIN_PW" '{password: $pw}')" >/dev/null
+grep -q 'webpass_auth' "$COOKIE_JAR_A" || fail "login did not set the session cookie"
+paths=$(curl -sS -b "$COOKIE_JAR_A" "http://127.0.0.1:$PORT1/api/$FPR_A/entries" | jq -r '.entries[].path')
 grep -qx 'foo/example.com' <<<"$paths" || fail "foo/example.com not listed"
 grep -qx 'Email/gmail' <<<"$paths" || fail "Email/gmail not listed"
 ok "imported entries are listed"
 
-plaintext=$(curl -sS "http://127.0.0.1:$PORT1/api/$FPR_A/entries/foo/example.com" \
-	-H "Authorization: Bearer $TOKEN_A" |
+plaintext=$(curl -sS -b "$COOKIE_JAR_A" "http://127.0.0.1:$PORT1/api/$FPR_A/entries/foo/example.com" |
 	gpg --homedir "$KEY_HOME" --batch --quiet --pinentry-mode loopback \
 		--passphrase-fd 3 --decrypt 3<<<"$PGP_PASS") ||
 	fail "could not decrypt imported entry"

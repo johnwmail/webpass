@@ -499,9 +499,5 @@ func (s *Server) handleLoginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	s.setAuthCookie(w, r, token)
 	s.audit(r, fp, "login_webauthn_success", "")
 
-	if s.cookieAuth {
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }

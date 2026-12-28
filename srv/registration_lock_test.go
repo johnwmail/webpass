@@ -76,6 +76,7 @@ func TestRegistrationCodeGlobalLockout(t *testing.T) {
 	expectStatus(t, validate(currentRegistrationCode(t)), http.StatusTooManyRequests)
 
 	// Registration is locked as well.
+	csrf := getCSRFToken(t, ts)
 	req, err := http.NewRequest("POST", ts.URL+"/api",
 		strings.NewReader(`{"password":"password1234","public_key":"pk","fingerprint":"lock1"}`))
 	if err != nil {
@@ -83,6 +84,8 @@ func TestRegistrationCodeGlobalLockout(t *testing.T) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Registration-Code", currentRegistrationCode(t))
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/"})
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

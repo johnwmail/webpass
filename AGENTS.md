@@ -121,7 +121,6 @@ npm run typecheck
 | `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest (optional; auto-generated as `data_encryption.key` next to the DB). Back it up with the DB. |
 | `SESSION_HARDLIMIT_MINUTES` | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | Inactivity limit in minutes (default: 5, range: 1-60): no API request for this long ends the session; injected into `index.html` (`session-idle-seconds`) and shown in the footer next to the hard limit |
-| `COOKIE_AUTH_ENABLED` | **Required for production** (`true`): httpOnly `Secure` session cookie, survives reloads, needs HTTPS (localhost exempt). Default `false` = bearer mode (token in JS memory only, reload logs out): local dev/tests only. docker-compose defaults it to `true` |
 | `PGP_KEY_TIMEOUT_SECONDS` | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 
 ## Database

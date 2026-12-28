@@ -72,7 +72,6 @@ export function Welcome({ onSetup, onLogin }: Props) {
       const account = await getAccount(selectedFp);
       session.activate({
         fingerprint: selectedFp,
-        token: result.token || '',
         apiUrl: pendingApiUrl,
         publicKey: account?.publicKey || '',
         expiresAt: result.expires_at ?? null,
@@ -123,7 +122,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
       api.fingerprint = selectedFp;
 
       if (needs2fa) {
-        let result: { token?: string; expires_at?: number };
+        let result: { expires_at?: number };
         if (useRecovery) {
           if (!recoveryCode) {
             setError('Enter a recovery code');
@@ -141,7 +140,6 @@ export function Welcome({ onSetup, onLogin }: Props) {
         }
         session.activate({
           fingerprint: selectedFp,
-          token: result.token || '',
           apiUrl,
           publicKey: account.publicKey,
           expiresAt: result.expires_at ?? null,
@@ -158,11 +156,8 @@ export function Welcome({ onSetup, onLogin }: Props) {
           setLoading(false);
           return;
         }
-        // With cookie auth, token might not be in response (it's in the cookie)
-        // Use empty string if token is not provided (cookie will be used for auth)
         session.activate({
           fingerprint: selectedFp,
-          token: result.token || '',
           apiUrl,
           publicKey: account.publicKey,
           expiresAt: result.expires_at ?? null,
