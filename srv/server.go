@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -55,7 +56,6 @@ type Server struct {
 	bgOnce        sync.Once
 	hardLimit     time.Duration // hard limit (max session time)
 	softLimit     time.Duration // soft limit (browser closed detection)
-	cookieAuth    bool          // whether to use httpOnly cookies instead of localStorage
 	cookieDomain  string        // optional cookie domain
 	bcryptCost    int           // bcrypt cost factor for password hashing
 	maxBodyBytes  int64         // maximum accepted request body size in bytes
@@ -102,15 +102,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
-	// Check if cookie-based auth is enabled (default: false for local dev without HTTPS)
-	cookieAuthEnv := strings.TrimSpace(os.Getenv("COOKIE_AUTH_ENABLED"))
-	cookieAuth := cookieAuthEnv == "1" || strings.EqualFold(cookieAuthEnv, "true")
-	if cookieAuth {
-		// Cookies are always Secure; browsers accept them on loopback HTTP but
-		// reject them on plain-HTTP non-loopback origins.
-		slog.Info("cookie auth enabled; session cookies are Secure and require HTTPS (localhost is exempt)")
-	}
-
 	// Cookie domain (optional)
 	cookieDomain := strings.TrimSpace(os.Getenv("COOKIE_DOMAIN"))
 
@@ -155,7 +146,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		DB:                   wdb,
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
-		cookieAuth:           cookieAuth,
 		cookieDomain:         cookieDomain,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
@@ -441,6 +431,10 @@ func (s *Server) httpsRedirectMiddleware(next http.Handler) http.Handler {
 			"Behind a reverse proxy, set TRUSTED_PROXIES to the proxy address.")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isValidHostHeader(r.Host) {
+			http.Error(w, "invalid host", http.StatusBadRequest)
+			return
+		}
 		if isHTTPSRequest(r) || isLocalRequestHost(r.Host) {
 			next.ServeHTTP(w, r)
 			return
@@ -451,6 +445,33 @@ func (s *Server) httpsRedirectMiddleware(next http.Handler) http.Handler {
 		}
 		http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 	})
+}
+
+// isValidHostHeader rejects Host values that could break out of the redirect
+// URL (userinfo, path, query, fragment, whitespace or control characters).
+func isValidHostHeader(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune(`/\@?#"'<>%`, r) {
+			return false
+		}
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil || u.Host != host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Hostname() == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 func isLocalRequestHost(hostport string) bool {
@@ -479,7 +500,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			if allowed[origin] {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-Registration-Code")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
@@ -559,6 +580,12 @@ const csrfTokenHeader = "X-CSRF-Token"
 // csrfTokenCookie is the name of the cookie holding the CSRF token
 const csrfTokenCookie = "webpass_csrf"
 
+// csrfTokenCookieMaxAge keeps the double-submit token alive across a long
+// browser session. It is not an authentication credential; the auth cookie
+// keeps its own, shorter lifetime. The SPA stays on one page while the auth
+// session expires and needs a fresh-enough CSRF token for the next login.
+const csrfTokenCookieMaxAge = 24 * time.Hour
+
 // generateCSRFToken creates a random CSRF token
 func generateCSRFToken() string {
 	b := make([]byte, 32)
@@ -587,7 +614,7 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					Secure:   true,
 					SameSite: http.SameSiteStrictMode,
 					Domain:   s.cookieDomain,
-					MaxAge:   int(s.hardLimit.Seconds()),
+					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
@@ -595,19 +622,10 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Skip CSRF only in bearer-token mode. In cookie mode the browser
-		// attaches credentials automatically, so the token must be validated
-		// even if an Authorization header is also present.
-		if !s.cookieAuth && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Authentication endpoints where the user isn't logged in yet.
-		if isCSRFExempt(r.Method, r.URL.Path) {
-			next.ServeHTTP(w, r)
-			return
-		}
+		// Every state-changing request, including login, logout and
+		// registration, must present the double-submit token: the browser
+		// attaches the session cookie automatically even on cross-site forms.
+		// An Authorization header does not bypass this check.
 
 		// For state-changing requests (POST, PUT, DELETE, PATCH), validate CSRF token
 		token := r.Header.Get(csrfTokenHeader)
@@ -650,22 +668,6 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// csrfExemptLoginPath matches POST /api/{fingerprint}/login and its 2FA,
-// recovery and passkey steps exactly, so e.g. an entry named ".../login" is
-// not exempt.
-var csrfExemptLoginPath = regexp.MustCompile(`^/api/[^/]+/login(/2fa|/recovery|/webauthn/begin|/webauthn/finish)?$`)
-
-func isCSRFExempt(method, path string) bool {
-	if method != http.MethodPost {
-		return false
-	}
-	switch path {
-	case "/api", "/api/logout", "/api/registration/validate":
-		return true
-	}
-	return csrfExemptLoginPath.MatchString(path)
-}
-
 // compareTokenSecure performs constant-time comparison to prevent timing attacks
 func compareTokenSecure(a, b string) bool {
 	if len(a) != len(b) {
@@ -676,7 +678,7 @@ func compareTokenSecure(a, b string) bool {
 
 func parseCORSOrigins(raw string) map[string]bool {
 	if raw == "" {
-		return nil // nil = allow all
+		return nil // deny by default: same-origin only
 	}
 	m := make(map[string]bool)
 	for _, o := range strings.Split(raw, ",") {
@@ -1049,21 +1051,11 @@ func (s *Server) parseToken(tokenStr string) (string, int64, error) {
 }
 
 func (s *Server) verifyToken(r *http.Request) (string, int64, error) {
-	// Try cookie first (when cookie auth is enabled)
-	if s.cookieAuth {
-		cookie, err := r.Cookie("webpass_auth")
-		if err == nil && cookie.Value != "" {
-			return s.parseToken(cookie.Value)
-		}
+	cookie, err := r.Cookie("webpass_auth")
+	if err != nil || cookie.Value == "" {
 		return "", 0, fmt.Errorf("missing auth cookie")
 	}
-
-	// Fallback to Authorization header (when cookie auth is disabled)
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		return "", 0, fmt.Errorf("missing bearer token")
-	}
-	return s.parseToken(strings.TrimPrefix(auth, "Bearer "))
+	return s.parseToken(cookie.Value)
 }
 
 // checkSessionLimits verifies the session hasn't exceeded hard or soft limits,
@@ -1132,10 +1124,6 @@ func isHTTPSRequest(r *http.Request) bool {
 
 // setAuthCookie sets the httpOnly authentication cookie
 func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
-	if !s.cookieAuth {
-		return
-	}
-
 	cookie := http.Cookie{
 		Name:     "webpass_auth",
 		Value:    token,
@@ -1493,16 +1481,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set httpOnly cookie
+	// Set httpOnly cookie. The JWT is never exposed to JavaScript.
 	s.setAuthCookie(w, r, token)
-
-	if s.cookieAuth {
-		// Never expose the JWT to JavaScript when httpOnly cookies are in use.
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	// Bearer-token mode: return the token for the Authorization header.
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,16 +1588,9 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set httpOnly cookie
+	// Set httpOnly cookie. The JWT is never exposed to JavaScript.
 	s.setAuthCookie(w, r, token)
-
-	if s.cookieAuth {
-		// Never expose the JWT to JavaScript when httpOnly cookies are in use.
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	// Bearer-token mode: return the token for the Authorization header.
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,18 +1604,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 	s.clearAuthCookie(w, r)
 
-	// Clear the CSRF cookie as well so a new one is issued on the next GET.
-	// The CSRF cookie is a double-submit token, not an authentication
-	// credential.
+	// Rotate the CSRF cookie instead of clearing it: the SPA stays on the
+	// same page after logout and needs a token for the next login. The CSRF
+	// cookie is a double-submit token, not an authentication credential.
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
-		Value:    "",
+		Value:    generateCSRFToken(),
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 		Domain:   s.cookieDomain,
-		MaxAge:   -1,
+		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
 
@@ -1807,13 +1781,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setAuthCookie(w, r, token)
 
-	resp := map[string]any{"enabled": true, "recovery_codes": codes}
-	if s.cookieAuth {
-		resp["expires_at"] = time.Now().Add(s.hardLimit).Unix()
-	} else {
-		resp["token"] = token
-	}
-	jsonOK(w, resp)
+	jsonOK(w, map[string]any{
+		"enabled":        true,
+		"recovery_codes": codes,
+		"expires_at":     time.Now().Add(s.hardLimit).Unix(),
+	})
 }
 
 // rotateSession bumps the user's session version (invalidating all existing
@@ -2421,7 +2393,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			return
 		}
 		slog.Error("IMPORT JSON: decode failed", "fingerprint", fp, "error", err)
-		jsonError(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		jsonError(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 
@@ -2446,7 +2418,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Warn("IMPORT JSON: rejected invalid path", "fingerprint", fp, "path", e.Path, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  e.Path,
-				"error": "Invalid path: " + err.Error(),
+				"error": "invalid path",
 			})
 			continue
 		}
@@ -2466,7 +2438,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Error("IMPORT JSON: content parse failed", "fingerprint", fp, "path", cleanPath, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  cleanPath,
-				"error": "Invalid content format: " + err.Error(),
+				"error": "invalid content format",
 			})
 			continue
 		}
@@ -2486,7 +2458,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Error("IMPORT JSON: upsert failed", "fingerprint", fp, "path", cleanPath, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  cleanPath,
-				"error": err.Error(),
+				"error": "internal error",
 			})
 		} else {
 			count++
@@ -2514,22 +2486,39 @@ func parseImportContent(content any) ([]byte, error) {
 	case string:
 		// Check if it's armored PGP
 		if strings.HasPrefix(v, "-----BEGIN PGP MESSAGE-----") {
-			// Armored PGP text - decode from base64 internally
-			// Remove armor headers and footers
-			lines := strings.Split(v, "\n")
+			// Armored PGP text: skip armor headers (Version, Comment, ...)
+			// and the CRC-24 checksum line, then decode the base64 body.
+			lines := strings.Split(strings.ReplaceAll(v, "\r\n", "\n"), "\n")
 			var base64Lines []string
+			sawBegin := false
 			inBody := false
-			for _, line := range lines {
-				if strings.HasPrefix(line, "-----BEGIN") || strings.HasPrefix(line, "-----END") {
-					inBody = true
+			for _, rawLine := range lines {
+				line := strings.TrimSpace(rawLine)
+				if strings.HasPrefix(line, "-----BEGIN PGP MESSAGE-----") {
+					sawBegin = true
 					continue
 				}
-				if inBody && line != "" {
-					base64Lines = append(base64Lines, line)
+				if sawBegin && strings.HasPrefix(line, "-----END PGP MESSAGE-----") {
+					break
 				}
+				if !sawBegin {
+					continue
+				}
+				if !inBody {
+					if line == "" {
+						inBody = true
+					}
+					continue
+				}
+				if line == "" || strings.HasPrefix(line, "=") {
+					continue
+				}
+				base64Lines = append(base64Lines, line)
 			}
-			base64Data := strings.Join(base64Lines, "")
-			return base64.StdEncoding.DecodeString(base64Data)
+			if len(base64Lines) == 0 {
+				return nil, fmt.Errorf("empty armored pgp content")
+			}
+			return base64.StdEncoding.DecodeString(strings.Join(base64Lines, ""))
 		}
 		// Assume it's base64-encoded binary
 		return base64.StdEncoding.DecodeString(v)
@@ -2546,7 +2535,7 @@ func (s *Server) handleImportTarGz(w http.ResponseWriter, r *http.Request, fp st
 	gr, err := gzip.NewReader(r.Body)
 	if err != nil {
 		slog.Error("IMPORT TAR.GZ: gzip decode failed", "fingerprint", fp, "error", err)
-		jsonError(w, "invalid gzip: "+err.Error(), http.StatusBadRequest)
+		jsonError(w, "invalid gzip", http.StatusBadRequest)
 		return
 	}
 	defer func() { _ = gr.Close() }()

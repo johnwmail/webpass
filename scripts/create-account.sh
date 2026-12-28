@@ -176,6 +176,7 @@ case "$mode" in
 esac
 
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/webpass-account.XXXXXX")
+cookie_jar="$workdir/cookies.txt"
 gpg_home=""
 
 cleanup() {
@@ -276,7 +277,14 @@ printf '%s' "$LOGIN_PASSWORD" >"$workdir/login_password"
 payload=$(jq -n --rawfile pw "$workdir/login_password" --rawfile pub "$public_file" \
 	--arg fp "$fingerprint" '{password: $pw, public_key: $pub, fingerprint: $fp}')
 
-curl_args=(-sS --max-time 30 -X POST "$BASE_URL/api" -H 'Content-Type: application/json')
+# Registration and login require the double-submit CSRF token alongside the
+# cookie jar. Fetch a CSRF cookie first.
+curl -sS -c "$cookie_jar" -b "$cookie_jar" "$BASE_URL/api/health" >/dev/null 2>&1 || true
+csrf=$(awk '$6 == "webpass_csrf" {print $7}' "$cookie_jar" 2>/dev/null | tail -1)
+[[ -n "$csrf" ]] || die "failed to obtain a CSRF token from $BASE_URL"
+
+curl_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api"
+	-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf")
 [[ -n "$REGISTRATION_CODE" ]] && curl_args+=(-H "X-Registration-Code: $REGISTRATION_CODE")
 
 response=$(printf '%s' "$payload" | curl "${curl_args[@]}" --data-binary @- -w $'\n%{http_code}')
@@ -290,8 +298,9 @@ esac
 
 printf 'Verifying login ...\n'
 login_payload=$(jq -n --rawfile pw "$workdir/login_password" '{password: $pw}')
-login_response=$(curl -sS --max-time 30 -X POST "$BASE_URL/api/$fingerprint/login" \
-	-H 'Content-Type: application/json' --data-binary "$login_payload" -w $'\n%{http_code}')
+login_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api/$fingerprint/login"
+	-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf")
+login_response=$(curl "${login_args[@]}" --data-binary "$login_payload" -w $'\n%{http_code}')
 login_code="${login_response##*$'\n'}"
 [[ "$login_code" == 200 ]] ||
 	die "account created but the login test failed (HTTP $login_code): ${login_response%$'\n'*}"

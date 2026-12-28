@@ -72,19 +72,24 @@ jobs:
 
             # Registration + login + entry round-trip exercise SQLite/WAL,
             # bcrypt, JSON and the pledged network/filesystem paths.
-            curl -fsS -X POST http://127.0.0.1:18080/api \
-              -H 'Content-Type: application/json' \
+            JAR="$WORK/cookies.txt"
+            curl -fsS -c "$JAR" -b "$JAR" http://127.0.0.1:18080/api/health >/dev/null
+            CSRF=$(awk '$6 == "webpass_csrf" {print $7}' "$JAR" | tail -1)
+            [ -n "$CSRF" ] || { cat "$WORK/server.log"; exit 1; }
+
+            curl -fsS -c "$JAR" -b "$JAR" -X POST http://127.0.0.1:18080/api \
+              -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
               -d '{"password":"password1234","public_key":"smoke","fingerprint":"SMOKE01"}' >/dev/null
 
-            TOKEN=$(curl -fsS -X POST http://127.0.0.1:18080/api/SMOKE01/login \
-              -H 'Content-Type: application/json' \
-              -d '{"password":"password1234"}' | jq -r '.token')
-            [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] || { cat "$WORK/server.log"; exit 1; }
+            curl -fsS -c "$JAR" -b "$JAR" -X POST http://127.0.0.1:18080/api/SMOKE01/login \
+              -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
+              -d '{"password":"password1234"}' >/dev/null
+            grep -q 'webpass_auth' "$JAR" || { cat "$WORK/server.log"; exit 1; }
 
-            curl -fsS -X PUT http://127.0.0.1:18080/api/SMOKE01/entries/smoke \
-              -H "Authorization: Bearer $TOKEN" \
+            curl -fsS -c "$JAR" -b "$JAR" -X PUT http://127.0.0.1:18080/api/SMOKE01/entries/smoke \
+              -H "X-CSRF-Token: $CSRF" \
               --data-binary 'encrypted-smoke-blob' >/dev/null
-            curl -fsS http://127.0.0.1:18080/api/SMOKE01/entries/smoke \
-              -H "Authorization: Bearer $TOKEN" | grep -q 'encrypted-smoke-blob'
+            curl -fsS -b "$JAR" http://127.0.0.1:18080/api/SMOKE01/entries/smoke |
+              grep -q 'encrypted-smoke-blob'
 
             echo "OpenBSD pledge/unveil smoke test passed"

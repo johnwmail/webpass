@@ -67,7 +67,6 @@ export type GitMergeResult =
 
 export class ApiClient {
   baseUrl: string;
-  token: string | null = null; // Kept for backward compatibility, not used for auth
   fingerprint: string = '';
   /** Set to true once the session is fully activated (user logged in). */
   authenticated = false;
@@ -103,11 +102,9 @@ export class ApiClient {
   private headers(binary = false): Record<string, string> {
     const h: Record<string, string> = {};
     if (!binary) h['Content-Type'] = 'application/json';
-    // Send Authorization header for backward compatibility with Bearer token auth
-    // When server uses cookie auth, browser sends cookie automatically via credentials: 'include'
-    if (this.token) h['Authorization'] = `Bearer ${this.token}`;
-    
-    // Add CSRF token for state-changing requests
+
+    // The session cookie is httpOnly and sent automatically by the browser;
+    // state-changing requests also echo the CSRF cookie in this header.
     const csrfToken = this.getCsrfToken();
     if (csrfToken) {
       h['X-CSRF-Token'] = csrfToken;
@@ -250,7 +247,6 @@ export class ApiClient {
   async login(
     password: string
   ): Promise<{
-    token?: string;
     requires_2fa?: boolean;
     totp?: boolean;
     webauthn?: boolean;
@@ -293,7 +289,7 @@ export class ApiClient {
   async login2fa(
     password: string,
     code: string
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/2fa`),
       {
@@ -327,7 +323,7 @@ export class ApiClient {
   async loginRecovery(
     password: string,
     recoveryCode: string
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/recovery`),
       {
@@ -381,7 +377,7 @@ export class ApiClient {
   async webauthnLoginFinish(
     challengeId: string,
     credential: unknown
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/webauthn/finish`),
       {
@@ -749,7 +745,7 @@ export class ApiClient {
     secret: string,
     code: string,
     password: string
-  ): Promise<{ enabled: boolean; token?: string; expires_at?: number; recovery_codes?: string[] }> {
+  ): Promise<{ enabled: boolean; expires_at?: number; recovery_codes?: string[] }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/totp/confirm`),
       {

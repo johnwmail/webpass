@@ -1,7 +1,6 @@
 /**
  * API helpers for E2E test setup and teardown.
- * Supports both cookie-based auth and Bearer token auth.
- * Uses a simple cookie jar to persist cookies between requests.
+ * Uses cookie-based auth and a simple cookie jar to persist cookies.
  */
 
 const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
@@ -50,8 +49,14 @@ export async function ensureCsrfCookie(user: TestUser): Promise<void> {
   // Make a simple GET request to get a CSRF cookie
   // Use the checkUserExists endpoint which returns 200 or 404 but still sets cookies
   try {
+    const headers: Record<string, string> = {};
+    const cookieHeader = getCookieHeader(user.fingerprint);
+    if (cookieHeader) {
+      headers['Cookie'] = cookieHeader;
+    }
     const response = await fetch(`${BASE_URL}/api/${user.fingerprint}`, {
       method: 'GET',
+      headers,
     });
     extractCookies(user.fingerprint, response.headers);
   } catch {
@@ -74,10 +79,12 @@ function addCsrfHeader(fingerprint: string, headers: Record<string, string>): vo
  * Extract cookies from response and store in user's jar.
  */
 function extractCookies(fingerprint: string, headers: Headers) {
-  const setCookie = headers.get('set-cookie');
-  if (setCookie) {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const cookies = typeof getSetCookie === 'function'
+    ? getSetCookie.call(headers)
+    : (headers.get('set-cookie') ? [headers.get('set-cookie')!] : []);
+  if (cookies.length > 0) {
     const jar = getUserCookieJar(fingerprint);
-    const cookies = setCookie.split(',');
     for (const cookie of cookies) {
       const match = cookie.match(/^([^=;]+)=([^;]+)/);
       if (match) {
@@ -95,10 +102,11 @@ export function clearUserCookies(fingerprint: string): void {
 }
 
 /**
- * Login via API and return the JWT token.
- * Also sets auth cookie if server uses cookie auth.
+ * Login via API. The server sets the httpOnly webpass_auth cookie.
  */
-export async function apiLogin(user: TestUser): Promise<string> {
+export async function apiLogin(user: TestUser): Promise<void> {
+  // Cookie mode requires the double-submit CSRF token even for login.
+  await ensureCsrfCookie(user);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -106,6 +114,7 @@ export async function apiLogin(user: TestUser): Promise<string> {
   if (cookieHeader) {
     headers['Cookie'] = cookieHeader;
   }
+  addCsrfHeader(user.fingerprint, headers);
 
   const response = await fetch(`${BASE_URL}/api/${user.fingerprint}/login`, {
     method: 'POST',
@@ -120,8 +129,7 @@ export async function apiLogin(user: TestUser): Promise<string> {
     throw new Error(`Failed to login: ${response.status} ${JSON.stringify(error)}`);
   }
 
-  const data = await response.json();
-  return data.token;
+  await response.json();
 }
 
 /**

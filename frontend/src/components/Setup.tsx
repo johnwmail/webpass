@@ -167,7 +167,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       const api = new ApiClient(url);
       api.fingerprint = fingerprint;
 
-      let loginResult: { token?: string; requires_2fa?: boolean; expires_at?: number } | null = null;
+      let loginResult: { requires_2fa?: boolean; expires_at?: number } | null = null;
       let existingUser = false;
       let isNewUser = false;
 
@@ -219,13 +219,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         return;
       }
 
-      // With cookie auth, token might not be in response (it's in the cookie)
-      // Check for token or assume cookie auth is being used
-      if (loginResult?.token || loginResult) {
-        if (loginResult?.token) {
-          api.token = loginResult.token;
-        }
-
+      if (loginResult) {
         // Save account to IndexedDB (both new and existing users on this client)
         const encrypted = await aesEncrypt(url, loginPassword);
         await saveAccount({
@@ -241,7 +235,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         if (existingUser) {
           session.activate({
             fingerprint,
-            token: loginResult?.token || '',
             apiUrl: url,
             publicKey,
             expiresAt: loginResult?.expires_at ?? null,
@@ -280,9 +273,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
     setError('');
     try {
       const result = await setupApi.confirmTOTP(totpSecret, totpCode, loginPassword);
-      if (result.token) {
-        setupApi.token = result.token;
-      }
       if (result.expires_at) {
         setLoginExpiresAt(result.expires_at);
       }
@@ -844,7 +834,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                       // Activate session temporarily to save account data
                       session.activate({
                         fingerprint,
-                        token: setupApi.token || '',
                         apiUrl: setupApi.baseUrl,
                         publicKey,
                         expiresAt: loginExpiresAt,

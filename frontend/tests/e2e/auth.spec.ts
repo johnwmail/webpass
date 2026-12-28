@@ -336,7 +336,7 @@ test.describe('Authentication', () => {
     const recoveryCodes: string[] = await page.evaluate(async ({ secret, code, pwd }) => {
       const session = (window as any).__webpass.session;
       const result = await session.api.confirmTOTP(secret, code, pwd);
-      session.updateSession({ token: result.token, expiresAt: result.expires_at });
+      session.updateSession({ expiresAt: result.expires_at });
       return result.recovery_codes || [];
     }, { secret, code: totp.generate(), pwd: testUser.password });
     expect(recoveryCodes.length).toBeGreaterThan(0);

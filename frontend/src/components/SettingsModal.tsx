@@ -390,7 +390,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setError('');
     try {
       const result = await session.api.confirmTOTP(totpSecret, totpCode, reauthPassword);
-      session.updateSession({ token: result.token, expiresAt: result.expires_at });
+      session.updateSession({ expiresAt: result.expires_at });
       setRecoveryCodes(result.recovery_codes || []);
       setTotpConfirmed(true);
       setTotpEnabled(true);

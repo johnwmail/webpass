@@ -177,16 +177,22 @@ if (( DRY_RUN )); then
 fi
 
 # ---------------------------------------------------------------------------
-# Login. Bearer-token mode is the default; cookie mode is also supported.
+# Login. Sessions always use the httpOnly cookie and require CSRF tokens.
 # ---------------------------------------------------------------------------
 printf '%s' "$LOGIN_PASSWORD" >"$workdir/login_password"
 stickycookie="$workdir/cookies.txt"
+
+# Login (and the later import) require the double-submit CSRF token.
+curl -sS -c "$stickycookie" -b "$stickycookie" "$BASE_URL/api/health" >/dev/null 2>&1 || true
+csrf=$(awk '$6 == "webpass_csrf" {print $7}' "$stickycookie" 2>/dev/null | tail -1)
+[[ -n "$csrf" ]] || die "failed to obtain a CSRF token from $BASE_URL"
 
 login() {
 	local endpoint="$1" payload="$2"
 	curl -sS --max-time 30 -c "$stickycookie" -b "$stickycookie" \
 		-X POST "$BASE_URL/api/$FINGERPRINT$endpoint" \
-		-H 'Content-Type: application/json' --data-binary "$payload" -w $'\n%{http_code}'
+		-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf" \
+		--data-binary "$payload" -w $'\n%{http_code}'
 }
 
 printf 'Logging in ...\n'
@@ -213,17 +219,9 @@ if printf '%s' "$body" | grep -q '"requires_2fa":true'; then
 	[[ "$http_code" == 200 ]] || die "2FA login failed (HTTP $http_code): $body"
 fi
 
-auth_args=()
-token=$(printf '%s' "$body" | jq -r '.token // empty')
-if [[ -n "$token" && "$token" != "null" ]]; then
-	auth_args=(-H "Authorization: Bearer $token")
-else
-	# Cookie mode: obtain the CSRF cookie on a safe request.
-	curl -sS -c "$stickycookie" -b "$stickycookie" "$BASE_URL/api/health" >/dev/null 2>&1 || true
-	csrf=$(awk '$6 == "webpass_csrf" {print $7}' "$stickycookie" 2>/dev/null | tail -1)
-	[[ -n "$csrf" ]] || die "logged in but no bearer token or CSRF cookie was returned"
-	auth_args=(-b "$stickycookie" -c "$stickycookie" -H "X-CSRF-Token: $csrf")
-fi
+grep -q 'webpass_auth' "$stickycookie" 2>/dev/null ||
+	die "login succeeded but no session cookie was stored"
+auth_args=(-b "$stickycookie" -c "$stickycookie" -H "X-CSRF-Token: $csrf")
 
 # ---------------------------------------------------------------------------
 # Upload the tar.gz through the existing import endpoint.

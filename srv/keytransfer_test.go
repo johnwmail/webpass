@@ -506,15 +506,10 @@ func TestKeyTransferApproveDenyNeedApprovalSecret(t *testing.T) {
 	}
 }
 
-// loginToken logs in and returns the bearer token.
+// loginToken logs in and returns the webpass_auth session cookie value.
 func loginToken(t *testing.T, ts *httptest.Server, fp, password string) string {
 	t.Helper()
 	resp := doReq(t, ts, "POST", "/api/"+fp+"/login", fmt.Sprintf(`{"password":%q}`, password), "")
 	expectStatus(t, resp, http.StatusOK)
-	var out map[string]string
-	decodeJSON(t, resp, &out)
-	if out["token"] == "" {
-		t.Fatalf("login did not return a token: %+v", out)
-	}
-	return out["token"]
+	return loginCookie(t, resp)
 }

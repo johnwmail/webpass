@@ -51,7 +51,6 @@ function readKeyTimeoutSeconds(): number {
 
 class Session {
   fingerprint: string | null = null;
-  token: string | null = null;
   api: ApiClient | null = null;
   expiresAt: number | null = null;
   publicKey: string | null = null;
@@ -137,7 +136,7 @@ class Session {
       const stored = sessionStorage.getItem(STORAGE_KEY);
       if (stored) {
         const state: SessionState = JSON.parse(stored);
-        // Note: token is now in httpOnly cookie, we only restore metadata here
+        // The session token is in the httpOnly cookie; restore metadata only.
         if (state.fingerprint && state.publicKey && state.apiUrl) {
           this.fingerprint = state.fingerprint;
           this.publicKey = state.publicKey;
@@ -148,7 +147,6 @@ class Session {
           // Restore expiry so timer survives page refreshes
           this.expiresAt = state.expiresAt ?? null;
           this.lastActivityAt = state.lastActivity ?? null;
-          // Token will be read from cookie by the browser automatically
         } else {
           sessionStorage.removeItem(STORAGE_KEY);
         }
@@ -162,8 +160,8 @@ class Session {
     if (typeof sessionStorage === 'undefined') return;
     try {
       const state = this.getState();
-      // Only store non-sensitive metadata (fingerprint, publicKey, apiUrl)
-      // Token is stored in httpOnly cookie by the server
+      // Only store non-sensitive metadata (fingerprint, publicKey, apiUrl).
+      // The session token stays in the httpOnly cookie.
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (e) {
       // Ignore persistence errors
@@ -182,52 +180,28 @@ class Session {
     return Math.max(0, this.expiresAt - now);
   }
 
-  /**
-   * Parse the `exp` claim from a JWT and return the epoch seconds.
-   * Returns null if the token is missing or malformed.
-   */
-  private _parseJwtExpiry(token: string): number | null {
-    try {
-      const parts = token.split('.');
-      if (parts.length !== 3) return null;
-      const payload = JSON.parse(atob(parts[1]));
-      return payload.exp ?? null;
-    } catch {
-      return null;
-    }
-  }
-
   activate(opts: {
     fingerprint: string;
-    token: string;
     apiUrl: string;
     publicKey: string;
-    /** Server-provided expiry (epoch seconds), used when no JWT is exposed. */
+    /** Server-provided expiry (epoch seconds); the JWT itself stays in the httpOnly cookie. */
     expiresAt?: number | null;
   }) {
     this.fingerprint = opts.fingerprint;
-    this.token = opts.token; // Keep for backward compatibility, but not stored
     this.publicKey = opts.publicKey;
     this.api = new ApiClient(opts.apiUrl);
     this.api.fingerprint = opts.fingerprint;
-    this.api.token = opts.token; // Set token on API client for Authorization header
     this.api.authenticated = true;
     this.api.onActivity = () => this.touchActivity();
     this.lastActivityAt = Date.now();
-    // Prefer the server-provided expiry (cookie auth never exposes the JWT),
-    // otherwise parse it from the bearer token.
-    this.expiresAt = opts.expiresAt ?? this._parseJwtExpiry(opts.token);
-    // Token is now in httpOnly cookie - don't store it in sessionStorage
+    this.expiresAt = opts.expiresAt ?? null;
+    // The session token lives in the httpOnly cookie, not in JS or sessionStorage.
     this._persist();
     this._notify();
   }
 
-  /** Update token/expiry after a server-side session rotation (e.g. 2FA enable). */
-  updateSession(opts: { token?: string; expiresAt?: number | null }): void {
-    if (opts.token !== undefined) {
-      this.token = opts.token;
-      if (this.api) this.api.token = opts.token;
-    }
+  /** Update expiry after a server-side session rotation (e.g. 2FA enable). */
+  updateSession(opts: { expiresAt?: number | null }): void {
     if (opts.expiresAt !== undefined) {
       this.expiresAt = opts.expiresAt;
     }
@@ -263,7 +237,6 @@ class Session {
 
   clear() {
     this.fingerprint = null;
-    this.token = null;
     this.api = null;
     this.expiresAt = null;
     this.lastActivityAt = null;
@@ -279,8 +252,7 @@ class Session {
   getState(): SessionState {
     return {
       fingerprint: this.fingerprint,
-      token: null, // Token is in cookie, not exposed to JS
-      expiresAt: this.expiresAt, // Expiry is parsed from JWT
+      expiresAt: this.expiresAt,
       lastActivity: this.lastActivityAt,
       apiUrl: this.api?.baseUrl || null,
       publicKey: this.publicKey,
