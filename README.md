@@ -627,7 +627,7 @@ All endpoints require JWT authentication except where noted.
 - **Password validates locally first** — Wrong password fails before network call
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
-- **CORS deny-by-default** — cross-origin access only for origins listed in `CORS_ORIGINS`
+- **Same-origin only** — no CORS headers; serve the frontend and API from the same origin (reverse proxy is fine). Cookies are always host-only, `Secure`, `SameSite=Strict` (auth cookie also `HttpOnly`)
 - **Request limits** — 8 MiB body cap, bounded imports, and HTTP server timeouts
 - **Git remote validation** — blocks `file://` and private/loopback targets unless explicitly opted in (`GIT_ALLOW_*`)
 - **Session revocation** — password/2FA changes bump a session version; `POST /api/{fp}/sessions/revoke` logs out everywhere
@@ -676,7 +676,6 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `JWT_SECRET`   | Yes      | At least 32 random bytes for JWT signing (`openssl rand -hex 32`); placeholders rejected |
 | `DB_PATH`      | No       | Path to SQLite database (default: `/data/db/db.sqlite3`) |
 | `STATIC_DIR`   | No       | Serve frontend from this dir instead of embedded assets (dev only) |
-| `CORS_ORIGINS` | No       | Comma-separated allowed origins (unset = same-origin only) |
 | `TRUSTED_PROXIES` | No    | Proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto` |
 | `MAX_REQUEST_BODY_BYTES` | No | Max request body size (default: 8 MiB) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | No | Allow git sync to private/LAN remotes (default: false) |
@@ -699,8 +698,6 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
 | `SESSION_HARDLIMIT_MINUTES` | No | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | No | Inactivity limit in minutes (default: 5, range: 1-60): a session with no API request for this long is rejected (also detects a closed browser). The footer shows it next to the hard limit |
-| `COOKIE_DOMAIN` | No | Cookie domain (only to share the auth cookie across subdomains) |
-| `COOKIE_SAMESITE` | No | Cookie SameSite mode: `strict` (default), `lax`, or `none`. Use `none` only for a cross-site split frontend/API deployment (add the frontend origin to `CORS_ORIGINS`; browsers may block third-party cookies). Same-site/ same-origin is recommended |
 | `PGP_KEY_TIMEOUT_SECONDS` | No | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 | `DISABLE_FRONTEND` | No   | Disable frontend (`1` or `true`)         |
 | `BCRYPT_COST`  | No       | Password hashing cost factor (default: 12, range: 10-15) |

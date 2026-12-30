@@ -163,9 +163,8 @@ func TestLoginRateLimitSharedAcrossEndpoints(t *testing.T) {
 }
 
 // The CSRF middleware must not accept the legacy form-field fallback and the
-// CSRF cookie must remain host-only even when COOKIE_DOMAIN is configured.
+// CSRF cookie must remain host-only and Secure/SameSite=Strict.
 func TestCSRFHeaderOnlyAndHostOnlyCookie(t *testing.T) {
-	t.Setenv("COOKIE_DOMAIN", ".example.com")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -293,86 +292,4 @@ func TestRegistrationModeAndValidateAreNotPublic(t *testing.T) {
 	resp = doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
 	expectStatus(t, resp, http.StatusNotFound)
 	_ = resp.Body.Close()
-}
-
-func TestCrossOriginCSRFBootstrapHeader(t *testing.T) {
-	t.Setenv("CORS_ORIGINS", "https://app.example.com")
-	s := newTestServer(t)
-	ts := httptest.NewServer(s.Handler())
-	defer ts.Close()
-
-	req, err := http.NewRequest("GET", ts.URL+"/api/health", nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	req.Header.Set("Origin", "https://app.example.com")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	expectStatus(t, resp, http.StatusOK)
-	if resp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
-		t.Fatalf("missing CORS allow origin: %q", resp.Header.Get("Access-Control-Allow-Origin"))
-	}
-	if resp.Header.Get("Access-Control-Expose-Headers") != csrfTokenHeader {
-		t.Fatalf("missing CSRF expose header: %q", resp.Header.Get("Access-Control-Expose-Headers"))
-	}
-	headerToken := resp.Header.Get(csrfTokenHeader)
-	var cookieToken string
-	for _, c := range resp.Cookies() {
-		if c.Name == csrfTokenCookie {
-			cookieToken = c.Value
-		}
-	}
-	if headerToken == "" || headerToken != cookieToken {
-		t.Fatalf("CSRF header/cookie mismatch: header=%q cookie=%q", headerToken, cookieToken)
-	}
-}
-
-func TestCookieSameSiteConfigurable(t *testing.T) {
-	t.Setenv("COOKIE_SAMESITE", "none")
-	s := newTestServer(t)
-	ts := httptest.NewServer(s.Handler())
-	defer ts.Close()
-
-	resp, err := http.Get(ts.URL + "/api/health")
-	if err != nil {
-		t.Fatalf("GET health: %v", err)
-	}
-	var csrfCookie *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == csrfTokenCookie {
-			csrfCookie = c
-		}
-	}
-	_ = resp.Body.Close()
-	if csrfCookie == nil || csrfCookie.SameSite != http.SameSiteNoneMode || !csrfCookie.Secure {
-		t.Fatalf("CSRF cookie flags: %+v", csrfCookie)
-	}
-
-	csrf := getCSRFToken(t, ts)
-	resp = doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"samesite1"}`, "", csrf)
-	expectStatus(t, resp, http.StatusCreated)
-	_ = resp.Body.Close()
-	resp = doReqWithCSRF(t, ts, "POST", "/api/samesite1/login", `{"password":"password1234"}`, "", csrf)
-	expectStatus(t, resp, http.StatusOK)
-	var authCookie *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == "webpass_auth" {
-			authCookie = c
-		}
-	}
-	_ = resp.Body.Close()
-	if authCookie == nil || authCookie.SameSite != http.SameSiteNoneMode || !authCookie.Secure || !authCookie.HttpOnly {
-		t.Fatalf("auth cookie flags: %+v", authCookie)
-	}
-}
-
-func TestInvalidCookieSameSiteFallsBackToStrict(t *testing.T) {
-	t.Setenv("COOKIE_SAMESITE", "bogus")
-	s := newTestServer(t)
-	if s.cookieSameSite != http.SameSiteStrictMode {
-		t.Fatalf("cookieSameSite = %v, want Strict", s.cookieSameSite)
-	}
 }

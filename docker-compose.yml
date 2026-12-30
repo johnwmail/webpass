@@ -25,8 +25,6 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set to at least 32 random bytes (openssl rand -hex 32)}
       - DB_PATH=/data/db/db.sqlite3
       - GIT_REPO_ROOT=/data/git-repos
-      # Cross-origin access is denied unless explicitly listed.
-      - CORS_ORIGINS=${CORS_ORIGINS:-}
       # Only set when running behind a reverse proxy (comma-separated IPs/CIDRs).
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       - MAX_REQUEST_BODY_BYTES=${MAX_REQUEST_BODY_BYTES:-}

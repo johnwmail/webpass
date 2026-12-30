@@ -94,40 +94,9 @@ export class ApiClient {
   /** Refresh CSRF token from server (call after GET requests that might issue a new token) */
   private refreshCsrfToken(): void {
     const match = document.cookie.match(/(?:^|; )webpass_csrf=([^;]*)/);
-    this.csrfToken = match ? decodeURIComponent(match[1]) : null;
-  }
-
-  private isCrossOrigin(): boolean {
-    if (typeof window === 'undefined' || !window.location) return false;
-    try {
-      return new URL(this.baseUrl).origin !== window.location.origin;
-    } catch {
-      return false;
+    if (match) {
+      this.csrfToken = decodeURIComponent(match[1]);
     }
-  }
-
-  /**
-   * Ensure we have the double-submit CSRF token. Same-origin deployments read
-   * it from document.cookie. A cross-origin frontend (CORS_ORIGINS) cannot read
-   * the API host's host-only cookie, so it bootstraps the token from the
-   * X-CSRF-Token response header exposed by corsMiddleware.
-   */
-  private async ensureCsrfToken(): Promise<string | null> {
-    this.refreshCsrfToken();
-    if (this.csrfToken) return this.csrfToken;
-    if (!this.isCrossOrigin()) return null;
-    try {
-      const res = await fetch(this.url('/api/health'), { credentials: 'include' });
-      const headerToken = res.headers.get('X-CSRF-Token');
-      if (headerToken) {
-        this.csrfToken = headerToken;
-        return headerToken;
-      }
-      this.refreshCsrfToken();
-    } catch {
-      // Let the actual request surface the network/CORS error.
-    }
-    return this.csrfToken;
   }
 
   private headers(binary = false): Record<string, string> {
@@ -165,15 +134,6 @@ export class ApiClient {
    * so they are handled by the caller without dispatching expiry.
    */
   private async guardedFetch(url: string, init: RequestInit): Promise<Response> {
-    const method = (init.method || 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-      const token = await this.ensureCsrfToken();
-      if (token) {
-        const headers = new Headers(init.headers);
-        if (!headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', token);
-        init = { ...init, headers };
-      }
-    }
     const res = await fetch(url, init);
     if (res.status === 401) {
       if (this.authenticated) {

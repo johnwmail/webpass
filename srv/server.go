@@ -41,25 +41,23 @@ import (
 
 // Server is the WebPass API server.
 type Server struct {
-	DB             *sql.DB
-	Q              *dbgen.Queries
-	JWTKey         []byte
-	StaticDir      string // path to an on-disk frontend dist/ directory (optional)
-	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
-	GitService     *GitService
-	Registration   *RegistrationService
-	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter     *RateLimiter      // per-account budget for git push/pull
-	policyLimiter  *RateLimiter      // per-account budget for policy updates
-	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop         chan struct{}     // closed on shutdown to stop background loops
-	bgOnce         sync.Once
-	hardLimit      time.Duration // hard limit (max session time)
-	softLimit      time.Duration // soft limit (browser closed detection)
-	cookieDomain   string        // optional cookie domain
-	cookieSameSite http.SameSite // Strict by default; None enables cross-site split deployments
-	bcryptCost     int           // bcrypt cost factor for password hashing
-	maxBodyBytes   int64         // maximum accepted request body size in bytes
+	DB            *sql.DB
+	Q             *dbgen.Queries
+	JWTKey        []byte
+	StaticDir     string // path to an on-disk frontend dist/ directory (optional)
+	StaticFS      fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
+	GitService    *GitService
+	Registration  *RegistrationService
+	RateLimiter   *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter    *RateLimiter      // per-account budget for git push/pull
+	policyLimiter *RateLimiter      // per-account budget for policy updates
+	KeyTransfers  *keyTransferStore // temporary in-memory PGP key transfers
+	bgStop        chan struct{}     // closed on shutdown to stop background loops
+	bgOnce        sync.Once
+	hardLimit     time.Duration // hard limit (max session time)
+	softLimit     time.Duration // soft limit (browser closed detection)
+	bcryptCost    int           // bcrypt cost factor for password hashing
+	maxBodyBytes  int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -103,10 +101,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
-	// Cookie domain (optional)
-	cookieDomain := strings.TrimSpace(os.Getenv("COOKIE_DOMAIN"))
-	cookieSameSite := cookieSameSiteFromEnv()
-
 	// Bcrypt cost factor for password hashing (default: 12, range: 10-15)
 	bcryptCost := 12
 	bcryptCostEnv := strings.TrimSpace(os.Getenv("BCRYPT_COST"))
@@ -148,8 +142,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		DB:                   wdb,
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
-		cookieDomain:         cookieDomain,
-		cookieSameSite:       cookieSameSite,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
 		PGPKeyTimeoutSeconds: pgpKeyTimeout,
@@ -345,12 +337,11 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	// Apply middleware chain: CORS -> Security Headers -> CSRF -> Router
+	// Apply middleware chain: Security Headers -> CSRF -> Router
 	handler := http.Handler(mux)
 	handler = s.csrfMiddleware(handler)
 	handler = s.bodyLimitMiddleware(handler)
 	handler = securityHeadersMiddleware(handler)
-	handler = s.corsMiddleware(handler)
 	handler = s.httpsRedirectMiddleware(handler)
 	return handler
 }
@@ -488,37 +479,6 @@ func isLocalRequestHost(hostport string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// CORS
-// ---------------------------------------------------------------------------
-
-func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	// CORS is deny-by-default: only origins explicitly listed in CORS_ORIGINS
-	// may make cross-origin requests. An unset/empty value means same-origin
-	// only (the SPA is normally served by this same server).
-	allowed := parseCORSOrigins(os.Getenv("CORS_ORIGINS"))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			// Responses vary by Origin, so caches must key on it too.
-			w.Header().Add("Vary", "Origin")
-			if allowed[origin] {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Expose-Headers", "X-CSRF-Token")
-				w.Header().Set("Access-Control-Max-Age", "86400")
-			}
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// ---------------------------------------------------------------------------
 // Request body size limits
 // ---------------------------------------------------------------------------
 
@@ -605,31 +565,20 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip CSRF for safe methods (GET, HEAD, OPTIONS)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-			token := ""
-			if existing, err := r.Cookie(csrfTokenCookie); err == nil && existing.Value != "" {
-				token = existing.Value
-			} else {
-				token = generateCSRFToken()
-				// Path must match the frontend app path so document.cookie can read it;
-				// HttpOnly must be false because the SPA echoes the token in a header.
+			// Issue CSRF token if not already present. It is host-only,
+			// Secure, SameSite=Strict and readable by same-origin JS only.
+			if _, err := r.Cookie(csrfTokenCookie); err != nil {
 				cookie := http.Cookie{
 					Name:     csrfTokenCookie,
-					Value:    token,
+					Value:    generateCSRFToken(),
 					Path:     "/",
 					HttpOnly: false,
 					Secure:   true,
-					SameSite: s.cookieSameSite,
-					// Deliberately host-only (no COOKIE_DOMAIN): a sibling
-					// subdomain must not be able to read the CSRF token.
-					MaxAge: int(csrfTokenCookieMaxAge.Seconds()),
+					SameSite: http.SameSiteStrictMode,
+					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
-			// An explicitly allowed cross-origin frontend (CORS_ORIGINS) cannot
-			// read this host-only cookie via document.cookie. Expose the token
-			// in a response header; corsMiddleware only exposes the header to
-			// allowed origins.
-			w.Header().Set(csrfTokenHeader, token)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -683,20 +632,6 @@ func compareTokenSecure(a, b string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
-}
-
-func parseCORSOrigins(raw string) map[string]bool {
-	if raw == "" {
-		return nil // deny by default: same-origin only
-	}
-	m := make(map[string]bool)
-	for _, o := range strings.Split(raw, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			m[o] = true
-		}
-	}
-	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,24 +1068,6 @@ func isHTTPSRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
-// cookieSameSiteFromEnv reads COOKIE_SAMESITE (strict, lax, none; default
-// strict). SameSite=None is only needed when the frontend and API are on
-// different sites; browsers may still block third-party cookies. The pair of
-// cookies is always Secure, as SameSite=None requires.
-func cookieSameSiteFromEnv() http.SameSite {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("COOKIE_SAMESITE"))) {
-	case "", "strict":
-		return http.SameSiteStrictMode
-	case "lax":
-		return http.SameSiteLaxMode
-	case "none":
-		return http.SameSiteNoneMode
-	default:
-		slog.Warn("invalid COOKIE_SAMESITE, using strict", "value", os.Getenv("COOKIE_SAMESITE"))
-		return http.SameSiteStrictMode
-	}
-}
-
 // setAuthCookie sets the httpOnly authentication cookie
 func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
 	cookie := http.Cookie{
@@ -1159,8 +1076,7 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: s.cookieSameSite,
-		Domain:   s.cookieDomain,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
@@ -1174,8 +1090,7 @@ func (s *Server) clearAuthCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: s.cookieSameSite,
-		Domain:   s.cookieDomain,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1, // Delete immediately
 	}
 	http.SetCookie(w, &cookie)
@@ -1584,20 +1499,17 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 	// Rotate the CSRF cookie instead of clearing it: the SPA stays on the
 	// same page after logout and needs a token for the next login. The CSRF
-	// cookie is a double-submit token, not an authentication credential and
-	// is deliberately host-only (no COOKIE_DOMAIN).
-	rotatedCSRF := generateCSRFToken()
+	// cookie is a double-submit token, not an authentication credential.
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
-		Value:    rotatedCSRF,
+		Value:    generateCSRFToken(),
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
-		SameSite: s.cookieSameSite,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
-	w.Header().Set(csrfTokenHeader, rotatedCSRF)
 
 	jsonOK(w, map[string]string{"status": "logged out"})
 }
