@@ -699,7 +699,8 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
 | `SESSION_HARDLIMIT_MINUTES` | No | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | No | Inactivity limit in minutes (default: 5, range: 1-60): a session with no API request for this long is rejected (also detects a closed browser). The footer shows it next to the hard limit |
-| `COOKIE_DOMAIN` | No | Cookie domain (only to share the cookie across subdomains) |
+| `COOKIE_DOMAIN` | No | Cookie domain (only to share the auth cookie across subdomains) |
+| `COOKIE_SAMESITE` | No | Cookie SameSite mode: `strict` (default), `lax`, or `none`. Use `none` only for a cross-site split frontend/API deployment (add the frontend origin to `CORS_ORIGINS`; browsers may block third-party cookies). Same-site/ same-origin is recommended |
 | `PGP_KEY_TIMEOUT_SECONDS` | No | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 | `DISABLE_FRONTEND` | No   | Disable frontend (`1` or `true`)         |
 | `BCRYPT_COST`  | No       | Password hashing cost factor (default: 12, range: 10-15) |

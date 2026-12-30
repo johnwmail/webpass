@@ -373,8 +373,10 @@ client-side re-wrap:
  only accepts the `X-CSRF-Token` header; there is no form-field fallback.
  For an allowed cross-origin frontend (`CORS_ORIGINS`), safe responses expose
  the token in `X-CSRF-Token` (`Access-Control-Expose-Headers`) so the SPA can
- bootstrap it; auth cookies remain `SameSite=Strict` (deploy the frontend and
- API on the same site, or use a same-origin reverse proxy).
+ bootstrap it. Cookies default to `SameSite=Strict` (deploy the frontend and
+ API on the same site, or use a same-origin reverse proxy); for a genuinely
+ cross-site split deployment set `COOKIE_SAMESITE=none` (Secure is always set;
+ third-party cookie policies may still block it).
 - Registration mode is not exposed by any public endpoint. Setup always shows
  an optional registration-code field and handles disabled / code-required
  errors from `POST /api`; `scripts/create-account.sh` does the same.

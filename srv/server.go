@@ -41,24 +41,25 @@ import (
 
 // Server is the WebPass API server.
 type Server struct {
-	DB            *sql.DB
-	Q             *dbgen.Queries
-	JWTKey        []byte
-	StaticDir     string // path to an on-disk frontend dist/ directory (optional)
-	StaticFS      fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
-	GitService    *GitService
-	Registration  *RegistrationService
-	RateLimiter   *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter    *RateLimiter      // per-account budget for git push/pull
-	policyLimiter *RateLimiter      // per-account budget for policy updates
-	KeyTransfers  *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop        chan struct{}     // closed on shutdown to stop background loops
-	bgOnce        sync.Once
-	hardLimit     time.Duration // hard limit (max session time)
-	softLimit     time.Duration // soft limit (browser closed detection)
-	cookieDomain  string        // optional cookie domain
-	bcryptCost    int           // bcrypt cost factor for password hashing
-	maxBodyBytes  int64         // maximum accepted request body size in bytes
+	DB             *sql.DB
+	Q              *dbgen.Queries
+	JWTKey         []byte
+	StaticDir      string // path to an on-disk frontend dist/ directory (optional)
+	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
+	GitService     *GitService
+	Registration   *RegistrationService
+	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter     *RateLimiter      // per-account budget for git push/pull
+	policyLimiter  *RateLimiter      // per-account budget for policy updates
+	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
+	bgStop         chan struct{}     // closed on shutdown to stop background loops
+	bgOnce         sync.Once
+	hardLimit      time.Duration // hard limit (max session time)
+	softLimit      time.Duration // soft limit (browser closed detection)
+	cookieDomain   string        // optional cookie domain
+	cookieSameSite http.SameSite // Strict by default; None enables cross-site split deployments
+	bcryptCost     int           // bcrypt cost factor for password hashing
+	maxBodyBytes   int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -104,6 +105,7 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 
 	// Cookie domain (optional)
 	cookieDomain := strings.TrimSpace(os.Getenv("COOKIE_DOMAIN"))
+	cookieSameSite := cookieSameSiteFromEnv()
 
 	// Bcrypt cost factor for password hashing (default: 12, range: 10-15)
 	bcryptCost := 12
@@ -147,6 +149,7 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
 		cookieDomain:         cookieDomain,
+		cookieSameSite:       cookieSameSite,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
 		PGPKeyTimeoutSeconds: pgpKeyTimeout,
@@ -615,7 +618,7 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					Path:     "/",
 					HttpOnly: false,
 					Secure:   true,
-					SameSite: http.SameSiteStrictMode,
+					SameSite: s.cookieSameSite,
 					// Deliberately host-only (no COOKIE_DOMAIN): a sibling
 					// subdomain must not be able to read the CSRF token.
 					MaxAge: int(csrfTokenCookieMaxAge.Seconds()),
@@ -1130,6 +1133,24 @@ func isHTTPSRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
+// cookieSameSiteFromEnv reads COOKIE_SAMESITE (strict, lax, none; default
+// strict). SameSite=None is only needed when the frontend and API are on
+// different sites; browsers may still block third-party cookies. The pair of
+// cookies is always Secure, as SameSite=None requires.
+func cookieSameSiteFromEnv() http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("COOKIE_SAMESITE"))) {
+	case "", "strict":
+		return http.SameSiteStrictMode
+	case "lax":
+		return http.SameSiteLaxMode
+	case "none":
+		return http.SameSiteNoneMode
+	default:
+		slog.Warn("invalid COOKIE_SAMESITE, using strict", "value", os.Getenv("COOKIE_SAMESITE"))
+		return http.SameSiteStrictMode
+	}
+}
+
 // setAuthCookie sets the httpOnly authentication cookie
 func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
 	cookie := http.Cookie{
@@ -1138,7 +1159,7 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite,
 		Domain:   s.cookieDomain,
 		MaxAge:   int(s.hardLimit.Seconds()),
 	}
@@ -1153,7 +1174,7 @@ func (s *Server) clearAuthCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite,
 		Domain:   s.cookieDomain,
 		MaxAge:   -1, // Delete immediately
 	}
@@ -1572,7 +1593,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite,
 		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
