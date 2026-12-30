@@ -27,6 +27,8 @@ services:
       - GIT_REPO_ROOT=/data/git-repos
       # Only set when running behind a reverse proxy (comma-separated IPs/CIDRs).
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      # Optional exact frontend origin when frontend and API use different domains.
+      - FRONTEND_ORIGIN=${FRONTEND_ORIGIN:-}
       - MAX_REQUEST_BODY_BYTES=${MAX_REQUEST_BODY_BYTES:-}
       # Browser PGP key auto-lock after inactivity (seconds, default 30;
       # 0 disables caching).

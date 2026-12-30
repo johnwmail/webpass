@@ -627,7 +627,7 @@ All endpoints require JWT authentication except where noted.
 - **Password validates locally first** — Wrong password fails before network call
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
-- **Same-origin only** — no CORS headers; serve the frontend and API from the same origin (reverse proxy is fine). Cookies are always host-only, `Secure`, `SameSite=Strict` (auth cookie also `HttpOnly`)
+- **Same-origin by default** — cookies are always host-only and `Secure` (auth cookie also `HttpOnly`), `SameSite=Strict` by default. Optional `FRONTEND_ORIGIN` allows one exact split frontend origin with CORS + `SameSite=None` + CSRF header bootstrap; serving the frontend and API from the same origin (reverse proxy) is recommended
 - **Request limits** — 8 MiB body cap, bounded imports, and HTTP server timeouts
 - **Git remote validation** — blocks `file://` and private/loopback targets unless explicitly opted in (`GIT_ALLOW_*`)
 - **Session revocation** — password/2FA changes bump a session version; `POST /api/{fp}/sessions/revoke` logs out everywhere
@@ -677,6 +677,7 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `DB_PATH`      | No       | Path to SQLite database (default: `/data/db/db.sqlite3`) |
 | `STATIC_DIR`   | No       | Serve frontend from this dir instead of embedded assets (dev only) |
 | `TRUSTED_PROXIES` | No    | Proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto` |
+| `FRONTEND_ORIGIN` | No | Exact frontend origin when the frontend runs on a different domain (e.g. `https://app.example.com`). Enables CORS for that origin, `SameSite=None` cookies and CSRF header bootstrap; leave unset for same-origin deployment |
 | `MAX_REQUEST_BODY_BYTES` | No | Max request body size (default: 8 MiB) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | No | Allow git sync to private/LAN remotes (default: false) |
 | `GIT_ALLOWED_HOSTS` | No | Comma-separated git host allowlist (subdomains included) |

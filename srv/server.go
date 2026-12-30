@@ -41,23 +41,24 @@ import (
 
 // Server is the WebPass API server.
 type Server struct {
-	DB            *sql.DB
-	Q             *dbgen.Queries
-	JWTKey        []byte
-	StaticDir     string // path to an on-disk frontend dist/ directory (optional)
-	StaticFS      fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
-	GitService    *GitService
-	Registration  *RegistrationService
-	RateLimiter   *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter    *RateLimiter      // per-account budget for git push/pull
-	policyLimiter *RateLimiter      // per-account budget for policy updates
-	KeyTransfers  *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop        chan struct{}     // closed on shutdown to stop background loops
-	bgOnce        sync.Once
-	hardLimit     time.Duration // hard limit (max session time)
-	softLimit     time.Duration // soft limit (browser closed detection)
-	bcryptCost    int           // bcrypt cost factor for password hashing
-	maxBodyBytes  int64         // maximum accepted request body size in bytes
+	DB             *sql.DB
+	Q              *dbgen.Queries
+	JWTKey         []byte
+	StaticDir      string // path to an on-disk frontend dist/ directory (optional)
+	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
+	GitService     *GitService
+	Registration   *RegistrationService
+	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter     *RateLimiter      // per-account budget for git push/pull
+	policyLimiter  *RateLimiter      // per-account budget for policy updates
+	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
+	bgStop         chan struct{}     // closed on shutdown to stop background loops
+	bgOnce         sync.Once
+	hardLimit      time.Duration // hard limit (max session time)
+	softLimit      time.Duration // soft limit (browser closed detection)
+	frontendOrigin string        // optional exact frontend origin for split deployments
+	bcryptCost     int           // bcrypt cost factor for password hashing
+	maxBodyBytes   int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -101,6 +102,12 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
+	frontendOrigin, err := parseFrontendOrigin(os.Getenv("FRONTEND_ORIGIN"))
+	if err != nil {
+		_ = wdb.Close()
+		return nil, err
+	}
+
 	// Bcrypt cost factor for password hashing (default: 12, range: 10-15)
 	bcryptCost := 12
 	bcryptCostEnv := strings.TrimSpace(os.Getenv("BCRYPT_COST"))
@@ -142,6 +149,7 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		DB:                   wdb,
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
+		frontendOrigin:       frontendOrigin,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
 		PGPKeyTimeoutSeconds: pgpKeyTimeout,
@@ -341,6 +349,9 @@ func (s *Server) Handler() http.Handler {
 	handler := http.Handler(mux)
 	handler = s.csrfMiddleware(handler)
 	handler = s.bodyLimitMiddleware(handler)
+	if s.frontendOrigin != "" {
+		handler = s.corsMiddleware(handler)
+	}
 	handler = securityHeadersMiddleware(handler)
 	handler = s.httpsRedirectMiddleware(handler)
 	return handler
@@ -479,6 +490,70 @@ func isLocalRequestHost(hostport string) bool {
 }
 
 // ---------------------------------------------------------------------------
+// Split frontend (single exact origin)
+// ---------------------------------------------------------------------------
+
+// parseFrontendOrigin validates the optional FRONTEND_ORIGIN setting. It must
+// be an exact origin (scheme://host[:port]) with no path/query/fragment/userinfo.
+// Plain HTTP is accepted only for loopback development origins.
+func parseFrontendOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: must be an exact origin like https://app.example.com")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: must not contain a path")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	hostname := u.Hostname()
+	loopback := strings.EqualFold(hostname, "localhost")
+	if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
+		loopback = true
+	}
+	if scheme != "https" && !(scheme == "http" && loopback) {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: HTTPS is required (HTTP is only allowed for localhost)")
+	}
+	return scheme + "://" + strings.ToLower(u.Host), nil
+}
+
+// corsMiddleware allows only the single configured FRONTEND_ORIGIN with
+// credentials. It is only installed when FRONTEND_ORIGIN is set.
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+			if origin == s.frontendOrigin {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Expose-Headers", "X-CSRF-Token")
+				w.Header().Set("Access-Control-Max-Age", "86400")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// cookieSameSite returns None when a separate frontend origin is configured
+// (cross-origin cookies require SameSite=None), otherwise the strict default.
+func (s *Server) cookieSameSite() http.SameSite {
+	if s.frontendOrigin != "" {
+		return http.SameSiteNoneMode
+	}
+	return http.SameSiteStrictMode
+}
+
+// ---------------------------------------------------------------------------
 // Request body size limits
 // ---------------------------------------------------------------------------
 
@@ -565,19 +640,26 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip CSRF for safe methods (GET, HEAD, OPTIONS)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-			// Issue CSRF token if not already present. It is host-only,
-			// Secure, SameSite=Strict and readable by same-origin JS only.
-			if _, err := r.Cookie(csrfTokenCookie); err != nil {
+			token := ""
+			if existing, err := r.Cookie(csrfTokenCookie); err == nil && existing.Value != "" {
+				token = existing.Value
+			} else {
+				token = generateCSRFToken()
 				cookie := http.Cookie{
 					Name:     csrfTokenCookie,
-					Value:    generateCSRFToken(),
+					Value:    token,
 					Path:     "/",
 					HttpOnly: false,
 					Secure:   true,
-					SameSite: http.SameSiteStrictMode,
+					SameSite: s.cookieSameSite(),
 					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
+			}
+			// Only the configured split frontend (CORS allowlist) can read this
+			// header; it bootstraps the CSRF token without exposing the cookie.
+			if s.frontendOrigin != "" {
+				w.Header().Set(csrfTokenHeader, token)
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -1076,7 +1158,7 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite(),
 		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
@@ -1090,7 +1172,7 @@ func (s *Server) clearAuthCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite(),
 		MaxAge:   -1, // Delete immediately
 	}
 	http.SetCookie(w, &cookie)
@@ -1506,10 +1588,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: s.cookieSameSite(),
 		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
+	if s.frontendOrigin != "" {
+		w.Header().Set(csrfTokenHeader, cookie.Value)
+	}
 
 	jsonOK(w, map[string]string{"status": "logged out"})
 }

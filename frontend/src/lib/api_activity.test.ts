@@ -82,11 +82,13 @@ function makeClient(): ApiClient {
 }
 
 beforeEach(() => {
+  document.cookie = 'webpass_csrf=test-csrf-token; path=/';
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
 });
 
 afterEach(() => {
+  document.cookie = 'webpass_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -191,5 +193,36 @@ describe('gitMerge conflict response', () => {
       token: 'tok',
       resolutions: { 'a/one': 'remote' },
     });
+  });
+});
+
+describe('cross-origin CSRF bootstrap', () => {
+  it('reads the CSRF token from the health response header and sends it', async () => {
+    // Clear the cookie set in beforeEach to simulate a cross-origin frontend
+    // that cannot read the API host's host-only CSRF cookie.
+    document.cookie = 'webpass_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    const api = new ApiClient('http://localhost:18080');
+    api.fingerprint = 'TESTFP';
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('{"status":"ok"}', {
+          status: 200,
+          headers: { 'X-CSRF-Token': 'remote-token' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ expires_at: 123 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    await api.login('password1234');
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/api/health');
+    const headers = new Headers(fetchMock.mock.calls[1][1].headers);
+    expect(headers.get('X-CSRF-Token')).toBe('remote-token');
   });
 });
