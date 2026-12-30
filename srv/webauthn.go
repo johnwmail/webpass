@@ -166,6 +166,8 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 	}
 	var body struct {
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -184,6 +186,10 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		s.audit(r, fp, "webauthn_register_failed", "invalid_password")
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
+		s.audit(r, fp, "webauthn_register_failed", "mfa_required")
 		return
 	}
 
@@ -323,6 +329,8 @@ func (s *Server) handleDeleteWebAuthnCredential(w http.ResponseWriter, r *http.R
 	}
 	var body struct {
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -341,6 +349,10 @@ func (s *Server) handleDeleteWebAuthnCredential(w http.ResponseWriter, r *http.R
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
 		return
 	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
+		s.audit(r, fp, "webauthn_remove_failed", "mfa_required")
+		return
+	}
 
 	rows, err := s.Q.DeleteWebAuthnCredential(r.Context(), dbgen.DeleteWebAuthnCredentialParams{
 		ID:          id,
@@ -357,6 +369,139 @@ func (s *Server) handleDeleteWebAuthnCredential(w http.ResponseWriter, r *http.R
 	}
 	s.audit(r, fp, "webauthn_removed", fmt.Sprintf("id=%d", id))
 	jsonOK(w, map[string]string{"status": "deleted"})
+}
+
+// POST /api/{fingerprint}/webauthn/reauth/begin — start a step-up passkey assertion
+func (s *Server) handleWebAuthnReauthBegin(w http.ResponseWriter, r *http.Request) {
+	fp := r.PathValue("fingerprint")
+	if s.WebAuthn == nil {
+		jsonError(w, "passkeys are not configured", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		jsonError(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if body.CurrentPassword == "" {
+		jsonError(w, "current_password required", http.StatusBadRequest)
+		return
+	}
+
+	user, err := s.Q.GetUser(r.Context(), fp)
+	if err != nil {
+		jsonError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
+		s.audit(r, fp, "webauthn_reauth_failed", "invalid_password")
+		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	waUser, err := s.loadWebAuthnUser(r.Context(), fp)
+	if err != nil {
+		slog.Error("load webauthn user", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if len(waUser.creds) == 0 {
+		jsonError(w, "no passkeys registered", http.StatusBadRequest)
+		return
+	}
+	assertion, session, err := s.WebAuthn.BeginLogin(waUser, webauthn.WithUserVerification(protocol.VerificationRequired))
+	if err != nil {
+		slog.Error("begin webauthn reauth", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	challengeID, err := s.storeWebAuthnChallenge(r.Context(), fp, "reauth", session)
+	if err != nil {
+		slog.Error("store webauthn challenge", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	jsonOK(w, map[string]any{
+		"challenge_id": challengeID,
+		"options":      assertion.Response,
+	})
+}
+
+// POST /api/{fingerprint}/webauthn/reauth/finish — verify a step-up passkey assertion
+func (s *Server) handleWebAuthnReauthFinish(w http.ResponseWriter, r *http.Request) {
+	fp := r.PathValue("fingerprint")
+	if s.WebAuthn == nil {
+		jsonError(w, "passkeys are not configured", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		ChallengeID string          `json:"challenge_id"`
+		Credential  json.RawMessage `json:"credential"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		jsonError(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if body.ChallengeID == "" || len(body.Credential) == 0 {
+		jsonError(w, "challenge_id and credential required", http.StatusBadRequest)
+		return
+	}
+	session, err := s.takeWebAuthnChallenge(r.Context(), fp, "reauth", body.ChallengeID)
+	if err != nil {
+		s.audit(r, fp, "webauthn_reauth_failed", "invalid_challenge")
+		jsonError(w, "invalid or expired challenge", http.StatusBadRequest)
+		return
+	}
+	user, err := s.Q.GetUser(r.Context(), fp)
+	if err != nil {
+		jsonError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	waUser, err := s.loadWebAuthnUser(r.Context(), fp)
+	if err != nil {
+		slog.Error("load webauthn user", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	parsed, err := protocol.ParseCredentialRequestResponseBytes(body.Credential)
+	if err != nil {
+		s.audit(r, fp, "webauthn_reauth_failed", "invalid_response")
+		jsonError(w, "invalid credential response", http.StatusUnauthorized)
+		return
+	}
+	cred, err := s.WebAuthn.ValidateLogin(waUser, *session, parsed)
+	if err != nil {
+		slog.Warn("webauthn reauth failed", "fingerprint", fp, "error", err)
+		s.audit(r, fp, "webauthn_reauth_failed", "verification_failed")
+		jsonError(w, "passkey verification failed", http.StatusUnauthorized)
+		return
+	}
+	if cred.Authenticator.CloneWarning {
+		slog.Warn("webauthn clone warning", "fingerprint", fp)
+		s.audit(r, fp, "webauthn_reauth_failed", "clone_warning")
+		jsonError(w, "passkey verification failed", http.StatusUnauthorized)
+		return
+	}
+	if credJSON, err := json.Marshal(cred); err == nil {
+		if err := s.Q.UpdateWebAuthnCredential(r.Context(), dbgen.UpdateWebAuthnCredentialParams{
+			CredentialJson: credJSON,
+			CredentialID:   cred.ID,
+		}); err != nil {
+			slog.Warn("update webauthn credential", "error", err)
+		}
+	}
+	token, expires, err := s.createMFAReauthToken(fp, user.SessionVersion)
+	if err != nil {
+		slog.Error("create mfa reauth token", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, fp, "webauthn_reauth", "")
+	jsonOK(w, map[string]any{
+		"mfa_reauth_token": token,
+		"expires_at":       expires.Unix(),
+	})
 }
 
 // POST /api/{fingerprint}/login/webauthn/begin — start passkey 2FA
@@ -499,9 +644,5 @@ func (s *Server) handleLoginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	s.setAuthCookie(w, r, token)
 	s.audit(r, fp, "login_webauthn_success", "")
 
-	if s.cookieAuth {
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }

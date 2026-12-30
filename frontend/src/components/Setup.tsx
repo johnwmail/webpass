@@ -58,7 +58,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
   }, [totpUrl, totpConfirmed, totpSkipped]);
 
   const [setupApi, setSetupApi] = useState<ApiClient | null>(null);
-  const [registrationMode, setRegistrationMode] = useState<'disabled' | 'open' | 'protected' | 'unknown'>('unknown');
 
   useEffect(() => {
     const defaultUrl = window.location.origin;
@@ -167,7 +166,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       const api = new ApiClient(url);
       api.fingerprint = fingerprint;
 
-      let loginResult: { token?: string; requires_2fa?: boolean; expires_at?: number } | null = null;
+      let loginResult: { requires_2fa?: boolean; expires_at?: number } | null = null;
       let existingUser = false;
       let isNewUser = false;
 
@@ -178,9 +177,18 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         isNewUser = true;
       } catch (e: any) {
         const msg = e?.message || '';
-        // Check if error is about registration code
-        if (/registration code required/i.test(msg) || /invalid or expired registration code/i.test(msg)) {
-          setError('Invalid or expired registration code. Please check with your administrator.');
+        if (/registration is disabled/i.test(msg)) {
+          setError('Registration is disabled on this server. Contact your administrator.');
+          setLoading(false);
+          return;
+        }
+        if (/registration code required/i.test(msg)) {
+          setError('Registration code is required. Go back and enter the code from your administrator.');
+          setLoading(false);
+          return;
+        }
+        if (/invalid or expired registration code/i.test(msg)) {
+          setError('Invalid or expired registration code. Check the code and try again.');
           setLoading(false);
           return;
         }
@@ -219,13 +227,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         return;
       }
 
-      // With cookie auth, token might not be in response (it's in the cookie)
-      // Check for token or assume cookie auth is being used
-      if (loginResult?.token || loginResult) {
-        if (loginResult?.token) {
-          api.token = loginResult.token;
-        }
-
+      if (loginResult) {
         // Save account to IndexedDB (both new and existing users on this client)
         const encrypted = await aesEncrypt(url, loginPassword);
         await saveAccount({
@@ -241,7 +243,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         if (existingUser) {
           session.activate({
             fingerprint,
-            token: loginResult?.token || '',
             apiUrl: url,
             publicKey,
             expiresAt: loginResult?.expires_at ?? null,
@@ -280,9 +281,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
     setError('');
     try {
       const result = await setupApi.confirmTOTP(totpSecret, totpCode, loginPassword);
-      if (result.token) {
-        setupApi.token = result.token;
-      }
       if (result.expires_at) {
         setLoginExpiresAt(result.expires_at);
       }
@@ -307,16 +305,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
   const handleStep1Next = async () => {
     const success = await testConnection();
     if (success) {
-      // Fetch registration mode when entering step 2
-      try {
-        const url = apiUrl.replace(/\/+$/, '');
-        const api = new ApiClient(url);
-        const modeResult = await api.getRegistrationMode();
-        setRegistrationMode(modeResult.mode);
-      } catch (e: any) {
-        // If we can't fetch mode, assume unknown and let backend enforce
-        setRegistrationMode('unknown');
-      }
       setStep(2);
       setError('');
     }
@@ -394,140 +382,82 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                 </span>
               </div>
 
-              {/* Disabled mode - block registration with minimal UI */}
-              {registrationMode === 'disabled' && (
-                <div class="notice notice-error">
-                  <AlertTriangle size={18} style={{ flexShrink: 0 }} />
-                  <div>
-                    <strong>Registration is disabled</strong><br />
-                    <span style="font-size: 12px;">
-                      Contact your administrator to enable registration or use a browser where you've already set up your account.
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Protected/Open mode - show password fields */}
-              {registrationMode !== 'disabled' && (
-                <>
-                  <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 20px; line-height: 1.6;">
-                    This password is used for server authentication and to encrypt your API URL locally.
-                    It is separate from your PGP passphrase.
-                  </p>
-                  <div class="field">
-                    <label class="label">Account Name (optional)</label>
-                    <input
-                      class="input"
-                      type="text"
-                      value={accountName}
-                      onInput={(e) => setAccountName((e.target as HTMLInputElement).value)}
-                      placeholder="e.g., Personal, Work, etc."
-                      autocomplete="off"
-                    />
-                    <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
-                      A friendly name to help you identify this account. You can leave it blank to use the fingerprint.
-                    </p>
-                  </div>
-                  <div class="field">
-                    <label class="label">Login Password</label>
-                    <input
-                      class="input"
-                      type="password"
-                      value={loginPassword}
-                      onInput={(e) => setLoginPassword((e.target as HTMLInputElement).value)}
-                      placeholder="Choose a strong password"
-                      autocomplete="new-password"
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="label">Confirm Password</label>
-                    <input
-                      class="input"
-                      type="password"
-                      value={loginPasswordConfirm}
-                      onInput={(e) => setLoginPasswordConfirm((e.target as HTMLInputElement).value)}
-                      placeholder="Confirm your password"
-                      autocomplete="new-password"
-                    />
-                    {loginPasswordConfirm && loginPassword !== loginPasswordConfirm && (
-                      <p class="error-msg">Passwords do not match</p>
-                    )}
-                  </div>
-
-                  {/* Registration code field - only show in Protected mode */}
-                  {registrationMode === 'protected' && (
-                    <div class="field">
-                      <label class="label">
-                        Registration Code
-                        <span style="color: var(--error); margin-left: 6px;">*</span>
-                      </label>
-                      <input
-                        class="input input-mono"
-                        type="text"
-                        value={registrationCode}
-                        onInput={(e) => {
-                          setRegistrationCode((e.target as HTMLInputElement).value);
-                          setError('');
-                        }}
-                        placeholder="6-digit code from admin (required)"
-                        maxLength={6}
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        autocomplete="one-time-code"
-                      />
-                      <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
-                        Enter the 6-digit registration code from your administrator
-                      </p>
-                    </div>
-                  )}
-                </>
-              )}
+              <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 20px; line-height: 1.6;">
+                This password is used for server authentication and to encrypt your API URL locally.
+                It is separate from your PGP passphrase.
+              </p>
+              <div class="field">
+                <label class="label">Account Name (optional)</label>
+                <input
+                  class="input"
+                  type="text"
+                  value={accountName}
+                  onInput={(e) => setAccountName((e.target as HTMLInputElement).value)}
+                  placeholder="e.g., Personal, Work, etc."
+                  autocomplete="off"
+                />
+                <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
+                  A friendly name to help you identify this account. You can leave it blank to use the fingerprint.
+                </p>
+              </div>
+              <div class="field">
+                <label class="label">Login Password</label>
+                <input
+                  class="input"
+                  type="password"
+                  value={loginPassword}
+                  onInput={(e) => setLoginPassword((e.target as HTMLInputElement).value)}
+                  placeholder="Choose a strong password"
+                  autocomplete="new-password"
+                />
+              </div>
+              <div class="field">
+                <label class="label">Confirm Password</label>
+                <input
+                  class="input"
+                  type="password"
+                  value={loginPasswordConfirm}
+                  onInput={(e) => setLoginPasswordConfirm((e.target as HTMLInputElement).value)}
+                  placeholder="Confirm your password"
+                  autocomplete="new-password"
+                />
+                {loginPasswordConfirm && loginPassword !== loginPasswordConfirm && (
+                  <p class="error-msg">Passwords do not match</p>
+                )}
+              </div>
+              <div class="field">
+                <label class="label">Registration Code (optional)</label>
+                <input
+                  class="input input-mono"
+                  type="text"
+                  value={registrationCode}
+                  onInput={(e) => {
+                    setRegistrationCode((e.target as HTMLInputElement).value);
+                    setError('');
+                  }}
+                  placeholder="6-digit code from admin (if required)"
+                  maxLength={6}
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  autocomplete="one-time-code"
+                />
+                <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
+                  Required only if your administrator enabled protected registration.
+                </p>
+              </div>
 
               {error && <p class="error-msg">{error}</p>}
               <div class="setup-actions">
                 <button class="btn" onClick={() => setStep(1)}>
                   <ArrowLeft size={16} style={{ marginRight: '6px' }} /> Back
                 </button>
-                {registrationMode !== 'disabled' && (
-                  <button
-                    class="btn btn-primary"
-                    onClick={async () => {
-                      setError('');
-                      setLoading(true);
-                      try {
-                        const url = apiUrl.replace(/\/+$/, '');
-                        const api = new ApiClient(url);
-
-                        // In Protected mode, require registration code
-                        if (registrationMode === 'protected' && !registrationCode.trim()) {
-                          setError('Registration code is required. Please check with your administrator.');
-                          setLoading(false);
-                          return;
-                        }
-
-                        // Validate code if provided
-                        if (registrationCode.trim()) {
-                          await api.validateRegistrationCode(registrationCode.trim());
-                        }
-
-                        // Code is valid (or not required), proceed to step 3
-                        setStep(3);
-                      } catch (e: any) {
-                        const msg = e?.message || '';
-                        if (/registration code required/i.test(msg) || /invalid or expired registration code/i.test(msg)) {
-                          setError('Invalid or expired registration code. Please check with your administrator.');
-                        } else {
-                          setError(e.message || 'Registration validation failed');
-                        }
-                      } finally {
-                        setLoading(false);
-                      }
-                    }}
-                    disabled={!canProceedStep2 || loading}
-                  >
-                    {loading ? <><span class="spinner" /> Validating...</> : <>Next <ArrowRight size={16} style={{ marginLeft: '6px' }} /></>}
-                  </button>
-                )}
+                <button
+                  class="btn btn-primary"
+                  onClick={() => { setError(''); setStep(3); }}
+                  disabled={!canProceedStep2}
+                >
+                  Next <ArrowRight size={16} style={{ marginLeft: '6px' }} />
+                </button>
               </div>
             </>
           )}
@@ -702,7 +632,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
               {error && <p class="error-msg">{error}</p>}
 
               <div class="setup-actions">
-                <button class="btn" onClick={() => { setStep(2); setKeyReady(false); setRegistrationCode(''); setError(''); }}>
+                <button class="btn" onClick={() => { setStep(2); setError(''); }}>
                   <ArrowLeft size={16} style={{ marginRight: '6px' }} /> Back
                 </button>
                 <button
@@ -844,7 +774,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                       // Activate session temporarily to save account data
                       session.activate({
                         fingerprint,
-                        token: setupApi.token || '',
                         apiUrl: setupApi.baseUrl,
                         publicKey,
                         expiresAt: loginExpiresAt,

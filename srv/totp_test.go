@@ -41,9 +41,7 @@ func enableTOTP(t *testing.T, s *Server, ts *httptest.Server, fp string) string 
 		`{"password":"password1234","public_key":"pk","fingerprint":"`+fp+`"}`, ""), http.StatusCreated)
 	resp := doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "POST", "/api/"+fp+"/totp/setup", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
@@ -66,13 +64,13 @@ func TestTOTPConfirmRejectsWeakSecret(t *testing.T) {
 	expectStatus(t, doReq(t, ts, "POST", "/api",
 		`{"password":"password1234","public_key":"pk","fingerprint":"weak1"}`, ""), http.StatusCreated)
 	resp := doReq(t, ts, "POST", "/api/weak1/login", `{"password":"password1234"}`, "")
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
+	expectStatus(t, resp, http.StatusOK)
+	token := loginCookie(t, resp)
 
 	const weak = "JBSWY3DPEHPK3PXP" // valid base32, only 80 bits
 	code, _ := totp.GenerateCode(weak, time.Now())
 	resp = doReqWithCSRF(t, ts, "POST", "/api/weak1/totp/confirm",
-		`{"secret":"`+weak+`","code":"`+code+`","current_password":"password1234"}`, lr["token"], csrf)
+		`{"secret":"`+weak+`","code":"`+code+`","current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusBadRequest)
 }
 
@@ -90,6 +88,7 @@ func TestTOTPReplayRaceAcceptsCodeOnce(t *testing.T) {
 	}
 	code, _ := totp.GenerateCode(secret, time.Now())
 	body := `{"password":"password1234","totp_code":"` + code + `"}`
+	csrf := getCSRFToken(t, ts)
 
 	const n = 8
 	statuses := make([]int, n)
@@ -102,6 +101,8 @@ func TestTOTPReplayRaceAcceptsCodeOnce(t *testing.T) {
 			<-start
 			req, _ := http.NewRequest("POST", ts.URL+"/api/race1/login/2fa", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-CSRF-Token", csrf)
+			req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/"})
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				statuses[i] = -1

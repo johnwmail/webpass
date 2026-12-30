@@ -73,13 +73,25 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Accept a current authenticator code, or an unused recovery code so a
-	// user who lost the authenticator can still turn 2FA off after logging in
-	// with a recovery code.
+	// Accept an unused current authenticator code, or an unused recovery code so
+	// a user who lost the authenticator can still turn 2FA off after logging in
+	// with a recovery code. Consume whichever code is accepted so an already
+	// used code (for example one just accepted by /login/2fa) cannot be replayed.
 	valid := false
 	if secret, decErr := s.Secrets.DecryptString(*user.TotpSecret); decErr == nil {
-		if _, ok := matchTOTPCode(secret, body.Code); ok {
-			valid = true
+		if step, ok := validateTOTPCode(secret, body.Code, user.LastTotpStep); ok {
+			claimed, claimErr := s.Q.ClaimTOTPStep(r.Context(), dbgen.ClaimTOTPStepParams{
+				Step:        step,
+				Fingerprint: fp,
+			})
+			if claimErr != nil {
+				slog.Error("claim totp step", "fingerprint", fp, "error", claimErr)
+				jsonError(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if claimed == 1 {
+				valid = true
+			}
 		}
 	} else {
 		slog.Error("decrypt totp secret", "fingerprint", fp, "error", decErr)
@@ -92,7 +104,15 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 			target := hashRecoveryCode(body.Code)
 			for _, c := range codes {
 				if subtle.ConstantTimeCompare([]byte(c.CodeHash), []byte(target)) == 1 {
-					valid = true
+					rows, markErr := s.Q.MarkRecoveryCodeUsed(r.Context(), c.ID)
+					if markErr != nil {
+						slog.Error("mark recovery code used", "fingerprint", fp, "error", markErr)
+						jsonError(w, "internal error", http.StatusInternalServerError)
+						return
+					}
+					if rows == 1 {
+						valid = true
+					}
 					break
 				}
 			}

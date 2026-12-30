@@ -25,18 +25,10 @@ describe('ApiClient', () => {
     });
   });
 
-  describe('token and fingerprint', () => {
-    it('should set token and fingerprint', () => {
-      client.token = 'test-token-123';
+  describe('fingerprint', () => {
+    it('should set fingerprint', () => {
       client.fingerprint = 'test-fp';
-      expect(client.token).toBe('test-token-123');
       expect(client.fingerprint).toBe('test-fp');
-    });
-
-    it('should clear token when set to null', () => {
-      client.token = 'test-token';
-      client.token = null;
-      expect(client.token).toBeNull();
     });
   });
 
@@ -55,15 +47,16 @@ describe('ApiClient', () => {
       expect(headers['Content-Type']).toBeUndefined();
     });
 
-    it('should include authorization header when token is set', () => {
-      client.token = 'test-token';
-      const headers = (client as any).headers(false);
-      expect(headers['Authorization']).toBe('Bearer test-token');
-    });
-
-    it('should omit authorization header when no token', () => {
+    it('should never send an Authorization header (cookie-only auth)', () => {
       const headers = (client as any).headers(false);
       expect(headers['Authorization']).toBeUndefined();
+    });
+
+    it('should echo the CSRF cookie in X-CSRF-Token', () => {
+      vi.stubGlobal('document', { cookie: 'webpass_csrf=csrf-123' });
+      const fresh = new ApiClient(baseURL);
+      const headers = (fresh as any).headers(false);
+      expect(headers['X-CSRF-Token']).toBe('csrf-123');
     });
   });
 

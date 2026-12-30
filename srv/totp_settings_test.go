@@ -59,14 +59,14 @@ func enableTOTPWithSession(t *testing.T, ts *httptest.Server, fp, token, csrf st
 	expectStatus(t, resp, http.StatusOK)
 	var confirm struct {
 		Enabled       bool     `json:"enabled"`
-		Token         string   `json:"token"`
 		RecoveryCodes []string `json:"recovery_codes"`
 	}
 	decodeJSON(t, resp, &confirm)
-	if !confirm.Enabled || confirm.Token == "" {
-		t.Fatalf("unexpected confirm response: %+v", confirm)
+	rotated := authCookieValue(resp)
+	if !confirm.Enabled || rotated == "" {
+		t.Fatalf("unexpected confirm response (cookie rotated=%v): %+v", rotated != "", confirm)
 	}
-	return confirm.Token, confirm.RecoveryCodes, setup.Secret
+	return rotated, confirm.RecoveryCodes, setup.Secret
 }
 
 func TestTOTPStatusRequiresAuth(t *testing.T) {

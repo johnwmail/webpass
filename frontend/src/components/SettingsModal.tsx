@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, deleteAccount as deleteAccountFromDB, saveAccount, aesDecryptWithFallback, aesEncrypt } from '../lib/storage';
 import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, upgradeKeyProtection, getKeyProtection, type KeyProtection } from '../lib/crypto';
-import { startRegistration } from '@simplewebauthn/browser';
+import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
 import { GitSync } from './GitSync';
 import { ImportDialog } from './ImportDialog';
@@ -31,6 +31,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [showDeletePrompt, setShowDeletePrompt] = useState<'local' | 'full' | null>(null);
   const [deletePassphrase, setDeletePassphrase] = useState('');
   const [deletePassword, setDeletePassword] = useState('');
+  const [deleteMfaCode, setDeleteMfaCode] = useState('');
   const [deleteLoading, setDeleteLoading] = useState(false);
 
   // Version state
@@ -64,6 +65,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [passkeysAvailable, setPasskeysAvailable] = useState(false);
   const [passkeyPassword, setPasskeyPassword] = useState('');
   const [passkeyName, setPasskeyName] = useState('');
+  const [passkeyCurrentCode, setPasskeyCurrentCode] = useState('');
   const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [passkeyError, setPasskeyError] = useState('');
 
@@ -102,6 +104,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordMfaCode, setPasswordMfaCode] = useState('');
   const [passwordChangeLoading, setPasswordChangeLoading] = useState(false);
 
   // PGP passphrase change state
@@ -368,6 +371,17 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setShowPassphrasePrompt(true);
   };
 
+  // Step-up verification with an existing passkey when the account has
+  // passkeys but no TOTP code can be supplied (passkey-only accounts).
+  const verifyWithPasskey = async (password: string): Promise<string> => {
+    if (!session.api) throw new Error('Not logged in');
+    const begin = await session.api.webauthnReauthBegin(password);
+    const assertion = await startAuthentication({ optionsJSON: begin.options as any });
+    const result = await session.api.webauthnReauthFinish(begin.challenge_id, assertion);
+    if (!result.mfa_reauth_token) throw new Error('Passkey verification failed');
+    return result.mfa_reauth_token;
+  };
+
   // Setup 2FA
   const initTOTP = async () => {
     if (!session.api || !reauthPassword) return;
@@ -389,8 +403,12 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setTotpLoading(true);
     setError('');
     try {
-      const result = await session.api.confirmTOTP(totpSecret, totpCode, reauthPassword);
-      session.updateSession({ token: result.token, expiresAt: result.expires_at });
+      let reauthToken: string | undefined;
+      if (!totpEnabled && passkeys.length > 0) {
+        reauthToken = await verifyWithPasskey(reauthPassword);
+      }
+      const result = await session.api.confirmTOTP(totpSecret, totpCode, reauthPassword, undefined, reauthToken);
+      session.updateSession({ expiresAt: result.expires_at });
       setRecoveryCodes(result.recovery_codes || []);
       setTotpConfirmed(true);
       setTotpEnabled(true);
@@ -427,14 +445,27 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   const addPasskey = async () => {
     if (!session.api || !passkeyPassword) return;
+    if (totpEnabled && !passkeyCurrentCode.trim()) {
+      setPasskeyError('Enter an existing authenticator or recovery code');
+      return;
+    }
     setPasskeyLoading(true);
     setPasskeyError('');
     try {
-      const begin = await session.api.webauthnRegisterBegin(passkeyPassword);
+      let reauthToken: string | undefined;
+      if (!totpEnabled && passkeys.length > 0) {
+        reauthToken = await verifyWithPasskey(passkeyPassword);
+      }
+      const begin = await session.api.webauthnRegisterBegin(
+        passkeyPassword,
+        totpEnabled ? passkeyCurrentCode.trim() : undefined,
+        reauthToken
+      );
       const credential = await startRegistration({ optionsJSON: begin.options as any });
       await session.api.webauthnRegisterFinish(begin.challenge_id, credential, passkeyName);
       setPasskeyName('');
       setPasskeyPassword('');
+      setPasskeyCurrentCode('');
       setSuccess('Passkey added');
       setTimeout(() => setSuccess(''), 3000);
       await refreshPasskeys();
@@ -449,10 +480,24 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setPasskeyError('Enter your login password to remove a passkey');
       return;
     }
+    if (totpEnabled && !passkeyCurrentCode.trim()) {
+      setPasskeyError('Enter an existing authenticator or recovery code');
+      return;
+    }
     setPasskeyLoading(true);
     setPasskeyError('');
     try {
-      await session.api.deletePasskey(id, passkeyPassword);
+      let reauthToken: string | undefined;
+      if (!totpEnabled && passkeys.length > 0) {
+        reauthToken = await verifyWithPasskey(passkeyPassword);
+      }
+      await session.api.deletePasskey(
+        id,
+        passkeyPassword,
+        totpEnabled ? passkeyCurrentCode.trim() : undefined,
+        reauthToken
+      );
+      setPasskeyCurrentCode('');
       setSuccess('Passkey removed');
       setTimeout(() => setSuccess(''), 3000);
       await refreshPasskeys();
@@ -564,6 +609,10 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setError('All password fields are required');
       return;
     }
+    if (totpEnabled && !passwordMfaCode.trim()) {
+      setError('Enter an existing 2FA code to change your password');
+      return;
+    }
 
     setPasswordChangeLoading(true);
     setError('');
@@ -588,7 +637,16 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
       // Change the password on the server first. If it fails, the locally
       // stored data still uses the old (valid) password.
-      await session.api.changePassword(currentPassword, newPassword);
+      let reauthToken: string | undefined;
+      if (!totpEnabled && passkeys.length > 0) {
+        reauthToken = await verifyWithPasskey(currentPassword);
+      }
+      await session.api.changePassword(
+        currentPassword,
+        newPassword,
+        totpEnabled ? passwordMfaCode.trim() : undefined,
+        reauthToken
+      );
 
       // Save updated account to IndexedDB
       await saveAccount({
@@ -604,6 +662,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setPasswordMfaCode('');
       setShowPasswordChange(false);
 
       // Close settings modal after a short delay to show success message
@@ -660,16 +719,28 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         throw new Error('Account not found');
       }
       await decryptPrivateKey(account.privateKey, deletePassphrase);
-      // Call backend to delete account (requires the login password)
+      if (totpEnabled && !deleteMfaCode.trim()) {
+        throw new Error('Enter an existing 2FA code to delete your account');
+      }
+      // Call backend to delete account (requires the login password and, when
+      // MFA is enabled, proof of the existing second factor).
       if (session.api) {
-        await session.api.deleteAccount(deletePassword);
+        let reauthToken: string | undefined;
+        if (!totpEnabled && passkeys.length > 0) {
+          reauthToken = await verifyWithPasskey(deletePassword);
+        }
+        await session.api.deleteAccount(
+          deletePassword,
+          totpEnabled ? deleteMfaCode.trim() : undefined,
+          reauthToken
+        );
       }
       // Delete from IndexedDB
       await deleteAccountFromDB(fp);
       console.info('Permanently Delete Account: server DB + IndexedDB + sessionStorage cleared', 'fingerprint', fp, 'label', account.label || '(unnamed)');
       setSuccess('Account permanently deleted');
       setShowDeletePrompt(null);
-      setDeletePassphrase(''); setDeletePassword('');
+      setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode('');
       setTimeout(() => setSuccess(''), 5000);
       onLock();
     } catch (e: any) {
@@ -1394,6 +1465,28 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   disabled={passkeyLoading}
                 />
               </div>
+              {totpEnabled && (
+                <div class="field">
+                  <label class="label">Authenticator or Recovery Code</label>
+                  <input
+                    class="input input-mono"
+                    type="text"
+                    value={passkeyCurrentCode}
+                    onInput={(e) => setPasskeyCurrentCode((e.target as HTMLInputElement).value)}
+                    placeholder="Enter existing 2FA code for passkeys"
+                    autocomplete="one-time-code"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    data-1p-ignore="true"
+                    disabled={passkeyLoading}
+                  />
+                </div>
+              )}
+              {!totpEnabled && passkeys.length > 0 && (
+                <p class="help-text" style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+                  Your existing passkey will be verified before passkeys are changed.
+                </p>
+              )}
               <div class="field">
                 <label class="label">Passkey Name (optional)</label>
                 <input
@@ -1427,6 +1520,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   setCurrentPassword('');
                   setNewPassword('');
                   setConfirmPassword('');
+                  setPasswordMfaCode('');
                   setError('');
                 }}
               >
@@ -1467,6 +1561,28 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                     disabled={passwordChangeLoading}
                   />
                 </div>
+                {totpEnabled && (
+                  <div class="field">
+                    <label class="label">Authenticator or Recovery Code</label>
+                    <input
+                      class="input input-mono"
+                      type="text"
+                      value={passwordMfaCode}
+                      onInput={(e) => setPasswordMfaCode((e.target as HTMLInputElement).value)}
+                      placeholder="Enter existing 2FA code"
+                      autocomplete="one-time-code"
+                      data-lpignore="true"
+                      data-bwignore="true"
+                      data-1p-ignore="true"
+                      disabled={passwordChangeLoading}
+                    />
+                  </div>
+                )}
+                {!totpEnabled && passkeys.length > 0 && (
+                  <p class="help-text" style="font-size: 12px; color: var(--text-muted);">
+                    Your existing passkey will be verified before the password is changed.
+                  </p>
+                )}
                 <div style="display: flex; gap: 8px;">
                   <button
                     class="btn btn-primary btn-sm"
@@ -1542,11 +1658,11 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
       {/* Delete Passphrase Prompt Modal */}
       {showDeletePrompt && (
-        <div class="modal-overlay" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); }}>
+        <div class="modal-overlay" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode(''); }}>
           <div class="modal" style="max-width: 400px;" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <h3>{showDeletePrompt === 'local' ? '🗑️ Clear Local Data' : '☠️ Delete Account'}</h3>
-              <button class="btn btn-ghost btn-icon" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); }}>✕</button>
+              <button class="btn btn-ghost btn-icon" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode(''); }}>✕</button>
             </div>
             <div class="modal-body">
               <p style="margin-bottom: 16px; font-size: 13px; color: var(--text-muted);">
@@ -1590,11 +1706,33 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   />
                 </div>
               )}
+              {showDeletePrompt === 'full' && totpEnabled && (
+                <div class="field">
+                  <label class="label">Authenticator or Recovery Code</label>
+                  <input
+                    class="input input-mono"
+                    type="text"
+                    value={deleteMfaCode}
+                    onInput={(e) => setDeleteMfaCode((e.target as HTMLInputElement).value)}
+                    placeholder="Enter existing 2FA code to delete account"
+                    disabled={deleteLoading}
+                    autocomplete="one-time-code"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    data-1p-ignore="true"
+                  />
+                </div>
+              )}
+              {showDeletePrompt === 'full' && !totpEnabled && passkeys.length > 0 && (
+                <p class="help-text" style="font-size: 12px; color: var(--text-muted);">
+                  Your existing passkey will be verified before the account is deleted.
+                </p>
+              )}
               {error && <p class="error-msg">{error}</p>}
               <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px;">
                 <button
                   class="btn btn-ghost"
-                  onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); }}
+                  onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode(''); }}
                   disabled={deleteLoading}
                 >
                   Cancel

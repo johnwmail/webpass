@@ -161,6 +161,10 @@ test.describe('Change Password', () => {
     // Wait for success
     await page.getByText(/2FA enabled/i).waitFor({ timeout: 10000 });
 
+    // Save a recovery code for the password-change re-auth step.
+    const recoveryText = await page.locator('pre').first().textContent();
+    const recoveryCode = (recoveryText || '').trim().split(/\s+/)[0];
+
     // Close settings
     await page.getByRole('button', { name: '✕' }).click();
     await page.waitForTimeout(500);
@@ -189,6 +193,7 @@ test.describe('Change Password', () => {
     await page.getByPlaceholder('Enter current password').fill(testUser.password);
     await page.getByPlaceholder('Enter new password').fill(newPassword);
     await page.getByPlaceholder('Confirm new password').fill(newPassword);
+    await page.getByPlaceholder('Enter existing 2FA code', { exact: true }).fill(recoveryCode);
 
     // Submit and wait for response
     await page.getByRole('button', { name: /Save New Password/i }).click();

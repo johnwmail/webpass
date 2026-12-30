@@ -16,7 +16,7 @@ interface Props {
   onCancel: () => void;
 }
 
-type LoginResult = { token?: string; expires_at?: number };
+type LoginResult = { expires_at?: number };
 type Approval = 'idle' | 'pending' | 'approved' | 'denied' | 'expired';
 
 export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete, onCancel }: Props) {
@@ -42,7 +42,6 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
   const [serverConfirmed, setServerConfirmed] = useState(!crossOrigin);
 
   const finishLogin = (api: ApiClient, result: LoginResult) => {
-    api.token = result.token || null;
     setClient(api);
     setLoginResult(result);
     setNeeds2fa(false);
@@ -172,7 +171,6 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
         });
         session.activate({
           fingerprint,
-          token: loginResult?.token || '',
           apiUrl,
           publicKey: info.publicKey,
           expiresAt: loginResult?.expires_at ?? null,

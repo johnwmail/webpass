@@ -40,7 +40,6 @@ export default defineConfig({
       DISABLE_FRONTEND: 'false',
       STATIC_DIR: 'dist',
       GIT_REPO_ROOT: '/tmp/git-repos',
-      COOKIE_AUTH_ENABLED: process.env.COOKIE_AUTH_ENABLED || 'true',
       REGISTRATION_ENABLED: process.env.REGISTRATION_ENABLED || 'true',
       REGISTRATION_TOTP_SECRET: process.env.REGISTRATION_TOTP_SECRET || '',
       WEBAUTHN_RP_ID: process.env.WEBAUTHN_RP_ID || 'localhost',

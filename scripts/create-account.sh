@@ -162,20 +162,11 @@ if [[ -n "$PRIVATE_KEY_FILE" && ! -r "$PRIVATE_KEY_FILE" ]]; then
 fi
 
 printf 'Checking %s ...\n' "$BASE_URL"
-mode_json=$(curl -fsS --max-time 15 "$BASE_URL/api/registration/mode" 2>/dev/null) ||
+curl -fsS --max-time 15 "$BASE_URL/api/health" >/dev/null 2>&1 ||
 	die "cannot reach $BASE_URL (is the server running and the URL correct?)"
-mode=$(printf '%s' "$mode_json" | jq -r '.mode // empty')
-case "$mode" in
-	open) ;;
-	protected)
-		[[ -n "$REGISTRATION_CODE" ]] ||
-			die "registration is protected; pass --code CODE or WEBPASS_REGISTRATION_CODE"
-		;;
-	disabled) die "registration is disabled on this server" ;;
-	*) die "unexpected registration mode: ${mode:-<empty>}" ;;
-esac
 
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/webpass-account.XXXXXX")
+cookie_jar="$workdir/cookies.txt"
 gpg_home=""
 
 cleanup() {
@@ -232,7 +223,19 @@ if [[ -n "$PRIVATE_KEY_FILE" ]]; then
 	fingerprint=$(gpg --homedir "$gpg_home" --batch --with-colons --list-secret-keys |
 		awk -F: '/^fpr:/ {print $10; exit}' || true)
 	[[ -n "$fingerprint" ]] || die "no secret key found in $PRIVATE_KEY_FILE"
-	export_keys "$gpg_home" "$fingerprint"
+	if grep -q '^-----BEGIN PGP PRIVATE KEY BLOCK-----' "$PRIVATE_KEY_FILE"; then
+		# Keep an already-armored private key verbatim. Exporting it again
+		# requires unlocking it through gpg-agent, which is flaky on some GnuPG
+		# builds when the key was just imported into a fresh home directory.
+		# The public key does not need the passphrase.
+		gpg --homedir "$gpg_home" --batch --armor --export "$fingerprint" >"$workdir/public.asc" ||
+			die "failed to export public key for $fingerprint"
+		cp "$PRIVATE_KEY_FILE" "$workdir/private.asc"
+		[[ -s "$workdir/public.asc" && -s "$workdir/private.asc" ]] ||
+			die "key export failed"
+	else
+		export_keys "$gpg_home" "$fingerprint"
+	fi
 elif [[ -n "$GPG_KEY" ]]; then
 	printf 'Using GnuPG key %s ...\n' "$GPG_KEY"
 	fingerprint=$(gpg --batch --with-colons --list-secret-keys "$GPG_KEY" 2>/dev/null |
@@ -276,7 +279,14 @@ printf '%s' "$LOGIN_PASSWORD" >"$workdir/login_password"
 payload=$(jq -n --rawfile pw "$workdir/login_password" --rawfile pub "$public_file" \
 	--arg fp "$fingerprint" '{password: $pw, public_key: $pub, fingerprint: $fp}')
 
-curl_args=(-sS --max-time 30 -X POST "$BASE_URL/api" -H 'Content-Type: application/json')
+# Registration and login require the double-submit CSRF token alongside the
+# cookie jar. Fetch a CSRF cookie first.
+curl -sS -c "$cookie_jar" -b "$cookie_jar" "$BASE_URL/api/health" >/dev/null 2>&1 || true
+csrf=$(awk '$6 == "webpass_csrf" {print $7}' "$cookie_jar" 2>/dev/null | tail -1)
+[[ -n "$csrf" ]] || die "failed to obtain a CSRF token from $BASE_URL"
+
+curl_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api"
+	-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf")
 [[ -n "$REGISTRATION_CODE" ]] && curl_args+=(-H "X-Registration-Code: $REGISTRATION_CODE")
 
 response=$(printf '%s' "$payload" | curl "${curl_args[@]}" --data-binary @- -w $'\n%{http_code}')
@@ -285,13 +295,16 @@ body="${response%$'\n'*}"
 case "$http_code" in
 	201) ;;
 	409) die "an account with fingerprint $fingerprint already exists on the server" ;;
+	401) die "registration requires a valid registration code (pass --code CODE or WEBPASS_REGISTRATION_CODE)" ;;
+	403) die "registration is disabled on this server" ;;
 	*) die "registration failed (HTTP $http_code): $body" ;;
 esac
 
 printf 'Verifying login ...\n'
 login_payload=$(jq -n --rawfile pw "$workdir/login_password" '{password: $pw}')
-login_response=$(curl -sS --max-time 30 -X POST "$BASE_URL/api/$fingerprint/login" \
-	-H 'Content-Type: application/json' --data-binary "$login_payload" -w $'\n%{http_code}')
+login_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api/$fingerprint/login"
+	-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf")
+login_response=$(curl "${login_args[@]}" --data-binary "$login_payload" -w $'\n%{http_code}')
 login_code="${login_response##*$'\n'}"
 [[ "$login_code" == 200 ]] ||
 	die "account created but the login test failed (HTTP $login_code): ${login_response%$'\n'*}"

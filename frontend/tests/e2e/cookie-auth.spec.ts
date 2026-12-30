@@ -1,9 +1,6 @@
 /**
- * Cookie-based Authentication E2E tests.
- * Tests httpOnly cookie authentication flow.
- * 
- * Note: These tests require COOKIE_AUTH_ENABLED=true on the server.
- * Run with: COOKIE_AUTH_ENABLED=true npm run dev (backend)
+ * Cookie Authentication E2E tests.
+ * Tests the httpOnly cookie authentication flow (the only auth mode).
  */
 
 import { test, expect } from '@playwright/test';

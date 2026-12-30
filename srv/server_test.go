@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -414,9 +415,7 @@ func TestFullCRUDFlow(t *testing.T) {
 	// 2. Login (exempt from CSRF)
 	resp = doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"hunter2password"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 	if token == "" {
 		t.Fatal("expected token in login response")
 	}
@@ -498,9 +497,7 @@ func TestUnauthorized(t *testing.T) {
 		expectStatus(t, resp, http.StatusCreated)
 		resp = doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"`+pw+`"}`, "")
 		expectStatus(t, resp, http.StatusOK)
-		var lr map[string]string
-		decodeJSON(t, resp, &lr)
-		return lr["token"]
+		return loginCookie(t, resp)
 	}
 
 	tokenA := createUserAndGetToken("userA", "passA12345678")
@@ -552,9 +549,7 @@ func TestTOTPFlow(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/totp1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Setup TOTP (requires CSRF)
 	resp = doReqWithCSRF(t, ts, "POST", "/api/totp1/totp/setup", `{"current_password":"password1234"}`, token, csrf)
@@ -602,11 +597,10 @@ func TestTOTPFlow(t *testing.T) {
 	resp = doReq(t, ts, "POST", "/api/totp1/login/2fa",
 		`{"password":"password1234","totp_code":"`+code2+`"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var token2Resp map[string]string
-	decodeJSON(t, resp, &token2Resp)
-	if token2Resp["token"] == "" {
-		t.Fatal("expected token from 2fa login")
+	if authCookieValue(resp) == "" {
+		t.Fatal("expected auth cookie from 2fa login")
 	}
+	_ = resp.Body.Close()
 
 	// 2FA with wrong code
 	resp = doReq(t, ts, "POST", "/api/totp1/login/2fa",
@@ -632,9 +626,7 @@ func TestExportImport(t *testing.T) {
 	expectStatus(t, resp, http.StatusCreated)
 	resp = doReq(t, ts, "POST", "/api/exp1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Create some entries (requires CSRF)
 	resp = doReqRawWithCSRF(t, ts, "PUT", "/api/exp1/entries/Email/gmail", []byte("blob1"), token, csrf)
@@ -682,9 +674,7 @@ func TestExportImport(t *testing.T) {
 	expectStatus(t, resp, http.StatusCreated)
 	resp = doReq(t, ts, "POST", "/api/imp1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr2 map[string]string
-	decodeJSON(t, resp, &lr2)
-	token2 := lr2["token"]
+	token2 := loginCookie(t, resp)
 
 	// Import the tar.gz (requires CSRF)
 	resp = doReqRawWithCSRF(t, ts, "POST", "/api/imp1/import", exportData, token2, csrf)
@@ -738,60 +728,22 @@ func TestFingerprintFromKey(t *testing.T) {
 	}
 }
 
-func TestCORSHeaders(t *testing.T) {
+func TestNoCORSHeaders(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	// With no CORS_ORIGINS, cross-origin requests are denied by default, but
-	// preflight still completes without granting access.
-	req, _ := http.NewRequest("OPTIONS", ts.URL+"/api", nil)
-	req.Header.Set("Origin", "http://localhost:3000")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("options request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("expected 204 for OPTIONS, got %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("expected no CORS origin header by default, got %q", got)
-	}
-	if got := resp.Header.Get("Vary"); !strings.Contains(got, "Origin") {
-		t.Fatalf("expected Vary: Origin, got %q", got)
-	}
-}
-
-func TestCORSAllowedOrigin(t *testing.T) {
-	t.Setenv("CORS_ORIGINS", "https://app.example.com")
-	s := newTestServer(t)
-	ts := httptest.NewServer(s.Handler())
-	defer ts.Close()
-
-	req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
-	req.Header.Set("Origin", "https://app.example.com")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
-		t.Fatalf("expected allowed origin, got %q", got)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Credentials"); got != "true" {
-		t.Fatalf("expected credentials header, got %q", got)
-	}
-
-	req, _ = http.NewRequest("GET", ts.URL+"/api/health", nil)
-	req.Header.Set("Origin", "https://evil.example")
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("expected unlisted origin to be denied, got %q", got)
+	for _, origin := range []string{"https://app.example.com", "https://evil.example"} {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
+		req.Header.Set("Origin", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("expected no CORS headers for %q, got %q", origin, got)
+		}
 	}
 }
 
@@ -808,9 +760,7 @@ func TestUpsertEntryUpdates(t *testing.T) {
 	expectStatus(t, resp, http.StatusCreated)
 	resp = doReq(t, ts, "POST", "/api/upd1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Create entry (requires CSRF)
 	resp = doReqRawWithCSRF(t, ts, "PUT", "/api/upd1/entries/test", []byte("v1"), token, csrf)
@@ -858,9 +808,7 @@ func TestDeleteAccount(t *testing.T) {
 	expectStatus(t, resp, http.StatusCreated)
 	resp = doReq(t, ts, "POST", "/api/del1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Create some entries (requires CSRF)
 	resp = doReqRawWithCSRF(t, ts, "PUT", "/api/del1/entries/Email/gmail", []byte("blob1"), token, csrf)
@@ -903,9 +851,7 @@ func TestDeleteAccount_WithGitRepo(t *testing.T) {
 	expectStatus(t, resp, http.StatusCreated)
 	resp = doReq(t, ts, "POST", "/api/del2/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Create a fake git repo folder
 	repoPath := filepath.Join(s.GitService.repoRoot, "del2")
@@ -950,9 +896,7 @@ func TestChangePassword(t *testing.T) {
 	// 2. Login with original password
 	resp = doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"original1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 
 	// 3. Change password (requires CSRF)
 	changeBody := `{"current_password":"original1234","new_password":"newpass45678"}`
@@ -995,9 +939,7 @@ func TestChangePasswordWrongCurrent(t *testing.T) {
 	// 2. Login to get token
 	resp = doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"correct12345"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 
 	// 3. Try to change password with wrong current password (requires CSRF)
 	changeBody := `{"current_password":"wrongpassword","new_password":"newpass45678"}`
@@ -1023,9 +965,7 @@ func TestChangePasswordLogsAttempts(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/pwlog1/login", `{"password":"original1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Policy failure (password too short).
 	resp = doReqWithCSRF(t, ts, "POST", "/api/pwlog1/password", `{"current_password":"original1234","new_password":"short"}`, token, csrf)
@@ -1086,9 +1026,7 @@ func TestChangePasswordWith2FA(t *testing.T) {
 	// 2. Setup TOTP (requires CSRF)
 	loginResp := doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"pass123456789"}`, "")
 	expectStatus(t, loginResp, http.StatusOK)
-	var loginData map[string]string
-	decodeJSON(t, loginResp, &loginData)
-	loginToken := loginData["token"]
+	loginToken := loginCookie(t, loginResp)
 
 	totpResp := doReqWithCSRF(t, ts, "POST", "/api/"+fp+"/totp/setup", `{"current_password":"pass123456789"}`, loginToken, csrf)
 	expectStatus(t, totpResp, http.StatusOK)
@@ -1109,12 +1047,14 @@ func TestChangePasswordWith2FA(t *testing.T) {
 	login2faBody := `{"password":"pass123456789","totp_code":"` + login2faCode + `"}`
 	login2faResp := doReq(t, ts, "POST", "/api/"+fp+"/login/2fa", login2faBody, "")
 	expectStatus(t, login2faResp, http.StatusOK)
-	var login2faData map[string]string
-	decodeJSON(t, login2faResp, &login2faData)
-	token := login2faData["token"]
+	token := loginCookie(t, login2faResp)
 
-	// 5. Change password (requires CSRF)
-	changeBody := `{"current_password":"pass123456789","new_password":"newpass78901"}`
+	// 5. Change password (requires CSRF + existing second factor while 2FA is on)
+	if _, err := s.DB.Exec(`UPDATE users SET last_totp_step = 0 WHERE fingerprint = ?`, fp); err != nil {
+		t.Fatalf("reset totp step: %v", err)
+	}
+	changeCode, _ := totp.GenerateCode(totpSecret, time.Now())
+	changeBody := `{"current_password":"pass123456789","new_password":"newpass78901","current_code":"` + changeCode + `"}`
 	resp = doReqWithCSRF(t, ts, "POST", "/api/"+fp+"/password", changeBody, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
 
@@ -1137,18 +1077,19 @@ func TestChangePasswordWith2FA(t *testing.T) {
 
 func TestCookieAuth_LoginSetsCookie(t *testing.T) {
 	// Enable cookie auth
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
+	csrf := getCSRFToken(t, ts)
+
 	// Create user
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie1"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie1"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
 	// Login
-	resp = doReq(t, ts, "POST", "/api/cookie1/login", `{"password":"password1234"}`, "")
+	resp = doReqWithCSRF(t, ts, "POST", "/api/cookie1/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, resp, http.StatusOK)
 
 	// Verify cookie is set
@@ -1181,7 +1122,6 @@ func TestCookieAuth_LoginSetsCookie(t *testing.T) {
 }
 
 func TestCookieAuth_Login2FA_SetsCookie(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
@@ -1191,11 +1131,11 @@ func TestCookieAuth_Login2FA_SetsCookie(t *testing.T) {
 	csrf := getCSRFToken(t, ts)
 
 	// Create user
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie2fa"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie2fa"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
 	// Login to get cookie
-	loginResp := doReq(t, ts, "POST", "/api/cookie2fa/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie2fa/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
 
 	// Extract cookie
@@ -1250,7 +1190,7 @@ func TestCookieAuth_Login2FA_SetsCookie(t *testing.T) {
 	// Login with 2FA
 	login2faCode, _ := totp.GenerateCode(totpSecret, time.Now())
 	login2faBody := `{"password":"password1234","totp_code":"` + login2faCode + `"}`
-	login2faResp := doReq(t, ts, "POST", "/api/cookie2fa/login/2fa", login2faBody, "")
+	login2faResp := doReqWithCSRF(t, ts, "POST", "/api/cookie2fa/login/2fa", login2faBody, "", csrf)
 	expectStatus(t, login2faResp, http.StatusOK)
 
 	// Verify cookie is set
@@ -1268,17 +1208,18 @@ func TestCookieAuth_Login2FA_SetsCookie(t *testing.T) {
 }
 
 func TestCookieAuth_AuthenticatedRequest(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
+	csrf := getCSRFToken(t, ts)
+
 	// Create user and login to get cookie
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie3"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie3"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
-	loginResp := doReq(t, ts, "POST", "/api/cookie3/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie3/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
 
 	// Extract cookie
@@ -1312,17 +1253,18 @@ func TestCookieAuth_AuthenticatedRequest(t *testing.T) {
 }
 
 func TestCookieAuth_LogoutClearsCookie(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
+	csrf := getCSRFToken(t, ts)
+
 	// Create user and login
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie4"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie4"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
-	loginResp := doReq(t, ts, "POST", "/api/cookie4/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie4/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
 
 	// Verify cookie exists
@@ -1338,9 +1280,11 @@ func TestCookieAuth_LogoutClearsCookie(t *testing.T) {
 		t.Fatal("expected webpass_auth cookie before logout")
 	}
 
-	// Call logout endpoint
+	// Call logout endpoint (cookie mode requires the CSRF token)
 	logoutReq, _ := http.NewRequest("POST", ts.URL+"/api/logout", nil)
 	logoutReq.AddCookie(authCookie)
+	logoutReq.Header.Set("X-CSRF-Token", csrf)
+	logoutReq.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/api"})
 	logoutResp, err := http.DefaultClient.Do(logoutReq)
 	if err != nil {
 		t.Fatalf("logout request failed: %v", err)
@@ -1365,14 +1309,15 @@ func TestCookieAuth_LogoutClearsCookie(t *testing.T) {
 }
 
 func TestCookieAuth_WithoutCookie_ReturnsUnauthorized(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
+	csrf := getCSRFToken(t, ts)
+
 	// Create user
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie5"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie5"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
 	// Try to access protected endpoint without cookie
@@ -1381,17 +1326,18 @@ func TestCookieAuth_WithoutCookie_ReturnsUnauthorized(t *testing.T) {
 }
 
 func TestCookieAuth_SecureFlag(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
+	csrf := getCSRFToken(t, ts)
+
 	// Create user and login
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie6"}`, "")
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie6"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 
-	loginResp := doReq(t, ts, "POST", "/api/cookie6/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie6/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
 
 	// Verify Secure flag is set
@@ -1411,69 +1357,63 @@ func TestCookieAuth_SecureFlag(t *testing.T) {
 	}
 }
 
-func TestCookieAuth_Disabled_FallsBackToBearer(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "false")
-
+func TestCookieAuth_RejectsBearerHeader(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	// Create user
+	// Create user and login to get the session cookie.
 	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie7"}`, "")
 	expectStatus(t, resp, http.StatusCreated)
 
-	// Login should return token (no cookie when disabled)
 	loginResp := doReq(t, ts, "POST", "/api/cookie7/login", `{"password":"password1234"}`, "")
 	expectStatus(t, loginResp, http.StatusOK)
+	token := loginCookie(t, loginResp)
 
-	// Verify no cookie is set
-	cookies := loginResp.Cookies()
-	for _, c := range cookies {
-		if c.Name == "webpass_auth" {
-			t.Fatal("should not set cookie when COOKIE_AUTH_ENABLED=false")
-		}
+	// The same JWT sent as a Bearer header without the cookie must not
+	// authenticate: WebPass only accepts the httpOnly session cookie.
+	req, err := http.NewRequest("GET", ts.URL+"/api/cookie7/entries", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
 	}
-
-	// Get token from response
-	var loginData map[string]string
-	decodeJSON(t, loginResp, &loginData)
-	token := loginData["token"]
-
-	// Access protected endpoint with Bearer token
-	resp = doReq(t, ts, "GET", "/api/cookie7/entries", "", token)
-	expectStatus(t, resp, http.StatusOK)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	expectStatus(t, resp, http.StatusUnauthorized)
+	_ = resp.Body.Close()
 }
 
-func TestCookieAuth_CookieDomain(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
-	t.Setenv("COOKIE_DOMAIN", ".example.com")
-
+func TestCookieAuth_HostOnlyAndStrict(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	// Create user and login
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie8"}`, "")
+	csrf := getCSRFToken(t, ts)
+
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie8"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
 
-	loginResp := doReq(t, ts, "POST", "/api/cookie8/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie8/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
-
-	// Verify domain is set
-	cookies := loginResp.Cookies()
 	var authCookie *http.Cookie
-	for _, c := range cookies {
+	for _, c := range loginResp.Cookies() {
 		if c.Name == "webpass_auth" {
 			authCookie = c
-			break
 		}
 	}
+	_ = loginResp.Body.Close()
 	if authCookie == nil {
 		t.Fatal("expected webpass_auth cookie")
 	}
-	// http.Cookie normalizes domain (removes leading dot)
-	if authCookie.Domain != "example.com" {
-		t.Fatalf("expected domain example.com, got %s", authCookie.Domain)
+	if authCookie.Domain != "" {
+		t.Fatalf("auth cookie must be host-only, got Domain=%q", authCookie.Domain)
+	}
+	if authCookie.SameSite != http.SameSiteStrictMode || !authCookie.Secure || !authCookie.HttpOnly {
+		t.Fatalf("auth cookie flags = Domain:%q SameSite:%v Secure:%v HttpOnly:%v",
+			authCookie.Domain, authCookie.SameSite, authCookie.Secure, authCookie.HttpOnly)
 	}
 }
 
@@ -1496,9 +1436,18 @@ func (j *testCookieJar) Cookies(u *url.URL) []*http.Cookie {
 
 func doReq(t *testing.T, ts *httptest.Server, method, path, body, token string) *http.Response {
 	t.Helper()
-	return doReqWithCSRF(t, ts, method, path, body, token, "")
+	csrf := ""
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		csrf = getCSRFToken(t, ts)
+	}
+	return doReqWithCSRF(t, ts, method, path, body, token, csrf)
 }
 
+// doReqWithCSRF sends a request with an optional webpass_auth cookie (token)
+// and CSRF token. The token parameter holds the session cookie value, not a
+// bearer token: WebPass has no bearer-token mode.
 func doReqWithCSRF(t *testing.T, ts *httptest.Server, method, path, body, token, csrfToken string) *http.Response {
 	t.Helper()
 	var bodyReader io.Reader
@@ -1513,17 +1462,14 @@ func doReqWithCSRF(t *testing.T, ts *httptest.Server, method, path, body, token,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.AddCookie(&http.Cookie{Name: "webpass_auth", Value: token, Path: "/api"})
 	}
 	if csrfToken != "" {
 		req.Header.Set("X-CSRF-Token", csrfToken)
-	}
-	// Add CSRF cookie if present
-	if csrfToken != "" {
 		req.AddCookie(&http.Cookie{
 			Name:  "webpass_csrf",
 			Value: csrfToken,
-			Path:  "/api",
+			Path:  "/",
 		})
 	}
 	resp, err := http.DefaultClient.Do(req)
@@ -1541,14 +1487,14 @@ func doReqRawWithCSRF(t *testing.T, ts *httptest.Server, method, path string, bo
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.AddCookie(&http.Cookie{Name: "webpass_auth", Value: token, Path: "/api"})
 	}
 	if csrfToken != "" {
 		req.Header.Set("X-CSRF-Token", csrfToken)
 		req.AddCookie(&http.Cookie{
 			Name:  "webpass_csrf",
 			Value: csrfToken,
-			Path:  "/api",
+			Path:  "/",
 		})
 	}
 	resp, err := http.DefaultClient.Do(req)
@@ -1556,6 +1502,28 @@ func doReqRawWithCSRF(t *testing.T, ts *httptest.Server, method, path string, bo
 		t.Fatalf("do request: %v", err)
 	}
 	return resp
+}
+
+// authCookieValue returns the webpass_auth cookie value from a response, if any.
+func authCookieValue(resp *http.Response) string {
+	for _, c := range resp.Cookies() {
+		if c.Name == "webpass_auth" && c.Value != "" {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+// loginCookie returns the webpass_auth cookie value from a successful login
+// response and closes its body.
+func loginCookie(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	token := authCookieValue(resp)
+	_ = resp.Body.Close()
+	if token == "" {
+		t.Fatal("expected webpass_auth cookie in login response")
+	}
+	return token
 }
 
 // getCSRFToken makes a GET request to obtain a CSRF token from the server
@@ -1641,9 +1609,7 @@ func TestPathTraversal_Rejected(t *testing.T) {
 	// Login
 	resp = doReq(t, ts, "POST", "/api/ptrav1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 
 	// Test paths that should be rejected after normalization
 	tests := []struct {
@@ -1680,9 +1646,7 @@ func TestPathTraversal_MoveEntry(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/ptrav2/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 
 	// Create a valid entry first
 	resp = doReqRawWithCSRF(t, ts, "PUT", "/api/ptrav2/entries/valid-entry", []byte("data"), token, csrf)
@@ -1710,9 +1674,7 @@ func TestPathTraversal_ValidPaths(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/ptrav3/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var loginResp map[string]string
-	decodeJSON(t, resp, &loginResp)
-	token := loginResp["token"]
+	token := loginCookie(t, resp)
 
 	validPaths := []string{
 		"simple",
@@ -1828,9 +1790,7 @@ func TestImportJSON_RejectsUnsafePaths(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/imptrav1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	body := `[
 		{"path":"../../escape","content":"aGVsbG8="},
@@ -1879,9 +1839,7 @@ func TestImportTarGz_RejectsUnsafePaths(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/imptrav2/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// Build a tar.gz containing a traversal entry and a safe entry.
 	var buf bytes.Buffer
@@ -1908,9 +1866,9 @@ func TestImportTarGz_RejectsUnsafePaths(t *testing.T) {
 		t.Fatalf("new request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/gzip")
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.AddCookie(&http.Cookie{Name: "webpass_auth", Value: token, Path: "/api"})
 	req.Header.Set("X-CSRF-Token", csrf)
-	req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/api"})
+	req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/"})
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("import request: %v", err)
@@ -2006,7 +1964,7 @@ func TestGetClientIP(t *testing.T) {
 	}
 }
 
-func TestRateLimit_RegistrationValidate(t *testing.T) {
+func TestRateLimit_RegistrationSubmit(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ATTEMPTS", "2")
 	t.Setenv("RATE_LIMIT_WINDOW_MINUTES", "1")
 	t.Setenv("REGISTRATION_ENABLED", "true")
@@ -2024,11 +1982,12 @@ func TestRateLimit_RegistrationValidate(t *testing.T) {
 	defer ts.Close()
 
 	for i := 0; i < 2; i++ {
-		resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+		body := fmt.Sprintf(`{"password":"password1234","public_key":"pk","fingerprint":"reglimit%d"}`, i)
+		resp := doReq(t, ts, "POST", "/api", body, "")
 		expectStatus(t, resp, http.StatusUnauthorized)
 		_ = resp.Body.Close()
 	}
-	resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"reglimit2"}`, "")
 	expectStatus(t, resp, http.StatusTooManyRequests)
 	_ = resp.Body.Close()
 }
@@ -2065,17 +2024,18 @@ func TestBodyLimit_AllowsNormalBody(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCookieAuth_DoesNotExposeJWT(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiejwt1"}`, "")
+	csrf := getCSRFToken(t, ts)
+
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiejwt1"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 	_ = resp.Body.Close()
 
-	resp = doReq(t, ts, "POST", "/api/cookiejwt1/login", `{"password":"password1234"}`, "")
+	resp = doReqWithCSRF(t, ts, "POST", "/api/cookiejwt1/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, resp, http.StatusOK)
 
 	var body map[string]any
@@ -2089,17 +2049,18 @@ func TestCookieAuth_DoesNotExposeJWT(t *testing.T) {
 }
 
 func TestCookieAuth_CSRFNotBypassedByBearerHeader(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiessrf1"}`, "")
+	csrf := getCSRFToken(t, ts)
+
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiessrf1"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 	_ = resp.Body.Close()
 
-	loginResp := doReq(t, ts, "POST", "/api/cookiessrf1/login", `{"password":"password1234"}`, "")
+	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookiessrf1/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
 	var authCookie *http.Cookie
 	for _, c := range loginResp.Cookies() {
@@ -2135,9 +2096,7 @@ func TestGitCredentialsAreNotCached(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/nogitcache1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	// The old session-cache endpoint no longer exists.
 	resp = doReq(t, ts, "POST", "/api/nogitcache1/git/session", `{"token":"plaintext-pat"}`, token)
@@ -2153,14 +2112,15 @@ func TestGitCredentialsAreNotCached(t *testing.T) {
 }
 
 func TestCookieAuth_SecureDetectedFromForwardedProto(t *testing.T) {
-	t.Setenv("COOKIE_AUTH_ENABLED", "true")
 	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiehttps1"}`, "")
+	csrf := getCSRFToken(t, ts)
+
+	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookiehttps1"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
 	_ = resp.Body.Close()
 
@@ -2170,6 +2130,8 @@ func TestCookieAuth_SecureDetectedFromForwardedProto(t *testing.T) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/api"})
 
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -2209,9 +2171,7 @@ func TestSessionRevokeEndpoint(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/revoke1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReq(t, ts, "GET", "/api/revoke1/entries", "", token)
 	expectStatus(t, resp, http.StatusOK)
@@ -2263,9 +2223,7 @@ func TestTOTPSecretEncryptedAndReplayProtected(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/totpsec1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "POST", "/api/totpsec1/totp/setup", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
@@ -2314,9 +2272,7 @@ func TestTOTPSetupRequiresPassword(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/totpreauth1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "POST", "/api/totpreauth1/totp/setup", `{}`, token, csrf)
 	expectStatus(t, resp, http.StatusBadRequest)
@@ -2340,9 +2296,7 @@ func TestDeleteAccountRequiresPassword(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/delreauth1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "DELETE", "/api/delreauth1/account", `{}`, token, csrf)
 	expectStatus(t, resp, http.StatusBadRequest)
@@ -2472,6 +2426,33 @@ func TestRequireHTTPS(t *testing.T) {
 	}
 }
 
+func TestIsValidHostHeader(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"example.com", true},
+		{"example.com:8443", true},
+		{"localhost", true},
+		{"127.0.0.1:8080", true},
+		{"[::1]:8080", true},
+		{"", false},
+		{"evil.com/path", false},
+		{"evil.com@good.com", false},
+		{"evil.com?x=1", false},
+		{"evil.com#frag", false},
+		{"evil.com\\good", false},
+		{"evil.com:99999", false},
+		{"evil.com:bad", false},
+		{"example.com\r\nX-Injected: 1", false},
+	}
+	for _, tt := range tests {
+		if got := isValidHostHeader(tt.host); got != tt.want {
+			t.Errorf("isValidHostHeader(%q) = %v, want %v", tt.host, got, tt.want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // P6a: audit log
 // ---------------------------------------------------------------------------
@@ -2496,9 +2477,7 @@ func TestAuditLogEvents(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/audit1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReq(t, ts, "GET", "/api/audit1/audit", "", token)
 	expectStatus(t, resp, http.StatusOK)
@@ -2537,9 +2516,7 @@ func TestAuditLogPurgedOnAccountDelete(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/auditdel1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "DELETE", "/api/auditdel1/account", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusNoContent)
@@ -2578,9 +2555,7 @@ func TestRecoveryCodeLoginFlow(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/recovery1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "POST", "/api/recovery1/totp/setup", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
@@ -2617,11 +2592,10 @@ func TestRecoveryCodeLoginFlow(t *testing.T) {
 	loginBody := `{"password":"password1234","recovery_code":"` + recoveryCode + `"}`
 	resp = doReq(t, ts, "POST", "/api/recovery1/login/recovery", loginBody, "")
 	expectStatus(t, resp, http.StatusOK)
-	var recoveryLogin map[string]string
-	decodeJSON(t, resp, &recoveryLogin)
-	if recoveryLogin["token"] == "" {
-		t.Fatal("expected token from recovery login")
+	if authCookieValue(resp) == "" {
+		t.Fatal("expected auth cookie from recovery login")
 	}
+	_ = resp.Body.Close()
 
 	// Same code cannot be reused.
 	resp = doReq(t, ts, "POST", "/api/recovery1/login/recovery", loginBody, "")
@@ -2648,9 +2622,7 @@ func TestRecoveryCodesPurgedOnAccountDelete(t *testing.T) {
 
 	resp = doReq(t, ts, "POST", "/api/recoverydel1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
+	token := loginCookie(t, resp)
 
 	resp = doReqWithCSRF(t, ts, "POST", "/api/recoverydel1/totp/setup", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
@@ -2662,15 +2634,16 @@ func TestRecoveryCodesPurgedOnAccountDelete(t *testing.T) {
 	resp = doReqWithCSRF(t, ts, "POST", "/api/recoverydel1/totp/confirm", confirmBody, token, csrf)
 	expectStatus(t, resp, http.StatusOK)
 	var confirm struct {
-		Enabled bool   `json:"enabled"`
-		Token   string `json:"token"`
+		Enabled bool `json:"enabled"`
 	}
 	decodeJSON(t, resp, &confirm)
-	if confirm.Token != "" {
-		token = confirm.Token
+	token = authCookieValue(resp)
+	if token == "" {
+		t.Fatal("expected rotated auth cookie after TOTP confirm")
 	}
 
-	resp = doReqWithCSRF(t, ts, "DELETE", "/api/recoverydel1/account", `{"current_password":"password1234"}`, token, csrf)
+	deleteCode, _ := totp.GenerateCode(secret, time.Now())
+	resp = doReqWithCSRF(t, ts, "DELETE", "/api/recoverydel1/account", fmt.Sprintf(`{"current_password":"password1234","current_code":%q}`, deleteCode), token, csrf)
 	expectStatus(t, resp, http.StatusNoContent)
 	_ = resp.Body.Close()
 

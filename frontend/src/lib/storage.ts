@@ -266,7 +266,11 @@ export async function savePrivateKey(fingerprint: string, privateKey: string): P
   });
 }
 
-export async function getDecryptedPrivateKey(fingerprint: string, passphrase: string): Promise<string | null> {
+/**
+ * Return the stored, passphrase-protected private key for an account.
+ * Callers must still call decryptPrivateKey(key, passphrase) before use.
+ */
+export async function getStoredPrivateKey(fingerprint: string): Promise<string | null> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     // Try KEYS_STORE first
