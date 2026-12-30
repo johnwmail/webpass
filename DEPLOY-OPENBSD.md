@@ -138,8 +138,11 @@ in `/etc/webpass.env` so WebPass uses the forwarded client address; without it
 every request appears to come from relayd and all clients share one rate-limit
 budget. Block port 8080 from outside with `pf` so clients must go through
 relayd. Session cookies are always
-marked `Secure`, so cookie-based auth requires HTTPS; set `CORS_ORIGINS` in
-`/etc/webpass.env` if needed and restart the service. WebPass does not do its
+marked `Secure`; `SameSite=Strict` is the default, so cookie-based auth requires
+HTTPS and the frontend should be served from the same origin as the API (use
+relayd as a reverse proxy for both). For a frontend on a different domain set
+`FRONTEND_ORIGIN` in `/etc/webpass.env` to its exact HTTPS origin; only that
+origin gets CORS and cookies switch to `SameSite=None`. WebPass does not do its
 own TLS.
 
 Passkeys (Face ID / Touch ID / security keys) also need HTTPS. To enable them,

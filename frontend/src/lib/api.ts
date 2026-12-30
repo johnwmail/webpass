@@ -67,7 +67,6 @@ export type GitMergeResult =
 
 export class ApiClient {
   baseUrl: string;
-  token: string | null = null; // Kept for backward compatibility, not used for auth
   fingerprint: string = '';
   /** Set to true once the session is fully activated (user logged in). */
   authenticated = false;
@@ -95,19 +94,48 @@ export class ApiClient {
   /** Refresh CSRF token from server (call after GET requests that might issue a new token) */
   private refreshCsrfToken(): void {
     const match = document.cookie.match(/(?:^|; )webpass_csrf=([^;]*)/);
-    if (match) {
-      this.csrfToken = decodeURIComponent(match[1]);
+    this.csrfToken = match ? decodeURIComponent(match[1]) : null;
+  }
+
+  private isCrossOrigin(): boolean {
+    if (typeof window === 'undefined' || !window.location) return false;
+    try {
+      return new URL(this.baseUrl).origin !== window.location.origin;
+    } catch {
+      return false;
     }
+  }
+
+  /**
+   * Ensure we have the double-submit CSRF token. Same-origin deployments read
+   * it from document.cookie. A split frontend (FRONTEND_ORIGIN) cannot read
+   * the API host's host-only cookie, so it bootstraps the token from the
+   * X-CSRF-Token response header exposed by corsMiddleware.
+   */
+  private async ensureCsrfToken(): Promise<string | null> {
+    this.refreshCsrfToken();
+    if (this.csrfToken) return this.csrfToken;
+    if (!this.isCrossOrigin()) return null;
+    try {
+      const res = await fetch(this.url('/api/health'), { credentials: 'include' });
+      const headerToken = res.headers.get('X-CSRF-Token');
+      if (headerToken) {
+        this.csrfToken = headerToken;
+        return headerToken;
+      }
+      this.refreshCsrfToken();
+    } catch {
+      // Let the actual request surface the network/CORS error.
+    }
+    return this.csrfToken;
   }
 
   private headers(binary = false): Record<string, string> {
     const h: Record<string, string> = {};
     if (!binary) h['Content-Type'] = 'application/json';
-    // Send Authorization header for backward compatibility with Bearer token auth
-    // When server uses cookie auth, browser sends cookie automatically via credentials: 'include'
-    if (this.token) h['Authorization'] = `Bearer ${this.token}`;
-    
-    // Add CSRF token for state-changing requests
+
+    // The session cookie is httpOnly and sent automatically by the browser;
+    // state-changing requests also echo the CSRF cookie in this header.
     const csrfToken = this.getCsrfToken();
     if (csrfToken) {
       h['X-CSRF-Token'] = csrfToken;
@@ -137,6 +165,15 @@ export class ApiClient {
    * so they are handled by the caller without dispatching expiry.
    */
   private async guardedFetch(url: string, init: RequestInit): Promise<Response> {
+    const method = (init.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const token = await this.ensureCsrfToken();
+      if (token) {
+        const headers = new Headers(init.headers);
+        if (!headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', token);
+        init = { ...init, headers };
+      }
+    }
     const res = await fetch(url, init);
     if (res.status === 401) {
       if (this.authenticated) {
@@ -166,7 +203,7 @@ export class ApiClient {
     if (registrationCode) {
       headers['X-Registration-Code'] = registrationCode;
     }
-    const res = await fetch(this.url('/api'), {
+    const res = await this.guardedFetch(this.url('/api'), {
       method: 'POST',
       headers: headers,
       credentials: 'include', // Send/receive cookies
@@ -189,32 +226,6 @@ export class ApiClient {
     }
     // Refresh CSRF token after successful setup
     this.refreshCsrfToken();
-    return res.json();
-  }
-
-  /** POST /api/registration/validate — validate registration code */
-  async validateRegistrationCode(code: string): Promise<{ valid: boolean }> {
-    const res = await fetch(this.url('/api/registration/validate'), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include', // Send/receive cookies
-      body: JSON.stringify({ code }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Validation failed' }));
-      throw new Error(err.error || `Validation failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** GET /api/registration/mode — get registration mode */
-  async getRegistrationMode(): Promise<{ mode: 'disabled' | 'open' | 'protected' }> {
-    const res = await fetch(this.url('/api/registration/mode'), {
-      credentials: 'include', // Send/receive cookies
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch registration mode (${res.status})`);
-    }
     return res.json();
   }
 
@@ -250,7 +261,6 @@ export class ApiClient {
   async login(
     password: string
   ): Promise<{
-    token?: string;
     requires_2fa?: boolean;
     totp?: boolean;
     webauthn?: boolean;
@@ -293,7 +303,7 @@ export class ApiClient {
   async login2fa(
     password: string,
     code: string
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/2fa`),
       {
@@ -327,7 +337,7 @@ export class ApiClient {
   async loginRecovery(
     password: string,
     recoveryCode: string
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/recovery`),
       {
@@ -381,7 +391,7 @@ export class ApiClient {
   async webauthnLoginFinish(
     challengeId: string,
     credential: unknown
-  ): Promise<{ token?: string; expires_at?: number }> {
+  ): Promise<{ expires_at?: number }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/login/webauthn/finish`),
       {
@@ -402,14 +412,22 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/webauthn/register/begin — start adding a passkey */
-  async webauthnRegisterBegin(password: string): Promise<{ challenge_id: string; options: unknown }> {
+  async webauthnRegisterBegin(
+    password: string,
+    currentCode?: string,
+    mfaReauthToken?: string
+  ): Promise<{ challenge_id: string; options: unknown }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/webauthn/register/begin`),
       {
         method: 'POST',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ current_password: password }),
+        body: JSON.stringify({
+          current_password: password,
+          ...(currentCode ? { current_code: currentCode } : {}),
+          ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+        }),
       }
     );
     if (!res.ok) {
@@ -441,6 +459,45 @@ export class ApiClient {
     return res.json();
   }
 
+  /** POST /api/:fp/webauthn/reauth/begin — start a step-up passkey assertion */
+  async webauthnReauthBegin(password: string): Promise<{ challenge_id: string; options: unknown }> {
+    const res = await this.guardedFetch(
+      this.url(`/api/${this.fingerprint}/webauthn/reauth/begin`),
+      {
+        method: 'POST',
+        headers: this.headers(),
+        credentials: 'include',
+        body: JSON.stringify({ current_password: password }),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Passkey verification failed (${res.status})` }));
+      throw new Error(err.error || `Passkey verification failed (${res.status})`);
+    }
+    return res.json();
+  }
+
+  /** POST /api/:fp/webauthn/reauth/finish — finish a step-up passkey assertion */
+  async webauthnReauthFinish(
+    challengeId: string,
+    credential: unknown
+  ): Promise<{ mfa_reauth_token: string; expires_at: number }> {
+    const res = await this.guardedFetch(
+      this.url(`/api/${this.fingerprint}/webauthn/reauth/finish`),
+      {
+        method: 'POST',
+        headers: this.headers(),
+        credentials: 'include',
+        body: JSON.stringify({ challenge_id: challengeId, credential }),
+      }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Passkey verification failed (${res.status})` }));
+      throw new Error(err.error || `Passkey verification failed (${res.status})`);
+    }
+    return res.json();
+  }
+
   /** GET /api/:fp/webauthn/credentials */
   async listPasskeys(): Promise<{
     credentials: Array<{
@@ -459,14 +516,23 @@ export class ApiClient {
   }
 
   /** DELETE /api/:fp/webauthn/credentials/:id */
-  async deletePasskey(id: number, password: string): Promise<void> {
+  async deletePasskey(
+    id: number,
+    password: string,
+    currentCode?: string,
+    mfaReauthToken?: string
+  ): Promise<void> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/webauthn/credentials/${id}`),
       {
         method: 'DELETE',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ current_password: password }),
+        body: JSON.stringify({
+          current_password: password,
+          ...(currentCode ? { current_code: currentCode } : {}),
+          ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+        }),
       }
     );
     if (!res.ok) {
@@ -628,7 +694,7 @@ export class ApiClient {
 
   /** POST /api/logout — clear auth cookie */
   async logout(): Promise<void> {
-    await fetch(this.url('/api/logout'), {
+    await this.guardedFetch(this.url('/api/logout'), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include', // Send/receive cookies
@@ -702,14 +768,22 @@ export class ApiClient {
   }
 
   /** DELETE /api/:fp/account — delete user account (server-side) */
-  async deleteAccount(password: string): Promise<void> {
+  async deleteAccount(
+    password: string,
+    currentCode?: string,
+    mfaReauthToken?: string
+  ): Promise<void> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/account`),
       {
         method: 'DELETE',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ current_password: password }),
+        body: JSON.stringify({
+          current_password: password,
+          ...(currentCode ? { current_code: currentCode } : {}),
+          ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+        }),
       }
     );
     if (!res.ok) throw new Error(`Delete account failed (${res.status})`);
@@ -748,15 +822,23 @@ export class ApiClient {
   async confirmTOTP(
     secret: string,
     code: string,
-    password: string
-  ): Promise<{ enabled: boolean; token?: string; expires_at?: number; recovery_codes?: string[] }> {
+    password: string,
+    currentCode?: string,
+    mfaReauthToken?: string
+  ): Promise<{ enabled: boolean; expires_at?: number; recovery_codes?: string[] }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/totp/confirm`),
       {
         method: 'POST',
         headers: this.headers(),
         credentials: 'include',
-        body: JSON.stringify({ secret, code, current_password: password }),
+        body: JSON.stringify({
+          secret,
+          code,
+          current_password: password,
+          ...(currentCode ? { current_code: currentCode } : {}),
+          ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+        }),
       }
     );
     if (!res.ok) {
@@ -1121,7 +1203,12 @@ export class ApiClient {
   }
 
   /** POST /api/:fp/password — change password */
-  async changePassword(currentPassword: string, newPassword: string): Promise<{ status: string }> {
+  async changePassword(
+    currentPassword: string,
+    newPassword: string,
+    currentCode?: string,
+    mfaReauthToken?: string
+  ): Promise<{ status: string }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/password`),
       {
@@ -1131,6 +1218,8 @@ export class ApiClient {
         body: JSON.stringify({
           current_password: currentPassword,
           new_password: newPassword,
+          ...(currentCode ? { current_code: currentCode } : {}),
+          ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
         }),
       }
     );

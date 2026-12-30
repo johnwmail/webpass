@@ -275,19 +275,17 @@ docker run -d \
   -p 127.0.0.1:8080:8080 \
   -v webpass-data:/data \
   -e JWT_SECRET="$(openssl rand -hex 32)" \
-  -e COOKIE_AUTH_ENABLED=true \
   --read-only \
   --security-opt no-new-privileges:true \
   webpass:latest
 ```
 
-`COOKIE_AUTH_ENABLED=true` is **required for production**: the session is kept
-in an httpOnly, `Secure`, `SameSite=Strict` cookie, so it survives page reloads
-and is not readable by JavaScript. Without it (the default, "bearer mode") the
-token lives only in JS memory, a reload logs the user out and every API call
-until the next login answers 401. The cookie is `Secure`, so serve WebPass over
-HTTPS (a TLS reverse proxy in front; `localhost`/`127.0.0.1` is exempt). Only for
-plain-HTTP LAN testing, set `COOKIE_AUTH_ENABLED=false`.
+Authentication always uses an httpOnly, `Secure`, `SameSite=Strict` session
+cookie plus a double-submit CSRF cookie, so sessions survive page reloads and
+the token is not readable by JavaScript. There is no bearer-token mode. The
+cookies are `Secure`, so serve WebPass over HTTPS (a TLS reverse proxy in
+front; `localhost`/`127.0.0.1` is exempt). Plain-HTTP access on a non-loopback
+address is not supported.
 
 ### Deploying a release image (by digest)
 
@@ -338,9 +336,9 @@ bare-metal/systemd/rc.d install, bind the app itself to loopback with
 `LISTEN_ADDR=127.0.0.1:8080` (it overrides `PORT`; the container keeps listening
 on `0.0.0.0` so the published port works). For a quick LAN test set
 `BIND_ADDRESS=0.0.0.0` (and optionally `HOST_PORT`) in `.env` — the app itself
-speaks plain HTTP, so do not expose it that way on the internet. The compose file enables `COOKIE_AUTH_ENABLED` by default; because the
-cookie is `Secure`, a plain-HTTP LAN test on a non-loopback address needs
-`COOKIE_AUTH_ENABLED=false` in `.env` (never do that in production).
+speaks plain HTTP, so do not expose it that way on the internet. Because the
+session cookie is `Secure`, a plain-HTTP LAN test on a non-loopback address is
+not supported: use a TLS reverse proxy or test on `localhost`.
 
 ### Cloudflare Pages (frontend only)
 
@@ -449,9 +447,9 @@ No database change. Things to know:
 - **New keys are always Argon2id** and passphrase changes upgrade old keys; existing
   keys keep unlocking and show an *Upgrade to Argon2id* button in Settings.
   Exported private keys of upgraded/new keys need GnuPG 2.5+.
-- **`COOKIE_AUTH_ENABLED=true` is the compose default now** (and is documented as
-  required for production). A plain-HTTP LAN test on a non-loopback address needs
-  `COOKIE_AUTH_ENABLED=false` in `.env`, because the session cookie is `Secure`.
+- **Cookie authentication is always enabled** (the bearer-token mode and its
+  environment switch were removed). The session cookie is `Secure`, so use HTTPS
+  or `localhost`; plain HTTP on a LAN address is no longer supported.
 - **Fonts are self-hosted** (Inter, JetBrains Mono; latin subset) and the CSP no
   longer allows Google Fonts; custom reverse proxies that copy the CSP can drop
   those two hosts. `Referrer-Policy` is `no-referrer` everywhere.
@@ -577,13 +575,6 @@ All endpoints require JWT authentication except where noted.
 | DELETE | `/api/{fingerprint}/key-transfer`           | JWT  | Revoke the active transfer                       |
 | GET    | `/api/{fingerprint}/key-transfer/status`    | JWT  | Status, requesting IP/User-Agent and proof       |
 
-### Registration (TOTP-based)
-
-| Method | Path                              | Auth  | Description                                      |
-| ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/registration/mode`          | No    | Get registration mode (open/protected/disabled)  |
-| POST   | `/api/registration/validate`      | No    | Validate registration TOTP code                  |
-
 ### TOTP Setup
 
 | Method | Path                              | Auth  | Description                                      |
@@ -636,7 +627,7 @@ All endpoints require JWT authentication except where noted.
 - **Password validates locally first** — Wrong password fails before network call
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
-- **CORS deny-by-default** — cross-origin access only for origins listed in `CORS_ORIGINS`
+- **Same-origin by default** — cookies are always host-only and `Secure` (auth cookie also `HttpOnly`), `SameSite=Strict` by default. Optional `FRONTEND_ORIGIN` allows one exact split frontend origin with CORS + `SameSite=None` + CSRF header bootstrap; serving the frontend and API from the same origin (reverse proxy) is recommended
 - **Request limits** — 8 MiB body cap, bounded imports, and HTTP server timeouts
 - **Git remote validation** — blocks `file://` and private/loopback targets unless explicitly opted in (`GIT_ALLOW_*`)
 - **Session revocation** — password/2FA changes bump a session version; `POST /api/{fp}/sessions/revoke` logs out everywhere
@@ -685,8 +676,8 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `JWT_SECRET`   | Yes      | At least 32 random bytes for JWT signing (`openssl rand -hex 32`); placeholders rejected |
 | `DB_PATH`      | No       | Path to SQLite database (default: `/data/db/db.sqlite3`) |
 | `STATIC_DIR`   | No       | Serve frontend from this dir instead of embedded assets (dev only) |
-| `CORS_ORIGINS` | No       | Comma-separated allowed origins (unset = same-origin only) |
 | `TRUSTED_PROXIES` | No    | Proxy IPs/CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto` |
+| `FRONTEND_ORIGIN` | No | Exact frontend origin when the frontend runs on a different domain (e.g. `https://app.example.com`). Enables CORS for that origin, `SameSite=None` cookies and CSRF header bootstrap; leave unset for same-origin deployment |
 | `MAX_REQUEST_BODY_BYTES` | No | Max request body size (default: 8 MiB) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | No | Allow git sync to private/LAN remotes (default: false) |
 | `GIT_ALLOWED_HOSTS` | No | Comma-separated git host allowlist (subdomains included) |
@@ -708,8 +699,6 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
 | `SESSION_HARDLIMIT_MINUTES` | No | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | No | Inactivity limit in minutes (default: 5, range: 1-60): a session with no API request for this long is rejected (also detects a closed browser). The footer shows it next to the hard limit |
-| `COOKIE_AUTH_ENABLED` | **Yes in production** | `true` keeps the session in an httpOnly `Secure` cookie (survives reloads, not readable by JS; needs HTTPS, localhost exempt). Default `false` (bearer mode: the token is held in JS memory only, a reload requires a new login) is for local development and tests |
-| `COOKIE_DOMAIN` | No | Cookie domain (only to share the cookie across subdomains) |
 | `PGP_KEY_TIMEOUT_SECONDS` | No | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
 | `DISABLE_FRONTEND` | No   | Disable frontend (`1` or `true`)         |
 | `BCRYPT_COST`  | No       | Password hashing cost factor (default: 12, range: 10-15) |

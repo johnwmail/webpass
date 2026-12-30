@@ -99,12 +99,7 @@ func TestWebAuthnLoginRequirementAndRegistrationBegin(t *testing.T) {
 	// Login again to obtain the token (the previous response is still a token response).
 	resp = doReq(t, ts, "POST", "/api/wa1/login", `{"password":"password1234"}`, "")
 	expectStatus(t, resp, http.StatusOK)
-	var lr map[string]string
-	decodeJSON(t, resp, &lr)
-	token := lr["token"]
-	if token == "" {
-		t.Fatal("expected token")
-	}
+	token := loginCookie(t, resp)
 
 	// Registration begin requires the current password.
 	resp = doReqWithCSRF(t, ts, "POST", "/api/wa1/webauthn/register/begin", `{}`, token, csrf)

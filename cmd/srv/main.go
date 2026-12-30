@@ -171,11 +171,6 @@ func run() error {
 		gitRepoRoot = "/data/git-repos"
 	}
 
-	corsOrigins := os.Getenv("CORS_ORIGINS")
-	if corsOrigins == "" {
-		corsOrigins = "(not set)"
-	}
-
 	// Determine listen address
 	listenAddr, err := resolveListenAddr(*flagListenAddr)
 	if err != nil {
@@ -224,7 +219,6 @@ func run() error {
 	fmt.Printf("  Static Dir:      %s\n", staticDir)
 	fmt.Printf("  Disable Frontend:%s\n", disableFrontend)
 	fmt.Printf("  Git Repo Root:   %s\n", gitRepoRoot)
-	fmt.Printf("  CORS Origins:    %s\n", corsOrigins)
 	fmt.Printf("  Hard Limit:      %d minutes (SESSION_HARDLIMIT_MINUTES)\n", hardLimitMin)
 	fmt.Printf("  Soft Limit:      %d minutes (SESSION_SOFTLIMIT_MINUTES)\n", softLimitMin)
 	fmt.Println()

@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,25 +41,24 @@ import (
 
 // Server is the WebPass API server.
 type Server struct {
-	DB            *sql.DB
-	Q             *dbgen.Queries
-	JWTKey        []byte
-	StaticDir     string // path to an on-disk frontend dist/ directory (optional)
-	StaticFS      fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
-	GitService    *GitService
-	Registration  *RegistrationService
-	RateLimiter   *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter    *RateLimiter      // per-account budget for git push/pull
-	policyLimiter *RateLimiter      // per-account budget for policy updates
-	KeyTransfers  *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop        chan struct{}     // closed on shutdown to stop background loops
-	bgOnce        sync.Once
-	hardLimit     time.Duration // hard limit (max session time)
-	softLimit     time.Duration // soft limit (browser closed detection)
-	cookieAuth    bool          // whether to use httpOnly cookies instead of localStorage
-	cookieDomain  string        // optional cookie domain
-	bcryptCost    int           // bcrypt cost factor for password hashing
-	maxBodyBytes  int64         // maximum accepted request body size in bytes
+	DB             *sql.DB
+	Q              *dbgen.Queries
+	JWTKey         []byte
+	StaticDir      string // path to an on-disk frontend dist/ directory (optional)
+	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
+	GitService     *GitService
+	Registration   *RegistrationService
+	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
+	gitLimiter     *RateLimiter      // per-account budget for git push/pull
+	policyLimiter  *RateLimiter      // per-account budget for policy updates
+	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
+	bgStop         chan struct{}     // closed on shutdown to stop background loops
+	bgOnce         sync.Once
+	hardLimit      time.Duration // hard limit (max session time)
+	softLimit      time.Duration // soft limit (browser closed detection)
+	frontendOrigin string        // optional exact frontend origin for split deployments
+	bcryptCost     int           // bcrypt cost factor for password hashing
+	maxBodyBytes   int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
 	PGPKeyTimeoutSeconds int
 	Secrets              *SecretBox         // encrypts secrets stored at rest (TOTP)
@@ -102,17 +102,11 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
-	// Check if cookie-based auth is enabled (default: false for local dev without HTTPS)
-	cookieAuthEnv := strings.TrimSpace(os.Getenv("COOKIE_AUTH_ENABLED"))
-	cookieAuth := cookieAuthEnv == "1" || strings.EqualFold(cookieAuthEnv, "true")
-	if cookieAuth {
-		// Cookies are always Secure; browsers accept them on loopback HTTP but
-		// reject them on plain-HTTP non-loopback origins.
-		slog.Info("cookie auth enabled; session cookies are Secure and require HTTPS (localhost is exempt)")
+	frontendOrigin, err := parseFrontendOrigin(os.Getenv("FRONTEND_ORIGIN"))
+	if err != nil {
+		_ = wdb.Close()
+		return nil, err
 	}
-
-	// Cookie domain (optional)
-	cookieDomain := strings.TrimSpace(os.Getenv("COOKIE_DOMAIN"))
 
 	// Bcrypt cost factor for password hashing (default: 12, range: 10-15)
 	bcryptCost := 12
@@ -155,8 +149,7 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		DB:                   wdb,
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
-		cookieAuth:           cookieAuth,
-		cookieDomain:         cookieDomain,
+		frontendOrigin:       frontendOrigin,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
 		PGPKeyTimeoutSeconds: pgpKeyTimeout,
@@ -220,8 +213,6 @@ func (s *Server) Handler() http.Handler {
 
 	// Public routes (no rate limiting)
 	mux.HandleFunc("GET /api/{fingerprint}", s.handleGetUser)
-	mux.HandleFunc("GET /api/registration/mode", s.handleGetRegistrationMode)
-	mux.HandleFunc("POST /api/registration/validate", s.rateLimitMiddleware(s.handleValidateRegistrationCode))
 
 	// Rate-limited routes (authentication endpoints)
 	mux.HandleFunc("POST /api", s.rateLimitMiddleware(s.handleCreateUser))
@@ -242,6 +233,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/register/finish", s.requireAuth(s.handleWebAuthnRegisterFinish))
 	mux.HandleFunc("GET /api/{fingerprint}/webauthn/credentials", s.requireAuth(s.handleListWebAuthnCredentials))
 	mux.HandleFunc("DELETE /api/{fingerprint}/webauthn/credentials/{id}", s.requireAuth(s.reauthRateLimit(s.handleDeleteWebAuthnCredential)))
+	// Step-up passkey assertion used before sensitive MFA changes.
+	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthBegin)))
+	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/finish", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthFinish)))
 	// Temporary, client-encrypted key transfer between devices. Authenticate
 	// first so unauthenticated requests cannot exhaust a victim's budget.
 	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
@@ -351,12 +345,14 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	// Apply middleware chain: CORS -> Security Headers -> CSRF -> Router
+	// Apply middleware chain: Security Headers -> CSRF -> Router
 	handler := http.Handler(mux)
 	handler = s.csrfMiddleware(handler)
 	handler = s.bodyLimitMiddleware(handler)
+	if s.frontendOrigin != "" {
+		handler = s.corsMiddleware(handler)
+	}
 	handler = securityHeadersMiddleware(handler)
-	handler = s.corsMiddleware(handler)
 	handler = s.httpsRedirectMiddleware(handler)
 	return handler
 }
@@ -441,6 +437,10 @@ func (s *Server) httpsRedirectMiddleware(next http.Handler) http.Handler {
 			"Behind a reverse proxy, set TRUSTED_PROXIES to the proxy address.")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isValidHostHeader(r.Host) {
+			http.Error(w, "invalid host", http.StatusBadRequest)
+			return
+		}
 		if isHTTPSRequest(r) || isLocalRequestHost(r.Host) {
 			next.ServeHTTP(w, r)
 			return
@@ -453,6 +453,33 @@ func (s *Server) httpsRedirectMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// isValidHostHeader rejects Host values that could break out of the redirect
+// URL (userinfo, path, query, fragment, whitespace or control characters).
+func isValidHostHeader(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune(`/\@?#"'<>%`, r) {
+			return false
+		}
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil || u.Host != host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Hostname() == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
 func isLocalRequestHost(hostport string) bool {
 	host := hostport
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
@@ -463,24 +490,49 @@ func isLocalRequestHost(hostport string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// CORS
+// Split frontend (single exact origin)
 // ---------------------------------------------------------------------------
 
+// parseFrontendOrigin validates the optional FRONTEND_ORIGIN setting. It must
+// be an exact origin (scheme://host[:port]) with no path/query/fragment/userinfo.
+// Plain HTTP is accepted only for loopback development origins.
+func parseFrontendOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: must be an exact origin like https://app.example.com")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: must not contain a path")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	hostname := u.Hostname()
+	loopback := strings.EqualFold(hostname, "localhost")
+	if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
+		loopback = true
+	}
+	if scheme != "https" && (scheme != "http" || !loopback) {
+		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: HTTPS is required (HTTP is only allowed for localhost)")
+	}
+	return scheme + "://" + strings.ToLower(u.Host), nil
+}
+
+// corsMiddleware allows only the single configured FRONTEND_ORIGIN with
+// credentials. It is only installed when FRONTEND_ORIGIN is set.
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	// CORS is deny-by-default: only origins explicitly listed in CORS_ORIGINS
-	// may make cross-origin requests. An unset/empty value means same-origin
-	// only (the SPA is normally served by this same server).
-	allowed := parseCORSOrigins(os.Getenv("CORS_ORIGINS"))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			// Responses vary by Origin, so caches must key on it too.
 			w.Header().Add("Vary", "Origin")
-			if allowed[origin] {
+			if origin == s.frontendOrigin {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-Registration-Code")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Expose-Headers", "X-CSRF-Token")
 				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
 		}
@@ -490,6 +542,15 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// cookieSameSite returns None when a separate frontend origin is configured
+// (cross-origin cookies require SameSite=None), otherwise the strict default.
+func (s *Server) cookieSameSite() http.SameSite {
+	if s.frontendOrigin != "" {
+		return http.SameSiteNoneMode
+	}
+	return http.SameSiteStrictMode
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +620,12 @@ const csrfTokenHeader = "X-CSRF-Token"
 // csrfTokenCookie is the name of the cookie holding the CSRF token
 const csrfTokenCookie = "webpass_csrf"
 
+// csrfTokenCookieMaxAge keeps the double-submit token alive across a long
+// browser session. It is not an authentication credential; the auth cookie
+// keeps its own, shorter lifetime. The SPA stays on one page while the auth
+// session expires and needs a fresh-enough CSRF token for the next login.
+const csrfTokenCookieMaxAge = 24 * time.Hour
+
 // generateCSRFToken creates a random CSRF token
 func generateCSRFToken() string {
 	b := make([]byte, 32)
@@ -573,48 +640,39 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip CSRF for safe methods (GET, HEAD, OPTIONS)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-			// Issue CSRF token if not already present
-			_, err := r.Cookie(csrfTokenCookie)
-			if err != nil {
-				token := generateCSRFToken()
-				// Path must match the frontend app path so document.cookie can read it;
-				// HttpOnly must be false because the SPA echoes the token in a header.
+			token := ""
+			if existing, err := r.Cookie(csrfTokenCookie); err == nil && existing.Value != "" {
+				token = existing.Value
+			} else {
+				token = generateCSRFToken()
 				cookie := http.Cookie{
 					Name:     csrfTokenCookie,
 					Value:    token,
 					Path:     "/",
 					HttpOnly: false,
 					Secure:   true,
-					SameSite: http.SameSiteStrictMode,
-					Domain:   s.cookieDomain,
-					MaxAge:   int(s.hardLimit.Seconds()),
+					SameSite: s.cookieSameSite(),
+					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
+			}
+			// Only the configured split frontend (CORS allowlist) can read this
+			// header; it bootstraps the CSRF token without exposing the cookie.
+			if s.frontendOrigin != "" {
+				w.Header().Set(csrfTokenHeader, token)
 			}
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		// Skip CSRF only in bearer-token mode. In cookie mode the browser
-		// attaches credentials automatically, so the token must be validated
-		// even if an Authorization header is also present.
-		if !s.cookieAuth && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			next.ServeHTTP(w, r)
-			return
-		}
+		// Every state-changing request, including login, logout and
+		// registration, must present the double-submit token: the browser
+		// attaches the session cookie automatically even on cross-site forms.
+		// An Authorization header does not bypass this check.
 
-		// Authentication endpoints where the user isn't logged in yet.
-		if isCSRFExempt(r.Method, r.URL.Path) {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// For state-changing requests (POST, PUT, DELETE, PATCH), validate CSRF token
+		// For state-changing requests (POST, PUT, DELETE, PATCH), validate CSRF token.
+		// Only the custom header is accepted: a cross-site HTML form cannot set it.
 		token := r.Header.Get(csrfTokenHeader)
-		if token == "" {
-			// Also check form parameter as fallback
-			token = r.FormValue("csrf_token")
-		}
 		if token == "" {
 			slog.Warn("CSRF validation failed: missing CSRF token",
 				"method", r.Method,
@@ -650,42 +708,12 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// csrfExemptLoginPath matches POST /api/{fingerprint}/login and its 2FA,
-// recovery and passkey steps exactly, so e.g. an entry named ".../login" is
-// not exempt.
-var csrfExemptLoginPath = regexp.MustCompile(`^/api/[^/]+/login(/2fa|/recovery|/webauthn/begin|/webauthn/finish)?$`)
-
-func isCSRFExempt(method, path string) bool {
-	if method != http.MethodPost {
-		return false
-	}
-	switch path {
-	case "/api", "/api/logout", "/api/registration/validate":
-		return true
-	}
-	return csrfExemptLoginPath.MatchString(path)
-}
-
 // compareTokenSecure performs constant-time comparison to prevent timing attacks
 func compareTokenSecure(a, b string) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
-}
-
-func parseCORSOrigins(raw string) map[string]bool {
-	if raw == "" {
-		return nil // nil = allow all
-	}
-	m := make(map[string]bool)
-	for _, o := range strings.Split(raw, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			m[o] = true
-		}
-	}
-	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -926,10 +954,11 @@ func rateLimitScope(path string) string {
 	switch {
 	case path == "/api":
 		return "register"
-	case strings.HasSuffix(path, "/login/2fa"):
-		return "login2fa"
-	case strings.HasSuffix(path, "/login/recovery"):
-		return "recovery"
+	case strings.HasSuffix(path, "/login/2fa"),
+		strings.HasSuffix(path, "/login/recovery"):
+		// These endpoints verify the login password; share the login budget
+		// so they cannot multiply password-guessing attempts.
+		return "login"
 	case strings.HasSuffix(path, "/key-transfer/envelope"):
 		return "keytransferfetch"
 	case strings.HasSuffix(path, "/key-transfer/request"):
@@ -943,11 +972,12 @@ func rateLimitScope(path string) string {
 	case strings.HasSuffix(path, "/key-transfer"):
 		return "keytransfer"
 	case strings.HasSuffix(path, "/login/webauthn/begin"), strings.HasSuffix(path, "/login/webauthn/finish"):
-		return "webauthn"
+		// begin verifies the login password; share the login budget with the
+		// other password-checking endpoints. finish has no password check but
+		// completing a login refunds the budget below.
+		return "login"
 	case strings.HasSuffix(path, "/login"):
 		return "login"
-	case path == "/api/registration/validate":
-		return "regvalidate"
 	default:
 		return "auth"
 	}
@@ -1049,21 +1079,11 @@ func (s *Server) parseToken(tokenStr string) (string, int64, error) {
 }
 
 func (s *Server) verifyToken(r *http.Request) (string, int64, error) {
-	// Try cookie first (when cookie auth is enabled)
-	if s.cookieAuth {
-		cookie, err := r.Cookie("webpass_auth")
-		if err == nil && cookie.Value != "" {
-			return s.parseToken(cookie.Value)
-		}
+	cookie, err := r.Cookie("webpass_auth")
+	if err != nil || cookie.Value == "" {
 		return "", 0, fmt.Errorf("missing auth cookie")
 	}
-
-	// Fallback to Authorization header (when cookie auth is disabled)
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		return "", 0, fmt.Errorf("missing bearer token")
-	}
-	return s.parseToken(strings.TrimPrefix(auth, "Bearer "))
+	return s.parseToken(cookie.Value)
 }
 
 // checkSessionLimits verifies the session hasn't exceeded hard or soft limits,
@@ -1132,18 +1152,13 @@ func isHTTPSRequest(r *http.Request) bool {
 
 // setAuthCookie sets the httpOnly authentication cookie
 func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
-	if !s.cookieAuth {
-		return
-	}
-
 	cookie := http.Cookie{
 		Name:     "webpass_auth",
 		Value:    token,
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
+		SameSite: s.cookieSameSite(),
 		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
@@ -1157,8 +1172,7 @@ func (s *Server) clearAuthCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/api",
 		HttpOnly: true,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
+		SameSite: s.cookieSameSite(),
 		MaxAge:   -1, // Delete immediately
 	}
 	http.SetCookie(w, &cookie)
@@ -1319,11 +1333,18 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sessionVersion, err := newSessionVersion()
+	if err != nil {
+		slog.Error("create session version", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	if err := s.Q.CreateUser(r.Context(), dbgen.CreateUserParams{
-		Fingerprint:  fp,
-		PasswordHash: string(hash),
-		PublicKey:    body.PublicKey,
-		GpgID:        &fp,
+		Fingerprint:    fp,
+		PasswordHash:   string(hash),
+		PublicKey:      body.PublicKey,
+		GpgID:          &fp,
+		SessionVersion: sessionVersion,
 	}); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			jsonError(w, "user already exists", http.StatusConflict)
@@ -1369,64 +1390,6 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		"public_key":  user.PublicKey,
 		"fingerprint": user.Fingerprint,
 	})
-}
-
-// ---------------------------------------------------------------------------
-// GET /api/registration/mode — get registration mode
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleGetRegistrationMode(w http.ResponseWriter, r *http.Request) {
-	var mode string
-	if s.Registration == nil || !s.Registration.IsEnabled() {
-		mode = "disabled"
-	} else if s.Registration.IsProtected() {
-		mode = "protected"
-	} else {
-		mode = "open"
-	}
-	jsonOK(w, map[string]string{"mode": mode})
-}
-
-// ---------------------------------------------------------------------------
-// POST /api/registration/validate — validate registration code
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleValidateRegistrationCode(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		jsonError(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-
-	// If registration is not protected, code validation is not needed
-	if s.Registration == nil || !s.Registration.IsProtected() {
-		jsonOK(w, map[string]bool{"valid": true})
-		return
-	}
-
-	// Validate the code
-	if body.Code == "" {
-		slog.Warn("registration validation rejected: code missing")
-		jsonError(w, "registration code required", http.StatusUnauthorized)
-		return
-	}
-
-	if s.Registration.Locked() {
-		slog.Warn("registration code locked: too many failed guesses")
-		http.Error(w, "too many failed registration codes, please try again later", http.StatusTooManyRequests)
-		return
-	}
-	if !s.Registration.ValidateCode(body.Code) {
-		slog.Warn("registration validation rejected: invalid code")
-		jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
-		return
-	}
-
-	// Code is valid
-	slog.Debug("registration code validated successfully")
-	jsonOK(w, map[string]bool{"valid": true})
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,16 +1456,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set httpOnly cookie
+	// Set httpOnly cookie. The JWT is never exposed to JavaScript.
 	s.setAuthCookie(w, r, token)
-
-	if s.cookieAuth {
-		// Never expose the JWT to JavaScript when httpOnly cookies are in use.
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	// Bearer-token mode: return the token for the Authorization header.
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,16 +1563,9 @@ func (s *Server) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set httpOnly cookie
+	// Set httpOnly cookie. The JWT is never exposed to JavaScript.
 	s.setAuthCookie(w, r, token)
-
-	if s.cookieAuth {
-		// Never expose the JWT to JavaScript when httpOnly cookies are in use.
-		jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
-		return
-	}
-	// Bearer-token mode: return the token for the Authorization header.
-	jsonOK(w, map[string]string{"token": token})
+	jsonOK(w, map[string]any{"expires_at": time.Now().Add(s.hardLimit).Unix()})
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,20 +1579,22 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 	s.clearAuthCookie(w, r)
 
-	// Clear the CSRF cookie as well so a new one is issued on the next GET.
-	// The CSRF cookie is a double-submit token, not an authentication
-	// credential.
+	// Rotate the CSRF cookie instead of clearing it: the SPA stays on the
+	// same page after logout and needs a token for the next login. The CSRF
+	// cookie is a double-submit token, not an authentication credential.
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
-		Value:    "",
+		Value:    generateCSRFToken(),
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
-		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
-		MaxAge:   -1,
+		SameSite: s.cookieSameSite(),
+		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
+	if s.frontendOrigin != "" {
+		w.Header().Set(csrfTokenHeader, cookie.Value)
+	}
 
 	jsonOK(w, map[string]string{"status": "logged out"})
 }
@@ -1701,6 +1652,8 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		Secret          string `json:"secret"`
 		Code            string `json:"code"`
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1718,6 +1671,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	// Replacing/adding a second factor must prove the existing factor when
+	// one is already configured (prevents stolen-session + password takeover).
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
 		return
 	}
 
@@ -1807,13 +1765,11 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setAuthCookie(w, r, token)
 
-	resp := map[string]any{"enabled": true, "recovery_codes": codes}
-	if s.cookieAuth {
-		resp["expires_at"] = time.Now().Add(s.hardLimit).Unix()
-	} else {
-		resp["token"] = token
-	}
-	jsonOK(w, resp)
+	jsonOK(w, map[string]any{
+		"enabled":        true,
+		"recovery_codes": codes,
+		"expires_at":     time.Now().Add(s.hardLimit).Unix(),
+	})
 }
 
 // rotateSession bumps the user's session version (invalidating all existing
@@ -2042,6 +1998,8 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	var body struct {
 		CurrentPassword string `json:"current_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -2061,6 +2019,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
 		return
 	}
 
@@ -2149,6 +2110,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("Permanently Delete Account: user and entries removed from database", "fingerprint", fp)
+	s.clearAuthCookie(w, r)
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2175,6 +2137,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		CurrentCode     string `json:"current_code"`
+		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		logFailure("invalid_json")
@@ -2205,6 +2169,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(body.CurrentPassword)); err != nil {
 		logFailure("invalid_current_password")
 		jsonError(w, "invalid current password", http.StatusUnauthorized)
+		return
+	}
+	if !s.requireStepUpMFA(w, r, user, body.CurrentCode, body.MFAReauthToken) {
+		logFailure("mfa_required")
 		return
 	}
 
@@ -2421,7 +2389,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			return
 		}
 		slog.Error("IMPORT JSON: decode failed", "fingerprint", fp, "error", err)
-		jsonError(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		jsonError(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 
@@ -2446,7 +2414,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Warn("IMPORT JSON: rejected invalid path", "fingerprint", fp, "path", e.Path, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  e.Path,
-				"error": "Invalid path: " + err.Error(),
+				"error": "invalid path",
 			})
 			continue
 		}
@@ -2466,7 +2434,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Error("IMPORT JSON: content parse failed", "fingerprint", fp, "path", cleanPath, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  cleanPath,
-				"error": "Invalid content format: " + err.Error(),
+				"error": "invalid content format",
 			})
 			continue
 		}
@@ -2486,7 +2454,7 @@ func (s *Server) handleImportJSON(w http.ResponseWriter, r *http.Request, fp str
 			slog.Error("IMPORT JSON: upsert failed", "fingerprint", fp, "path", cleanPath, "error", err)
 			errors = append(errors, map[string]interface{}{
 				"path":  cleanPath,
-				"error": err.Error(),
+				"error": "internal error",
 			})
 		} else {
 			count++
@@ -2514,22 +2482,39 @@ func parseImportContent(content any) ([]byte, error) {
 	case string:
 		// Check if it's armored PGP
 		if strings.HasPrefix(v, "-----BEGIN PGP MESSAGE-----") {
-			// Armored PGP text - decode from base64 internally
-			// Remove armor headers and footers
-			lines := strings.Split(v, "\n")
+			// Armored PGP text: skip armor headers (Version, Comment, ...)
+			// and the CRC-24 checksum line, then decode the base64 body.
+			lines := strings.Split(strings.ReplaceAll(v, "\r\n", "\n"), "\n")
 			var base64Lines []string
+			sawBegin := false
 			inBody := false
-			for _, line := range lines {
-				if strings.HasPrefix(line, "-----BEGIN") || strings.HasPrefix(line, "-----END") {
-					inBody = true
+			for _, rawLine := range lines {
+				line := strings.TrimSpace(rawLine)
+				if strings.HasPrefix(line, "-----BEGIN PGP MESSAGE-----") {
+					sawBegin = true
 					continue
 				}
-				if inBody && line != "" {
-					base64Lines = append(base64Lines, line)
+				if sawBegin && strings.HasPrefix(line, "-----END PGP MESSAGE-----") {
+					break
 				}
+				if !sawBegin {
+					continue
+				}
+				if !inBody {
+					if line == "" {
+						inBody = true
+					}
+					continue
+				}
+				if line == "" || strings.HasPrefix(line, "=") {
+					continue
+				}
+				base64Lines = append(base64Lines, line)
 			}
-			base64Data := strings.Join(base64Lines, "")
-			return base64.StdEncoding.DecodeString(base64Data)
+			if len(base64Lines) == 0 {
+				return nil, fmt.Errorf("empty armored pgp content")
+			}
+			return base64.StdEncoding.DecodeString(strings.Join(base64Lines, ""))
 		}
 		// Assume it's base64-encoded binary
 		return base64.StdEncoding.DecodeString(v)
@@ -2546,7 +2531,7 @@ func (s *Server) handleImportTarGz(w http.ResponseWriter, r *http.Request, fp st
 	gr, err := gzip.NewReader(r.Body)
 	if err != nil {
 		slog.Error("IMPORT TAR.GZ: gzip decode failed", "fingerprint", fp, "error", err)
-		jsonError(w, "invalid gzip: "+err.Error(), http.StatusBadRequest)
+		jsonError(w, "invalid gzip", http.StatusBadRequest)
 		return
 	}
 	defer func() { _ = gr.Close() }()

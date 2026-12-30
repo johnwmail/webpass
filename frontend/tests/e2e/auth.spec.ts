@@ -274,7 +274,10 @@ test.describe('Authentication', () => {
     await expect(page.getByTestId('totp-enabled-notice')).toBeVisible({ timeout: 10000 });
     await expect(page.getByRole('button', { name: /Enable 2FA/ })).toHaveCount(0);
 
-    // Disable 2FA with the login password and a current authenticator code.
+    // Disable 2FA with the login password and an unused authenticator code.
+    // The login code was already claimed; wait for a fresh time step so replay
+    // protection does not reject the disable request.
+    await page.waitForTimeout(30000 - (Date.now() % 30000) + 1000);
     await page.getByTestId('disable-2fa').click();
     await page.getByPlaceholder('Enter login password').fill(testUser.password);
     await page.getByPlaceholder('6-digit code or recovery code').fill(totp.generate());
@@ -304,7 +307,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
+    const regCodeField = page.getByPlaceholder('6-digit code from admin (if required)');
     if (await regCodeField.count() > 0) await regCodeField.fill(testUser.registrationCode || '');
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
@@ -336,7 +339,7 @@ test.describe('Authentication', () => {
     const recoveryCodes: string[] = await page.evaluate(async ({ secret, code, pwd }) => {
       const session = (window as any).__webpass.session;
       const result = await session.api.confirmTOTP(secret, code, pwd);
-      session.updateSession({ token: result.token, expiresAt: result.expires_at });
+      session.updateSession({ expiresAt: result.expires_at });
       return result.recovery_codes || [];
     }, { secret, code: totp.generate(), pwd: testUser.password });
     expect(recoveryCodes.length).toBeGreaterThan(0);

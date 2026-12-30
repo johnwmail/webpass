@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
@@ -45,21 +47,27 @@ jobs:
 
       - name: Determine image tags and version info
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_TIME_VALUE: ${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "$EVENT_NAME" == "push" ]]; then
             # Tag trigger: keep 'v' prefix for Go convention
-            TAG_NAME="${{ github.ref_name }}"
+            TAG_NAME="$REF_NAME"
             VERSION_TAG="${TAG_NAME#v}"
-            echo "tags=ghcr.io/${{ github.repository }}:${VERSION_TAG},ghcr.io/${{ github.repository }}:latest,docker.io/${{ github.repository }}:${VERSION_TAG},docker.io/${{ github.repository }}:latest" >> $GITHUB_OUTPUT
-            echo "version=${TAG_NAME}" >> $GITHUB_OUTPUT
+            echo "tags=ghcr.io/${REPOSITORY}:${VERSION_TAG},ghcr.io/${REPOSITORY}:latest,docker.io/${REPOSITORY}:${VERSION_TAG},docker.io/${REPOSITORY}:latest" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           else
             # workflow_dispatch: use short SHA
-            SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-            echo "tags=ghcr.io/${{ github.repository }}:sha-${SHORT_SHA},docker.io/${{ github.repository }}:sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
-            echo "version=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
+            SHORT_SHA=$(echo "$COMMIT_SHA" | cut -c1-7)
+            echo "tags=ghcr.io/${REPOSITORY}:sha-${SHORT_SHA},docker.io/${REPOSITORY}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "version=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           fi
-          echo "commit=${{ github.sha }}" >> $GITHUB_OUTPUT
-          echo "build_time=${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}" >> $GITHUB_OUTPUT
+          echo "commit=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME_VALUE}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         id: build
@@ -92,11 +100,12 @@ jobs:
       - name: Record image digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           {
             echo "### Container image"
             echo ""
             echo "Deploy by digest, not by tag:"
             echo ""
-            echo "\`ghcr.io/${{ github.repository }}@${DIGEST}\`"
+            echo "\`ghcr.io/${REPOSITORY}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"

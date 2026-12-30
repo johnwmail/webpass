@@ -262,7 +262,6 @@ func (rs *RegistrationService) monitorCodeRotation() {
 			// Log the rotation without leaking the code at the default level;
 			// administrators read the current code from the configured file.
 			slog.Info("registration code rotated", "expires_in", expiresIn, "period", rs.period, "code_file", rs.codeFile)
-			slog.Debug("registration code value", "code", code)
 
 			// Write to file
 			if err := rs.writeCodeFile(code); err != nil {

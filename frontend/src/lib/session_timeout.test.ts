@@ -83,7 +83,7 @@ describe('Session idle limit', () => {
     try {
       vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
       const s = new Session();
-      s.activate({ fingerprint: 'AB', token: '', apiUrl: 'http://x/api', publicKey: 'pk', expiresAt: 4102444800 });
+      s.activate({ fingerprint: 'AB', apiUrl: 'http://x/api', publicKey: 'pk', expiresAt: 4102444800 });
       vi.advanceTimersByTime(250_000);
       expect(s.idleRemainingSeconds()).toBe(50);
       s.api!.onActivity!();

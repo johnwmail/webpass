@@ -37,9 +37,7 @@ func TestGitPushPullAreRateLimitedPerAccount(t *testing.T) {
 			`{"password":"password1234","public_key":"pk","fingerprint":"`+fp+`"}`, ""), http.StatusCreated)
 		resp := doReq(t, ts, "POST", "/api/"+fp+"/login", `{"password":"password1234"}`, "")
 		expectStatus(t, resp, http.StatusOK)
-		var lr map[string]string
-		decodeJSON(t, resp, &lr)
-		return lr["token"]
+		return loginCookie(t, resp)
 	}
 	tokA := login("gitrl-a")
 	tokB := login("gitrl-b")
