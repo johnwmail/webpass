@@ -98,7 +98,6 @@ npm run typecheck
 | `DISABLE_FRONTEND`| Disable frontend serving (`1`/`true` to disable, even if `STATIC_DIR` exists) |
 | `PORT`            | HTTP listen port on all interfaces (default: `8080`; Playwright E2E tests use `18080`) |
 | `LISTEN_ADDR`     | Full `host:port` to bind (e.g. `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
-| `CORS_ORIGINS`    | Comma-separated allowed origins. Unset = same-origin only (secure default) |
 | `TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` are only honored from these |
 | `MAX_REQUEST_BODY_BYTES` | Max request body size in bytes (default: 8 MiB, range: 1–64 MiB) |
 | `GIT_ALLOW_LOCAL_REPOS` | Allow `file://` git remotes (default: false; tests/dev only) |
@@ -369,8 +368,15 @@ client-side re-wrap:
  `mfa_reauth_token` from `POST /webauthn/reauth/{begin,finish}`. TOTP codes
  used for these checks and for `/totp/disable` are atomically consumed
  (`ClaimTOTPStep` / `MarkRecoveryCodeUsed`) so they cannot be replayed.
-- `webpass_csrf` is host-only (never sends `COOKIE_DOMAIN`) and CSRF validation
- only accepts the `X-CSRF-Token` header; there is no form-field fallback.
+- Cookies are forced secure: both `webpass_auth` (HttpOnly, Path=/api) and
+ `webpass_csrf` (Path=/) are always `Secure`, `SameSite=Strict` and host-only.
+ There is no cookie-domain/SameSite/CORS setting; serve the frontend and API
+ from the same origin (a reverse proxy is fine).
+- CSRF validation only accepts the `X-CSRF-Token` header; there is no
+ form-field fallback.
+- Registration mode is not exposed by any public endpoint. Setup always shows
+ an optional registration-code field and handles disabled / code-required
+ errors from `POST /api`; `scripts/create-account.sh` does the same.
 - New accounts start with a random non-zero `session_version`, so a JWT from a
  deleted account never becomes valid again if the same fingerprint is
  re-registered.

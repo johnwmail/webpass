@@ -163,9 +163,8 @@ func TestLoginRateLimitSharedAcrossEndpoints(t *testing.T) {
 }
 
 // The CSRF middleware must not accept the legacy form-field fallback and the
-// CSRF cookie must remain host-only even when COOKIE_DOMAIN is configured.
+// CSRF cookie must remain host-only and Secure/SameSite=Strict.
 func TestCSRFHeaderOnlyAndHostOnlyCookie(t *testing.T) {
-	t.Setenv("COOKIE_DOMAIN", ".example.com")
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
@@ -278,5 +277,19 @@ func TestSensitiveActionsRequireExistingMFA(t *testing.T) {
 
 	resp = doReqWithCSRF(t, ts, "DELETE", "/api/mfastep2/account", `{"current_password":"password1234"}`, token, csrf)
 	expectStatus(t, resp, http.StatusBadRequest)
+	_ = resp.Body.Close()
+}
+
+func TestRegistrationModeAndValidateAreNotPublic(t *testing.T) {
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	resp := doReq(t, ts, "GET", "/api/registration/mode", "", "")
+	expectStatus(t, resp, http.StatusNotFound)
+	_ = resp.Body.Close()
+
+	resp = doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+	expectStatus(t, resp, http.StatusNotFound)
 	_ = resp.Body.Close()
 }

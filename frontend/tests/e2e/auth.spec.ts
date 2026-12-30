@@ -307,7 +307,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    const regCodeField = page.getByPlaceholder('6-digit code from admin (required)');
+    const regCodeField = page.getByPlaceholder('6-digit code from admin (if required)');
     if (await regCodeField.count() > 0) await regCodeField.fill(testUser.registrationCode || '');
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });

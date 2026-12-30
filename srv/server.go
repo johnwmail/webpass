@@ -56,7 +56,6 @@ type Server struct {
 	bgOnce        sync.Once
 	hardLimit     time.Duration // hard limit (max session time)
 	softLimit     time.Duration // soft limit (browser closed detection)
-	cookieDomain  string        // optional cookie domain
 	bcryptCost    int           // bcrypt cost factor for password hashing
 	maxBodyBytes  int64         // maximum accepted request body size in bytes
 	// PGPKeyTimeoutSeconds is the frontend PGP key auto-lock timeout.
@@ -102,9 +101,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
-	// Cookie domain (optional)
-	cookieDomain := strings.TrimSpace(os.Getenv("COOKIE_DOMAIN"))
-
 	// Bcrypt cost factor for password hashing (default: 12, range: 10-15)
 	bcryptCost := 12
 	bcryptCostEnv := strings.TrimSpace(os.Getenv("BCRYPT_COST"))
@@ -146,7 +142,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 		DB:                   wdb,
 		Q:                    dbgen.New(wdb),
 		JWTKey:               jwtKey,
-		cookieDomain:         cookieDomain,
 		bcryptCost:           bcryptCost,
 		maxBodyBytes:         maxBodyBytes,
 		PGPKeyTimeoutSeconds: pgpKeyTimeout,
@@ -210,8 +205,6 @@ func (s *Server) Handler() http.Handler {
 
 	// Public routes (no rate limiting)
 	mux.HandleFunc("GET /api/{fingerprint}", s.handleGetUser)
-	mux.HandleFunc("GET /api/registration/mode", s.handleGetRegistrationMode)
-	mux.HandleFunc("POST /api/registration/validate", s.rateLimitMiddleware(s.handleValidateRegistrationCode))
 
 	// Rate-limited routes (authentication endpoints)
 	mux.HandleFunc("POST /api", s.rateLimitMiddleware(s.handleCreateUser))
@@ -344,12 +337,11 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	// Apply middleware chain: CORS -> Security Headers -> CSRF -> Router
+	// Apply middleware chain: Security Headers -> CSRF -> Router
 	handler := http.Handler(mux)
 	handler = s.csrfMiddleware(handler)
 	handler = s.bodyLimitMiddleware(handler)
 	handler = securityHeadersMiddleware(handler)
-	handler = s.corsMiddleware(handler)
 	handler = s.httpsRedirectMiddleware(handler)
 	return handler
 }
@@ -487,36 +479,6 @@ func isLocalRequestHost(hostport string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// CORS
-// ---------------------------------------------------------------------------
-
-func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	// CORS is deny-by-default: only origins explicitly listed in CORS_ORIGINS
-	// may make cross-origin requests. An unset/empty value means same-origin
-	// only (the SPA is normally served by this same server).
-	allowed := parseCORSOrigins(os.Getenv("CORS_ORIGINS"))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			// Responses vary by Origin, so caches must key on it too.
-			w.Header().Add("Vary", "Origin")
-			if allowed[origin] {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Max-Age", "86400")
-			}
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// ---------------------------------------------------------------------------
 // Request body size limits
 // ---------------------------------------------------------------------------
 
@@ -603,22 +565,17 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip CSRF for safe methods (GET, HEAD, OPTIONS)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-			// Issue CSRF token if not already present
-			_, err := r.Cookie(csrfTokenCookie)
-			if err != nil {
-				token := generateCSRFToken()
-				// Path must match the frontend app path so document.cookie can read it;
-				// HttpOnly must be false because the SPA echoes the token in a header.
+			// Issue CSRF token if not already present. It is host-only,
+			// Secure, SameSite=Strict and readable by same-origin JS only.
+			if _, err := r.Cookie(csrfTokenCookie); err != nil {
 				cookie := http.Cookie{
 					Name:     csrfTokenCookie,
-					Value:    token,
+					Value:    generateCSRFToken(),
 					Path:     "/",
 					HttpOnly: false,
 					Secure:   true,
 					SameSite: http.SameSiteStrictMode,
-					// Deliberately host-only (no COOKIE_DOMAIN): a sibling
-					// subdomain must not be able to read the CSRF token.
-					MaxAge: int(csrfTokenCookieMaxAge.Seconds()),
+					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
@@ -675,20 +632,6 @@ func compareTokenSecure(a, b string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
-}
-
-func parseCORSOrigins(raw string) map[string]bool {
-	if raw == "" {
-		return nil // deny by default: same-origin only
-	}
-	m := make(map[string]bool)
-	for _, o := range strings.Split(raw, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			m[o] = true
-		}
-	}
-	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -953,8 +896,6 @@ func rateLimitScope(path string) string {
 		return "login"
 	case strings.HasSuffix(path, "/login"):
 		return "login"
-	case path == "/api/registration/validate":
-		return "regvalidate"
 	default:
 		return "auth"
 	}
@@ -1136,7 +1077,6 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
 		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
@@ -1151,7 +1091,6 @@ func (s *Server) clearAuthCookie(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
-		Domain:   s.cookieDomain,
 		MaxAge:   -1, // Delete immediately
 	}
 	http.SetCookie(w, &cookie)
@@ -1372,64 +1311,6 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// GET /api/registration/mode — get registration mode
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleGetRegistrationMode(w http.ResponseWriter, r *http.Request) {
-	var mode string
-	if s.Registration == nil || !s.Registration.IsEnabled() {
-		mode = "disabled"
-	} else if s.Registration.IsProtected() {
-		mode = "protected"
-	} else {
-		mode = "open"
-	}
-	jsonOK(w, map[string]string{"mode": mode})
-}
-
-// ---------------------------------------------------------------------------
-// POST /api/registration/validate — validate registration code
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleValidateRegistrationCode(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		jsonError(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-
-	// If registration is not protected, code validation is not needed
-	if s.Registration == nil || !s.Registration.IsProtected() {
-		jsonOK(w, map[string]bool{"valid": true})
-		return
-	}
-
-	// Validate the code
-	if body.Code == "" {
-		slog.Warn("registration validation rejected: code missing")
-		jsonError(w, "registration code required", http.StatusUnauthorized)
-		return
-	}
-
-	if s.Registration.Locked() {
-		slog.Warn("registration code locked: too many failed guesses")
-		http.Error(w, "too many failed registration codes, please try again later", http.StatusTooManyRequests)
-		return
-	}
-	if !s.Registration.ValidateCode(body.Code) {
-		slog.Warn("registration validation rejected: invalid code")
-		jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
-		return
-	}
-
-	// Code is valid
-	slog.Debug("registration code validated successfully")
-	jsonOK(w, map[string]bool{"valid": true})
-}
-
-// ---------------------------------------------------------------------------
 // POST /api/{fingerprint}/login — login
 // ---------------------------------------------------------------------------
 
@@ -1618,8 +1499,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 	// Rotate the CSRF cookie instead of clearing it: the SPA stays on the
 	// same page after logout and needs a token for the next login. The CSRF
-	// cookie is a double-submit token, not an authentication credential and
-	// is deliberately host-only (no COOKIE_DOMAIN).
+	// cookie is a double-submit token, not an authentication credential.
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
 		Value:    generateCSRFToken(),

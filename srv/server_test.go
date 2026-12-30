@@ -728,60 +728,22 @@ func TestFingerprintFromKey(t *testing.T) {
 	}
 }
 
-func TestCORSHeaders(t *testing.T) {
+func TestNoCORSHeaders(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
-	// With no CORS_ORIGINS, cross-origin requests are denied by default, but
-	// preflight still completes without granting access.
-	req, _ := http.NewRequest("OPTIONS", ts.URL+"/api", nil)
-	req.Header.Set("Origin", "http://localhost:3000")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("options request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("expected 204 for OPTIONS, got %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("expected no CORS origin header by default, got %q", got)
-	}
-	if got := resp.Header.Get("Vary"); !strings.Contains(got, "Origin") {
-		t.Fatalf("expected Vary: Origin, got %q", got)
-	}
-}
-
-func TestCORSAllowedOrigin(t *testing.T) {
-	t.Setenv("CORS_ORIGINS", "https://app.example.com")
-	s := newTestServer(t)
-	ts := httptest.NewServer(s.Handler())
-	defer ts.Close()
-
-	req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
-	req.Header.Set("Origin", "https://app.example.com")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
-		t.Fatalf("expected allowed origin, got %q", got)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Credentials"); got != "true" {
-		t.Fatalf("expected credentials header, got %q", got)
-	}
-
-	req, _ = http.NewRequest("GET", ts.URL+"/api/health", nil)
-	req.Header.Set("Origin", "https://evil.example")
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("expected unlisted origin to be denied, got %q", got)
+	for _, origin := range []string{"https://app.example.com", "https://evil.example"} {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/health", nil)
+		req.Header.Set("Origin", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("expected no CORS headers for %q, got %q", origin, got)
+		}
 	}
 }
 
@@ -1423,37 +1385,35 @@ func TestCookieAuth_RejectsBearerHeader(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-func TestCookieAuth_CookieDomain(t *testing.T) {
-	t.Setenv("COOKIE_DOMAIN", ".example.com")
-
+func TestCookieAuth_HostOnlyAndStrict(t *testing.T) {
 	s := newTestServer(t)
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
 	csrf := getCSRFToken(t, ts)
 
-	// Create user and login
 	resp := doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"cookie8"}`, "", csrf)
 	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
 
 	loginResp := doReqWithCSRF(t, ts, "POST", "/api/cookie8/login", `{"password":"password1234"}`, "", csrf)
 	expectStatus(t, loginResp, http.StatusOK)
-
-	// Verify domain is set
-	cookies := loginResp.Cookies()
 	var authCookie *http.Cookie
-	for _, c := range cookies {
+	for _, c := range loginResp.Cookies() {
 		if c.Name == "webpass_auth" {
 			authCookie = c
-			break
 		}
 	}
+	_ = loginResp.Body.Close()
 	if authCookie == nil {
 		t.Fatal("expected webpass_auth cookie")
 	}
-	// http.Cookie normalizes domain (removes leading dot)
-	if authCookie.Domain != "example.com" {
-		t.Fatalf("expected domain example.com, got %s", authCookie.Domain)
+	if authCookie.Domain != "" {
+		t.Fatalf("auth cookie must be host-only, got Domain=%q", authCookie.Domain)
+	}
+	if authCookie.SameSite != http.SameSiteStrictMode || !authCookie.Secure || !authCookie.HttpOnly {
+		t.Fatalf("auth cookie flags = Domain:%q SameSite:%v Secure:%v HttpOnly:%v",
+			authCookie.Domain, authCookie.SameSite, authCookie.Secure, authCookie.HttpOnly)
 	}
 }
 
@@ -2004,7 +1964,7 @@ func TestGetClientIP(t *testing.T) {
 	}
 }
 
-func TestRateLimit_RegistrationValidate(t *testing.T) {
+func TestRateLimit_RegistrationSubmit(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ATTEMPTS", "2")
 	t.Setenv("RATE_LIMIT_WINDOW_MINUTES", "1")
 	t.Setenv("REGISTRATION_ENABLED", "true")
@@ -2022,11 +1982,12 @@ func TestRateLimit_RegistrationValidate(t *testing.T) {
 	defer ts.Close()
 
 	for i := 0; i < 2; i++ {
-		resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+		body := fmt.Sprintf(`{"password":"password1234","public_key":"pk","fingerprint":"reglimit%d"}`, i)
+		resp := doReq(t, ts, "POST", "/api", body, "")
 		expectStatus(t, resp, http.StatusUnauthorized)
 		_ = resp.Body.Close()
 	}
-	resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"reglimit2"}`, "")
 	expectStatus(t, resp, http.StatusTooManyRequests)
 	_ = resp.Body.Close()
 }

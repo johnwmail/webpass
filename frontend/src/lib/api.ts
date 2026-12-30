@@ -163,7 +163,7 @@ export class ApiClient {
     if (registrationCode) {
       headers['X-Registration-Code'] = registrationCode;
     }
-    const res = await fetch(this.url('/api'), {
+    const res = await this.guardedFetch(this.url('/api'), {
       method: 'POST',
       headers: headers,
       credentials: 'include', // Send/receive cookies
@@ -186,32 +186,6 @@ export class ApiClient {
     }
     // Refresh CSRF token after successful setup
     this.refreshCsrfToken();
-    return res.json();
-  }
-
-  /** POST /api/registration/validate — validate registration code */
-  async validateRegistrationCode(code: string): Promise<{ valid: boolean }> {
-    const res = await fetch(this.url('/api/registration/validate'), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include', // Send/receive cookies
-      body: JSON.stringify({ code }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Validation failed' }));
-      throw new Error(err.error || `Validation failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** GET /api/registration/mode — get registration mode */
-  async getRegistrationMode(): Promise<{ mode: 'disabled' | 'open' | 'protected' }> {
-    const res = await fetch(this.url('/api/registration/mode'), {
-      credentials: 'include', // Send/receive cookies
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch registration mode (${res.status})`);
-    }
     return res.json();
   }
 
@@ -680,7 +654,7 @@ export class ApiClient {
 
   /** POST /api/logout — clear auth cookie */
   async logout(): Promise<void> {
-    await fetch(this.url('/api/logout'), {
+    await this.guardedFetch(this.url('/api/logout'), {
       method: 'POST',
       headers: this.headers(),
       credentials: 'include', // Send/receive cookies
