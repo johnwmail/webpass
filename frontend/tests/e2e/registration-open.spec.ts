@@ -18,19 +18,6 @@ import {
   registerNewAccount,
 } from '../helpers/registration';
 
-const TEST_BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
-
-test.beforeAll(async () => {
-  const res = await fetch(`${TEST_BASE_URL}/api/registration/mode`);
-  if (!res.ok) {
-    throw new Error(`Failed to read registration mode: HTTP ${res.status}`);
-  }
-  const data = await res.json();
-  if (data.mode !== 'open') {
-    throw new Error(`Open registration spec requires open mode, got ${data.mode}`);
-  }
-});
-
 test.describe('Registration - Open Mode', () => {
   let testUser: TestUser;
 
@@ -46,7 +33,7 @@ test.describe('Registration - Open Mode', () => {
     await registerNewAccount(page, testUser, pgpPassphrase);
   });
 
-  test('registration code field is not shown and setup proceeds without it', async ({ page }) => {
+  test('registration code field is optional and setup proceeds without it', async ({ page }) => {
     testUser = await generateTestUser();
 
     await page.goto('/');
@@ -55,7 +42,7 @@ test.describe('Registration - Open Mode', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
-    await expect(page.getByPlaceholder('6-digit code from admin (required)')).not.toBeVisible();
+    await expect(page.getByPlaceholder('6-digit code from admin (if required)')).toBeVisible();
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await page.getByRole('button', { name: 'Next' }).click();

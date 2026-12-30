@@ -371,6 +371,13 @@ client-side re-wrap:
  (`ClaimTOTPStep` / `MarkRecoveryCodeUsed`) so they cannot be replayed.
 - `webpass_csrf` is host-only (never sends `COOKIE_DOMAIN`) and CSRF validation
  only accepts the `X-CSRF-Token` header; there is no form-field fallback.
+ For an allowed cross-origin frontend (`CORS_ORIGINS`), safe responses expose
+ the token in `X-CSRF-Token` (`Access-Control-Expose-Headers`) so the SPA can
+ bootstrap it; auth cookies remain `SameSite=Strict` (deploy the frontend and
+ API on the same site, or use a same-origin reverse proxy).
+- Registration mode is not exposed by any public endpoint. Setup always shows
+ an optional registration-code field and handles disabled / code-required
+ errors from `POST /api`; `scripts/create-account.sh` does the same.
 - New accounts start with a random non-zero `session_version`, so a JWT from a
  deleted account never becomes valid again if the same fingerprint is
  re-registered.

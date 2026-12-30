@@ -2004,7 +2004,7 @@ func TestGetClientIP(t *testing.T) {
 	}
 }
 
-func TestRateLimit_RegistrationValidate(t *testing.T) {
+func TestRateLimit_RegistrationSubmit(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ATTEMPTS", "2")
 	t.Setenv("RATE_LIMIT_WINDOW_MINUTES", "1")
 	t.Setenv("REGISTRATION_ENABLED", "true")
@@ -2022,11 +2022,12 @@ func TestRateLimit_RegistrationValidate(t *testing.T) {
 	defer ts.Close()
 
 	for i := 0; i < 2; i++ {
-		resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+		body := fmt.Sprintf(`{"password":"password1234","public_key":"pk","fingerprint":"reglimit%d"}`, i)
+		resp := doReq(t, ts, "POST", "/api", body, "")
 		expectStatus(t, resp, http.StatusUnauthorized)
 		_ = resp.Body.Close()
 	}
-	resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+	resp := doReq(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"reglimit2"}`, "")
 	expectStatus(t, resp, http.StatusTooManyRequests)
 	_ = resp.Body.Close()
 }

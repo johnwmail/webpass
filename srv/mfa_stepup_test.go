@@ -280,3 +280,52 @@ func TestSensitiveActionsRequireExistingMFA(t *testing.T) {
 	expectStatus(t, resp, http.StatusBadRequest)
 	_ = resp.Body.Close()
 }
+
+func TestRegistrationModeAndValidateAreNotPublic(t *testing.T) {
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	resp := doReq(t, ts, "GET", "/api/registration/mode", "", "")
+	expectStatus(t, resp, http.StatusNotFound)
+	_ = resp.Body.Close()
+
+	resp = doReq(t, ts, "POST", "/api/registration/validate", `{"code":"000000"}`, "")
+	expectStatus(t, resp, http.StatusNotFound)
+	_ = resp.Body.Close()
+}
+
+func TestCrossOriginCSRFBootstrapHeader(t *testing.T) {
+	t.Setenv("CORS_ORIGINS", "https://app.example.com")
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest("GET", ts.URL+"/api/health", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Origin", "https://app.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	expectStatus(t, resp, http.StatusOK)
+	if resp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("missing CORS allow origin: %q", resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	if resp.Header.Get("Access-Control-Expose-Headers") != csrfTokenHeader {
+		t.Fatalf("missing CSRF expose header: %q", resp.Header.Get("Access-Control-Expose-Headers"))
+	}
+	headerToken := resp.Header.Get(csrfTokenHeader)
+	var cookieToken string
+	for _, c := range resp.Cookies() {
+		if c.Name == csrfTokenCookie {
+			cookieToken = c.Value
+		}
+	}
+	if headerToken == "" || headerToken != cookieToken {
+		t.Fatalf("CSRF header/cookie mismatch: header=%q cookie=%q", headerToken, cookieToken)
+	}
+}

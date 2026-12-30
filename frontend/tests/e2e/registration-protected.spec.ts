@@ -16,19 +16,6 @@ import {
   registerNewAccount,
 } from '../helpers/registration';
 
-const TEST_BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
-
-test.beforeAll(async () => {
-  const res = await fetch(`${TEST_BASE_URL}/api/registration/mode`);
-  if (!res.ok) {
-    throw new Error(`Failed to read registration mode: HTTP ${res.status}`);
-  }
-  const data = await res.json();
-  if (data.mode !== 'protected') {
-    throw new Error(`Protected registration spec requires protected mode, got ${data.mode}`);
-  }
-});
-
 test.describe('Registration - Protected Mode', () => {
   let testUser: TestUser;
 
@@ -45,7 +32,9 @@ test.describe('Registration - Protected Mode', () => {
   });
 
   test('register with invalid TOTP code shows error', async ({ page }) => {
+    test.setTimeout(120000);
     testUser = await generateTestUser();
+    const pgpPassphrase = `pgp-pass-${Date.now()}`;
 
     await page.goto('/');
     await page.getByRole('button', { name: /Get Started/i }).click();
@@ -55,14 +44,21 @@ test.describe('Registration - Protected Mode', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await page.getByPlaceholder('6-digit code from admin (required)').fill('000000');
+    await page.getByPlaceholder('6-digit code from admin (if required)').fill('000000');
     await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByText('Step 3 of 4: PGP Key', { exact: false }).waitFor({ timeout: 10000 });
+
+    await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
+    await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
+    await page.getByRole('button', { name: /Generate Keypair/i }).click();
+    await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /Next/i }).last().click();
 
     await expect(page.getByText('Invalid or expired registration code', { exact: false })).toBeVisible({
-      timeout: 5000,
+      timeout: 10000,
     });
-    await expect(page.getByText('Step 2 of 4: Choose Password', { exact: false })).toBeVisible();
-    await expect(page.getByText('Step 3 of 4: PGP Key', { exact: false })).not.toBeVisible();
+    await expect(page.getByText('Step 3 of 4: PGP Key', { exact: false })).toBeVisible();
+    await expect(page.getByText('Step 4 of 4', { exact: false })).not.toBeVisible();
   });
 
   test('registration code field is numeric only', async ({ page }) => {
@@ -76,7 +72,7 @@ test.describe('Registration - Protected Mode', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill('test-password');
     await page.getByPlaceholder('Confirm your password').fill('test-password');
-    const codeInput = page.getByPlaceholder('6-digit code from admin (required)');
+    const codeInput = page.getByPlaceholder('6-digit code from admin (if required)');
     await codeInput.fill('123456');
     expect(await codeInput.inputValue()).toBe('123456');
   });
@@ -92,12 +88,12 @@ test.describe('Registration - Protected Mode', () => {
 
     await page.getByPlaceholder('Choose a strong password').fill('test-password');
     await page.getByPlaceholder('Confirm your password').fill('test-password');
-    const codeInput = page.getByPlaceholder('6-digit code from admin (required)');
+    const codeInput = page.getByPlaceholder('6-digit code from admin (if required)');
 
     await expect(codeInput).toHaveAttribute('maxlength', '6');
     await expect(codeInput).toHaveAttribute('inputmode', 'numeric');
-    await expect(codeInput).toHaveAttribute('placeholder', '6-digit code from admin (required)');
-    await expect(page.getByText(/6-digit registration code from your administrator/i)).toBeVisible();
+    await expect(codeInput).toHaveAttribute('placeholder', '6-digit code from admin (if required)');
+    await expect(page.getByText(/Required only if your administrator enabled protected registration/i)).toBeVisible();
   });
 
   test('existing account setup with PGP import and TOTP - happy path', async ({ page }, testInfo) => {

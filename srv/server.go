@@ -210,8 +210,6 @@ func (s *Server) Handler() http.Handler {
 
 	// Public routes (no rate limiting)
 	mux.HandleFunc("GET /api/{fingerprint}", s.handleGetUser)
-	mux.HandleFunc("GET /api/registration/mode", s.handleGetRegistrationMode)
-	mux.HandleFunc("POST /api/registration/validate", s.rateLimitMiddleware(s.handleValidateRegistrationCode))
 
 	// Rate-limited routes (authentication endpoints)
 	mux.HandleFunc("POST /api", s.rateLimitMiddleware(s.handleCreateUser))
@@ -505,6 +503,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Registration-Code")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Expose-Headers", "X-CSRF-Token")
 				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
 		}
@@ -603,10 +602,11 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip CSRF for safe methods (GET, HEAD, OPTIONS)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-			// Issue CSRF token if not already present
-			_, err := r.Cookie(csrfTokenCookie)
-			if err != nil {
-				token := generateCSRFToken()
+			token := ""
+			if existing, err := r.Cookie(csrfTokenCookie); err == nil && existing.Value != "" {
+				token = existing.Value
+			} else {
+				token = generateCSRFToken()
 				// Path must match the frontend app path so document.cookie can read it;
 				// HttpOnly must be false because the SPA echoes the token in a header.
 				cookie := http.Cookie{
@@ -622,6 +622,11 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 				}
 				http.SetCookie(w, &cookie)
 			}
+			// An explicitly allowed cross-origin frontend (CORS_ORIGINS) cannot
+			// read this host-only cookie via document.cookie. Expose the token
+			// in a response header; corsMiddleware only exposes the header to
+			// allowed origins.
+			w.Header().Set(csrfTokenHeader, token)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -953,8 +958,6 @@ func rateLimitScope(path string) string {
 		return "login"
 	case strings.HasSuffix(path, "/login"):
 		return "login"
-	case path == "/api/registration/validate":
-		return "regvalidate"
 	default:
 		return "auth"
 	}
@@ -1372,64 +1375,6 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// GET /api/registration/mode — get registration mode
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleGetRegistrationMode(w http.ResponseWriter, r *http.Request) {
-	var mode string
-	if s.Registration == nil || !s.Registration.IsEnabled() {
-		mode = "disabled"
-	} else if s.Registration.IsProtected() {
-		mode = "protected"
-	} else {
-		mode = "open"
-	}
-	jsonOK(w, map[string]string{"mode": mode})
-}
-
-// ---------------------------------------------------------------------------
-// POST /api/registration/validate — validate registration code
-// ---------------------------------------------------------------------------
-
-func (s *Server) handleValidateRegistrationCode(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		jsonError(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-
-	// If registration is not protected, code validation is not needed
-	if s.Registration == nil || !s.Registration.IsProtected() {
-		jsonOK(w, map[string]bool{"valid": true})
-		return
-	}
-
-	// Validate the code
-	if body.Code == "" {
-		slog.Warn("registration validation rejected: code missing")
-		jsonError(w, "registration code required", http.StatusUnauthorized)
-		return
-	}
-
-	if s.Registration.Locked() {
-		slog.Warn("registration code locked: too many failed guesses")
-		http.Error(w, "too many failed registration codes, please try again later", http.StatusTooManyRequests)
-		return
-	}
-	if !s.Registration.ValidateCode(body.Code) {
-		slog.Warn("registration validation rejected: invalid code")
-		jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
-		return
-	}
-
-	// Code is valid
-	slog.Debug("registration code validated successfully")
-	jsonOK(w, map[string]bool{"valid": true})
-}
-
-// ---------------------------------------------------------------------------
 // POST /api/{fingerprint}/login — login
 // ---------------------------------------------------------------------------
 
@@ -1620,9 +1565,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// same page after logout and needs a token for the next login. The CSRF
 	// cookie is a double-submit token, not an authentication credential and
 	// is deliberately host-only (no COOKIE_DOMAIN).
+	rotatedCSRF := generateCSRFToken()
 	cookie := http.Cookie{
 		Name:     csrfTokenCookie,
-		Value:    generateCSRFToken(),
+		Value:    rotatedCSRF,
 		Path:     "/",
 		HttpOnly: false,
 		Secure:   true,
@@ -1630,6 +1576,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
+	w.Header().Set(csrfTokenHeader, rotatedCSRF)
 
 	jsonOK(w, map[string]string{"status": "logged out"})
 }

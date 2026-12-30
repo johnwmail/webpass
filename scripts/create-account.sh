@@ -162,18 +162,8 @@ if [[ -n "$PRIVATE_KEY_FILE" && ! -r "$PRIVATE_KEY_FILE" ]]; then
 fi
 
 printf 'Checking %s ...\n' "$BASE_URL"
-mode_json=$(curl -fsS --max-time 15 "$BASE_URL/api/registration/mode" 2>/dev/null) ||
+curl -fsS --max-time 15 "$BASE_URL/api/health" >/dev/null 2>&1 ||
 	die "cannot reach $BASE_URL (is the server running and the URL correct?)"
-mode=$(printf '%s' "$mode_json" | jq -r '.mode // empty')
-case "$mode" in
-	open) ;;
-	protected)
-		[[ -n "$REGISTRATION_CODE" ]] ||
-			die "registration is protected; pass --code CODE or WEBPASS_REGISTRATION_CODE"
-		;;
-	disabled) die "registration is disabled on this server" ;;
-	*) die "unexpected registration mode: ${mode:-<empty>}" ;;
-esac
 
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/webpass-account.XXXXXX")
 cookie_jar="$workdir/cookies.txt"
@@ -305,6 +295,8 @@ body="${response%$'\n'*}"
 case "$http_code" in
 	201) ;;
 	409) die "an account with fingerprint $fingerprint already exists on the server" ;;
+	401) die "registration requires a valid registration code (pass --code CODE or WEBPASS_REGISTRATION_CODE)" ;;
+	403) die "registration is disabled on this server" ;;
 	*) die "registration failed (HTTP $http_code): $body" ;;
 esac
 

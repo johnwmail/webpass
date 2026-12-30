@@ -575,13 +575,6 @@ All endpoints require JWT authentication except where noted.
 | DELETE | `/api/{fingerprint}/key-transfer`           | JWT  | Revoke the active transfer                       |
 | GET    | `/api/{fingerprint}/key-transfer/status`    | JWT  | Status, requesting IP/User-Agent and proof       |
 
-### Registration (TOTP-based)
-
-| Method | Path                              | Auth  | Description                                      |
-| ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/registration/mode`          | No    | Get registration mode (open/protected/disabled)  |
-| POST   | `/api/registration/validate`      | No    | Validate registration TOTP code                  |
-
 ### TOTP Setup
 
 | Method | Path                              | Auth  | Description                                      |

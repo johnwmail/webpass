@@ -1,6 +1,7 @@
 package srv
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -43,6 +44,28 @@ func currentRegistrationCode(t *testing.T) string {
 	return code
 }
 
+func registerWithCode(t *testing.T, ts *httptest.Server, fp, code, csrf string) *http.Response {
+	t.Helper()
+	body := fmt.Sprintf(`{"password":"password1234","public_key":"pk","fingerprint":%q}`, fp)
+	req, err := http.NewRequest("POST", ts.URL+"/api", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if code != "" {
+		req.Header.Set("X-Registration-Code", code)
+	}
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/"})
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("register request: %v", err)
+	}
+	return resp
+}
+
 func TestRegistrationMaxFailuresFromEnv(t *testing.T) {
 	t.Setenv("REGISTRATION_MAX_FAILURES", "")
 	if got := registrationMaxFailures(); got != 30 {
@@ -64,51 +87,41 @@ func TestRegistrationMaxFailuresFromEnv(t *testing.T) {
 // code: the failed-guess budget is global, not per client.
 func TestRegistrationCodeGlobalLockout(t *testing.T) {
 	_, ts := protectedRegistrationServer(t, "3")
+	csrf := getCSRFToken(t, ts)
 
-	validate := func(code string) *http.Response {
-		return doReq(t, ts, "POST", "/api/registration/validate", `{"code":"`+code+`"}`, "")
-	}
 	for i := 0; i < 3; i++ {
-		expectStatus(t, validate("000000"), http.StatusUnauthorized)
+		resp := registerWithCode(t, ts, fmt.Sprintf("lock%d", i), "000000", csrf)
+		expectStatus(t, resp, http.StatusUnauthorized)
+		_ = resp.Body.Close()
 	}
 
 	// Budget exhausted: even the correct code is refused until it decays.
-	expectStatus(t, validate(currentRegistrationCode(t)), http.StatusTooManyRequests)
-
-	// Registration is locked as well.
-	csrf := getCSRFToken(t, ts)
-	req, err := http.NewRequest("POST", ts.URL+"/api",
-		strings.NewReader(`{"password":"password1234","public_key":"pk","fingerprint":"lock1"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Registration-Code", currentRegistrationCode(t))
-	req.Header.Set("X-CSRF-Token", csrf)
-	req.AddCookie(&http.Cookie{Name: "webpass_csrf", Value: csrf, Path: "/"})
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := registerWithCode(t, ts, "lockok", currentRegistrationCode(t), csrf)
 	expectStatus(t, resp, http.StatusTooManyRequests)
+	_ = resp.Body.Close()
 }
 
 func TestRegistrationValidCodeDoesNotConsumeBudget(t *testing.T) {
 	_, ts := protectedRegistrationServer(t, "2")
+	csrf := getCSRFToken(t, ts)
 	good := currentRegistrationCode(t)
 	for i := 0; i < 5; i++ {
-		resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":"`+good+`"}`, "")
-		expectStatus(t, resp, http.StatusOK)
+		resp := registerWithCode(t, ts, fmt.Sprintf("valid%d", i), good, csrf)
+		expectStatus(t, resp, http.StatusCreated)
+		_ = resp.Body.Close()
 	}
 }
 
 // Requests without a code are not guesses and must not burn the budget.
 func TestRegistrationMissingCodeDoesNotConsumeBudget(t *testing.T) {
 	_, ts := protectedRegistrationServer(t, "2")
+	csrf := getCSRFToken(t, ts)
 	for i := 0; i < 5; i++ {
-		resp := doReq(t, ts, "POST", "/api/registration/validate", `{"code":""}`, "")
+		resp := registerWithCode(t, ts, fmt.Sprintf("missing%d", i), "", csrf)
 		expectStatus(t, resp, http.StatusUnauthorized)
+		_ = resp.Body.Close()
 	}
-	expectStatus(t, doReq(t, ts, "POST", "/api/registration/validate",
-		`{"code":"`+currentRegistrationCode(t)+`"}`, ""), http.StatusOK)
+	resp := registerWithCode(t, ts, "missingok", currentRegistrationCode(t), csrf)
+	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
 }
