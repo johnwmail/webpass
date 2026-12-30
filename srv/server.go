@@ -514,7 +514,7 @@ func parseFrontendOrigin(raw string) (string, error) {
 	if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
 		loopback = true
 	}
-	if scheme != "https" && !(scheme == "http" && loopback) {
+	if scheme != "https" && (scheme != "http" || !loopback) {
 		return "", fmt.Errorf("invalid FRONTEND_ORIGIN: HTTPS is required (HTTP is only allowed for localhost)")
 	}
 	return scheme + "://" + strings.ToLower(u.Host), nil
