@@ -99,6 +99,7 @@ npm run typecheck
 | `PORT`            | HTTP listen port on all interfaces (default: `8080`; Playwright E2E tests use `18080`) |
 | `LISTEN_ADDR`     | Full `host:port` to bind (e.g. `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
 | `TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; `X-Forwarded-For`/`X-Real-IP`/`X-Forwarded-Proto` are only honored from these |
+| `FRONTEND_ORIGIN` | Optional exact frontend origin for a split frontend/API deployment; enables CORS for that origin, `SameSite=None` cookies and CSRF header bootstrap |
 | `MAX_REQUEST_BODY_BYTES` | Max request body size in bytes (default: 8 MiB, range: 1–64 MiB) |
 | `GIT_ALLOW_LOCAL_REPOS` | Allow `file://` git remotes (default: false; tests/dev only) |
 | `GIT_ALLOW_PRIVATE_NETWORKS` | Allow git remotes on private/LAN addresses (default: false) |
@@ -368,10 +369,13 @@ client-side re-wrap:
  `mfa_reauth_token` from `POST /webauthn/reauth/{begin,finish}`. TOTP codes
  used for these checks and for `/totp/disable` are atomically consumed
  (`ClaimTOTPStep` / `MarkRecoveryCodeUsed`) so they cannot be replayed.
-- Cookies are forced secure: both `webpass_auth` (HttpOnly, Path=/api) and
- `webpass_csrf` (Path=/) are always `Secure`, `SameSite=Strict` and host-only.
- There is no cookie-domain/SameSite/CORS setting; serve the frontend and API
- from the same origin (a reverse proxy is fine).
+- Cookies are always `Secure` and host-only; `webpass_auth` is `HttpOnly`
+ (Path=/api) and `webpass_csrf` has Path=/. `SameSite=Strict` by default.
+ Optional `FRONTEND_ORIGIN` (one exact origin, HTTPS except localhost) for a
+ split frontend/API deployment: only that origin gets CORS, cookies switch to
+ `SameSite=None`, and safe responses expose `X-CSRF-Token` so the SPA can
+ bootstrap CSRF via `GET /api/health` with credentials. Leave unset for the
+ recommended same-origin/reverse-proxy deployment.
 - CSRF validation only accepts the `X-CSRF-Token` header; there is no
  form-field fallback.
 - Registration mode is not exposed by any public endpoint. Setup always shows

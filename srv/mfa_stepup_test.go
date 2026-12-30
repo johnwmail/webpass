@@ -293,3 +293,88 @@ func TestRegistrationModeAndValidateAreNotPublic(t *testing.T) {
 	expectStatus(t, resp, http.StatusNotFound)
 	_ = resp.Body.Close()
 }
+
+func TestFrontendOriginSplitSupport(t *testing.T) {
+	t.Setenv("FRONTEND_ORIGIN", "https://app.example.com")
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	get := func(origin string) *http.Response {
+		req, err := http.NewRequest("GET", ts.URL+"/api/health", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		return resp
+	}
+
+	resp := get("https://app.example.com")
+	expectStatus(t, resp, http.StatusOK)
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("allowed origin header = %q", got)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("credentials header = %q", got)
+	}
+	if got := resp.Header.Get("Access-Control-Expose-Headers"); got != csrfTokenHeader {
+		t.Fatalf("expose headers = %q", got)
+	}
+	headerToken := resp.Header.Get(csrfTokenHeader)
+	var csrfCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == csrfTokenCookie {
+			csrfCookie = c
+		}
+	}
+	_ = resp.Body.Close()
+	if headerToken == "" || csrfCookie == nil || headerToken != csrfCookie.Value {
+		t.Fatalf("CSRF header/cookie mismatch: header=%q cookie=%+v", headerToken, csrfCookie)
+	}
+	if csrfCookie.SameSite != http.SameSiteNoneMode || !csrfCookie.Secure || csrfCookie.Domain != "" {
+		t.Fatalf("CSRF cookie flags = %+v", csrfCookie)
+	}
+
+	resp = get("https://evil.example")
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("unlisted origin allowed: %q", got)
+	}
+
+	// Login cookies also use SameSite=None for the split deployment.
+	csrf := getCSRFToken(t, ts)
+	resp = doReqWithCSRF(t, ts, "POST", "/api", `{"password":"password1234","public_key":"pk","fingerprint":"split1"}`, "", csrf)
+	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
+	resp = doReqWithCSRF(t, ts, "POST", "/api/split1/login", `{"password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusOK)
+	var authCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "webpass_auth" {
+			authCookie = c
+		}
+	}
+	_ = resp.Body.Close()
+	if authCookie == nil || authCookie.SameSite != http.SameSiteNoneMode || !authCookie.Secure || !authCookie.HttpOnly || authCookie.Domain != "" {
+		t.Fatalf("auth cookie flags = %+v", authCookie)
+	}
+}
+
+func TestParseFrontendOriginValidation(t *testing.T) {
+	for _, raw := range []string{"", "https://app.example.com", "https://app.example.com/", "http://localhost:3000", "https://localhost"} {
+		if _, err := parseFrontendOrigin(raw); err != nil {
+			t.Fatalf("parseFrontendOrigin(%q) error: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"http://app.example.com", "https://app.example.com/path", "https://user@app.example.com", "ftp://app.example.com", "not-a-url"} {
+		if _, err := parseFrontendOrigin(raw); err == nil {
+			t.Fatalf("parseFrontendOrigin(%q) should fail", raw)
+		}
+	}
+}
