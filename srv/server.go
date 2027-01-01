@@ -229,6 +229,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/session", s.handleSession)
 	mux.HandleFunc("GET /api/{fingerprint}/key", s.requireAuth(s.handleGetKey))
 	mux.HandleFunc("PUT /api/{fingerprint}/key", s.requireAuth(s.handlePutKey))
+	mux.HandleFunc("PUT /api/{fingerprint}/dek", s.requireAuth(s.handlePutDek))
 	mux.HandleFunc("PUT /api/{fingerprint}/settings", s.requireAuth(s.handlePutSettings))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.reauthRateLimit(s.handleTOTPSetup)))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.reauthRateLimit(s.handleTOTPConfirm)))
@@ -1286,6 +1287,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Fingerprint         string `json:"fingerprint"`
 		Email               string `json:"email"`
 		EncryptedPrivateKey string `json:"encrypted_private_key"`
+		WrappedDek          string `json:"wrapped_dek"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1318,6 +1320,15 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if body.WrappedDek != "" {
+			if err := validateWrappedDek(body.WrappedDek); err != nil {
+				jsonError(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+	} else if body.WrappedDek != "" {
+		jsonError(w, "wrapped_dek requires email and encrypted_private_key", http.StatusBadRequest)
+		return
 	}
 
 	// If registration is protected (TOTP secret set), validate registration code
@@ -1384,6 +1395,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		SessionVersion:      sessionVersion,
 		Email:               normEmail,
 		EncryptedPrivateKey: body.EncryptedPrivateKey,
+		WrappedDek:          body.WrappedDek,
 	}); err != nil {
 		if strings.Contains(err.Error(), "idx_users_email_lower") {
 			jsonError(w, "email already exists", http.StatusConflict)
@@ -2179,6 +2191,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		WrappedDek      string `json:"wrapped_dek"`
 		CurrentCode     string `json:"current_code"`
 		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
@@ -2197,6 +2210,13 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		logFailure("password_policy: " + err.Error())
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if body.WrappedDek != "" {
+		if err := validateWrappedDek(body.WrappedDek); err != nil {
+			logFailure("invalid_wrapped_dek")
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Get user to verify current password
@@ -2227,12 +2247,39 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password
-	if err := s.Q.UpdatePassword(r.Context(), dbgen.UpdatePasswordParams{
+	// Update password (and the rewritten DEK wrapper, when provided) atomically.
+	tx, err := s.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		slog.Error("password change: begin tx failed", "fingerprint", fp, "error", err)
+		logFailure("update_error")
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	qtx := s.Q.WithTx(tx)
+	if err := qtx.UpdatePassword(r.Context(), dbgen.UpdatePasswordParams{
 		PasswordHash: string(newHash),
 		Fingerprint:  fp,
 	}); err != nil {
+		_ = tx.Rollback()
 		slog.Error("password change: update failed", "fingerprint", fp, "error", err)
+		logFailure("update_error")
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if body.WrappedDek != "" {
+		if err := qtx.UpdateUserWrappedDek(r.Context(), dbgen.UpdateUserWrappedDekParams{
+			WrappedDek:  body.WrappedDek,
+			Fingerprint: fp,
+		}); err != nil {
+			_ = tx.Rollback()
+			slog.Error("password change: update wrapped dek failed", "fingerprint", fp, "error", err)
+			logFailure("update_error")
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Error("password change: commit failed", "fingerprint", fp, "error", err)
 		logFailure("update_error")
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return

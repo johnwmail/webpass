@@ -160,13 +160,6 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
       try {
         await client.redeemKeyTransfer(token);
         const info = await inspectPrivateKey(armoredKey);
-        // Keep the server-side wrapped key in sync with the transferred key,
-        // then load the account into memory only.
-        try {
-          await client.updateKey(armoredKey);
-        } catch {
-          // The server may already hold this key; session restore below is authoritative.
-        }
         let account;
         try {
           const data = await client.getSession();
@@ -181,9 +174,20 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
         }
         session.activate({
           apiUrl,
-          account: { ...account, privateKey: armoredKey, publicKey: info.publicKey },
+          account: { ...account, publicKey: info.publicKey },
           expiresAt: loginResult?.expires_at ?? null,
         });
+        // Unlock (or migrate) the vault with the login password, then store the
+        // transferred private key sealed with the account DEK.
+        try {
+          await session.ensureVault(password);
+          await session.updatePrivateKey(armoredKey);
+        } catch {
+          // The server may already hold the same key; keep the in-memory key usable.
+          if (session.account) {
+            session.setAccount({ ...session.account, privateKey: armoredKey });
+          }
+        }
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
         onComplete();
       } catch (e: any) {

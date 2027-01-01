@@ -3,6 +3,7 @@ package srv
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +21,9 @@ import (
 
 const (
 	maxEmailLength            = 254
-	maxAccountLabelLength     = 100
-	maxEncryptedPrivateKeyLen = 256 << 10 // 256 KiB armored key
+	maxAccountLabelLength     = 1024
+	maxEncryptedPrivateKeyLen = 256 << 10 // 256 KiB armored/sealed key
+	maxWrappedDekLen          = 16 << 10  // 16 KiB wrapped DEK blob
 
 	// Bounds for the server-side account settings mirror. These are UI flags;
 	// the signed account policy is still verified by the client.
@@ -61,8 +63,49 @@ func validateWrappedPrivateKey(raw string) error {
 	if !utf8.ValidString(raw) {
 		return fmt.Errorf("encrypted_private_key must be valid UTF-8")
 	}
-	if !armoredPrivateKey.MatchString(raw) {
-		return fmt.Errorf("encrypted_private_key must be an armored PGP private key")
+	if armoredPrivateKey.MatchString(raw) {
+		return nil
+	}
+	// LUKS-like mode: the PGP-passphrase-protected armored key is sealed with
+	// the account DEK and encoded as "WPD1:<base64>".
+	if strings.HasPrefix(raw, "WPD1:") {
+		blob, err := base64.StdEncoding.DecodeString(strings.TrimSpace(strings.TrimPrefix(raw, "WPD1:")))
+		if err != nil || len(blob) < 4+12+16 || string(blob[:4]) != "WPD1" {
+			return fmt.Errorf("encrypted_private_key is not a valid sealed key")
+		}
+		return nil
+	}
+	return fmt.Errorf("encrypted_private_key must be an armored or sealed PGP private key")
+}
+
+// validateWrappedDek validates the client-wrapped account DEK blob. The server
+// cannot decrypt it; it only checks shape/size and the KDF parameters.
+func validateWrappedDek(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("wrapped_dek is required")
+	}
+	if len(raw) > maxWrappedDekLen || !utf8.ValidString(raw) {
+		return fmt.Errorf("invalid wrapped_dek")
+	}
+	var blob struct {
+		Version    int    `json:"v"`
+		KDF        string `json:"kdf"`
+		Iterations int    `json:"iterations"`
+		Salt       string `json:"salt"`
+		IV         string `json:"iv"`
+		Ciphertext string `json:"ciphertext"`
+	}
+	if err := json.Unmarshal([]byte(raw), &blob); err != nil {
+		return fmt.Errorf("invalid wrapped_dek")
+	}
+	if blob.Version != 1 || blob.KDF != "pbkdf2-sha256" || blob.Iterations < 100000 || blob.Iterations > 10_000_000 {
+		return fmt.Errorf("unsupported wrapped_dek parameters")
+	}
+	salt, err1 := base64.StdEncoding.DecodeString(blob.Salt)
+	iv, err2 := base64.StdEncoding.DecodeString(blob.IV)
+	ct, err3 := base64.StdEncoding.DecodeString(blob.Ciphertext)
+	if err1 != nil || err2 != nil || err3 != nil || len(salt) < 16 || len(iv) != 12 || len(ct) < 32 {
+		return fmt.Errorf("invalid wrapped_dek payload")
 	}
 	return nil
 }
@@ -97,6 +140,7 @@ func accountResponse(user dbgen.User) map[string]any {
 		"email":                 user.Email,
 		"public_key":            user.PublicKey,
 		"encrypted_private_key": user.EncryptedPrivateKey,
+		"wrapped_dek":           user.WrappedDek,
 		"label":                 user.Label,
 		"sign_entries":          user.SignEntries != 0,
 		"strict_signing":        user.StrictSigning != 0,
@@ -194,6 +238,39 @@ func (s *Server) handlePutKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, fp, "key_updated", "")
+	jsonOK(w, map[string]string{"status": "updated"})
+}
+
+// PUT /api/{fingerprint}/dek — replace the login-password-wrapped DEK
+// (used when the login password changes).
+func (s *Server) handlePutDek(w http.ResponseWriter, r *http.Request) {
+	fp := r.PathValue("fingerprint")
+	r.Body = http.MaxBytesReader(w, r.Body, maxWrappedDekLen+1024)
+	var body struct {
+		WrappedDek string `json:"wrapped_dek"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			jsonError(w, "wrapped_dek is too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		jsonError(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := validateWrappedDek(body.WrappedDek); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.Q.UpdateUserWrappedDek(r.Context(), dbgen.UpdateUserWrappedDekParams{
+		WrappedDek:  body.WrappedDek,
+		Fingerprint: fp,
+	}); err != nil {
+		slog.Error("update wrapped dek", "fingerprint", fp, "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	s.audit(r, fp, "dek_updated", "")
 	jsonOK(w, map[string]string{"status": "updated"})
 }
 

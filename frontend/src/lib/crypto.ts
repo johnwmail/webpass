@@ -492,7 +492,7 @@ export async function encryptForRecipient(
 // ---------------------------------------------------------------------------
 
 /** Derive AES key from password using PBKDF2 */
-export async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+export async function deriveKey(password: string, salt: Uint8Array, iterations = 600000): Promise<CryptoKey> {
   const enc = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
@@ -506,7 +506,7 @@ export async function deriveKey(password: string, salt: Uint8Array): Promise<Cry
     {
       name: 'PBKDF2',
       salt: salt.buffer as ArrayBuffer,
-      iterations: 600000,
+      iterations,
       hash: 'SHA-256',
     },
     keyMaterial,

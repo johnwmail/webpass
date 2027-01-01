@@ -1,6 +1,6 @@
 -- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key)
-VALUES (?, ?, ?, ?, ?, ?, ?);
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetUser :one
 SELECT * FROM users WHERE fingerprint = ?;
@@ -51,6 +51,11 @@ WHERE fingerprint = ?;
 -- name: UpdatePassword :exec
 UPDATE users
 SET password_hash = ?
+WHERE fingerprint = ?;
+
+-- name: UpdateUserWrappedDek :exec
+UPDATE users
+SET wrapped_dek = ?
 WHERE fingerprint = ?;
 
 -- name: UpdateUserPrivateKey :exec

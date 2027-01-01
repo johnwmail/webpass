@@ -15,7 +15,7 @@ WebPass is a zero-knowledge password manager with:
 ├── cmd/srv/main.go      # Binary entrypoint
 ├── srv/
 │   ├── server.go        # HTTP handlers + auth/CSRF middleware
-│   ├── account.go       # Email login ID, /api/session, wrapped key + settings
+│   ├── account.go       # Email login ID, /api/session, wrapped key/DEK + settings
 │   ├── git.go           # Git sync service (push, pull, reset)
 │   ├── keytransfer.go   # Temporary client-encrypted key transfer
 │   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
@@ -30,6 +30,8 @@ WebPass is a zero-knowledge password manager with:
 │   ├── public/.well-known/security.txt # RFC 9116 contact; renew `Expires` yearly
 │   ├── src/assets/fonts/ # Self-hosted Inter + JetBrains Mono (latin, OFL licenses); no font CDN
 │   ├── src/            # Preact components + logic
+│   │   ├── lib/vault.ts              # LUKS-like DEK wrapping/sealing (PBKDF2 600k + AES-GCM)
+│   │   ├── lib/entryCrypto.ts        # DEK seal/open for entries, git creds, labels, policy
 │   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
 │   │   ├── lib/policy.ts             # Signed account policy: sign/verify, sync after login, publish
 │   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
@@ -324,6 +326,8 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
 
 `generateKeyPair()` and `changePrivateKeyPassphrase()` always protect the key with
 Argon2id (RFC 9580, AEAD); there is no iterated-S2K option for new protection.
+In the DEK architecture the armored key is additionally sealed with the account
+DEK (`WPD1`), while the DEK itself is wrapped with the login password.
 Reading is still backward compatible: legacy iterated-S2K keys unlock normally,
 `getKeyProtection()` reports `argon2 | iterated | unprotected`, and
 `upgradeKeyProtection(key, passphrase)` re-wraps a legacy key in place (same
@@ -342,7 +346,8 @@ client-side re-wrap:
 
 - Decrypt the private key with the current passphrase, re-encrypt with
   `openpgp.encryptKey(newPassphrase)`, verify the fingerprint and decrypt the
-  new blob once before saving it to the server (`PUT /api/{fp}/key`).
+  new blob once before sealing it with the DEK and saving it to the server
+  (`PUT /api/{fp}/key`). The DEK / wrapped DEK are unchanged.
 - The key material, fingerprint, public key and entries are unchanged; no
   entry re-encryption and the PGP passphrase never leaves the browser.
 - The login password is separate and unaffected.
@@ -355,7 +360,14 @@ client-side re-wrap:
 
 - `users.email` is unique (case-insensitive partial index) and is the human login ID; `users.fingerprint` remains the PGP key identity used by all `/api/{fingerprint}/...` routes and Git sync.
 - New PGP keys embed the login email in their user ID (`generateKeyPair(passphrase, email)`); Setup validates imported keys have the matching email. Login accepts the email or, for legacy accounts, a fingerprint fallback.
-- `users.encrypted_private_key` stores the armored PGP private key already protected by the independent PGP passphrase (Argon2id). The server never sees the PGP passphrase or decrypted key.
+- **LUKS-like master key**: every new client account generates a random 32-byte account DEK. `users.wrapped_dek` stores `PBKDF2-SHA256(600k, login password) -> AES-256-GCM` encryption of the DEK. `users.encrypted_private_key` stores the PGP-passphrase-protected (Argon2id) armored private key sealed with the DEK (`WPD1:<base64>`).
+- **DEK-sealed blobs** (`WPD1` magic + IV + AES-256-GCM ciphertext): entry blobs (outer DEK layer around the PGP message), the PGP private key, git PAT/SSH credential blobs, account label and signed account policy. Legacy unsealed values pass through unchanged.
+- **Unlock path**: login password unwraps the DEK (`GET /api/session` gives `wrapped_dek`); the DEK unseals the PGP private key; the PGP passphrase decrypts the private key (Argon2id); the private key decrypts the inner PGP entry message. So reading an entry needs both login password and PGP passphrase; writing a new entry needs the DEK + public key (no PGP passphrase unless signing).
+- After a page reload the cookie restores the account metadata, but the DEK is not in memory; `VaultUnlock.tsx` asks for the login password once to unwrap the DEK. Fresh login/Setup/Transfer unlock it immediately with the password entered there.
+- Password change re-wraps the DEK with the new login password client-side and sends it with `POST /api/{fp}/password` (`wrapped_dek`), updated atomically. `PUT /api/{fp}/dek` can replace the wrapper separately. PGP passphrase change re-seals only the private key blob (DEK/public key unchanged).
+- Legacy accounts without `wrapped_dek` are migrated on web login (`session.ensureVault`): a fresh DEK is wrapped with the login password and the existing armored key is sealed; old PGP entries stay readable via the legacy fallback.
+- Server metadata that must remain server-readable (email, password hash, public key, fingerprint, TOTP secret under `DATA_ENCRYPTION_KEY`, audit IP/UA, entry path/folder names, git repo URL/branch) is not DEK-sealed. Path metadata is intentionally still clear for API routing/listing/Git sync.
+- Client-side import/export unwraps/seals the DEK layer (`lib/export.ts`, `lib/import.ts`), so exported `.tar.gz` remains pass-compatible. Git sync remote entries carry the DEK envelope (WebPass-to-WebPass compatible, not raw gpg/pass readable).
 - `users.label`, `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
 - `client` 401 handling: `ApiClient.guardedFetch` only dispatches `session-expired` when the server's 401 error is a session-ending one (`unauthorized`/session expired/revoked); re-auth failures such as `invalid current password` return to the caller without logging out.
 - `policy.ts` treats the last verified signed policy as authoritative: if the server-side settings mirror is tampered with (e.g. strict mode disabled while the signed policy still says strict), `evaluatePolicy` re-applies the strict/signing flags.

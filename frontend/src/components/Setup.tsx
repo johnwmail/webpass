@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import { generateKeyPair, getFingerprint, getKeyEmail, decryptPrivateKey } from '../lib/crypto';
 import { ApiClient } from '../lib/api';
 import { session, accountFromSessionData } from '../lib/session';
+import { generateDek, wrapDekWithPassword, sealString } from '../lib/vault';
 import QRCode from 'qrcode';
 import { Footer } from './Footer';
 import { Shield, Key, Lock, Check, AlertTriangle, ArrowRight, ArrowLeft } from 'lucide-preact';
@@ -178,15 +179,20 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       let loginResult: { fingerprint?: string; requires_2fa?: boolean; expires_at?: number } | null = null;
       let existingUser = false;
 
-      // Step 1: Try to create user on backend FIRST. The wrapped private key is
-      // stored on the server so this browser keeps nothing persistently.
+      // Step 1: Try to create user on backend FIRST. The LUKS-like master key
+      // (DEK) is wrapped with the login password; the PGP-passphrase-protected
+      // private key is sealed with that DEK. Nothing is kept in this browser.
+      const dek = generateDek();
+      const wrappedDek = await wrapDekWithPassword(dek, loginPassword);
+      const sealedPrivateKey = await sealString(privateKey, dek);
       try {
         await api.setup({
           password: loginPassword,
           publicKey,
           fingerprint,
           email: normalizedEmail,
-          encryptedPrivateKey: privateKey,
+          encryptedPrivateKey: sealedPrivateKey,
+          wrappedDek,
           registrationCode: registrationCode || undefined,
         });
         loginResult = await api.loginByIdentifier(normalizedEmail, loginPassword);
@@ -243,24 +249,33 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
           setLoading(false);
           return;
         }
-        // Update the wrapped key on the server, then activate the in-memory session.
-        await api.updateKey(privateKey);
-        if (accountName.trim()) {
-          await api.updateSettings({ label: accountName.trim() });
-        }
         const data = await api.getSession();
         session.activate({
           apiUrl: url,
           account: accountFromSessionData(data),
           expiresAt: loginResult?.expires_at ?? data.expires_at ?? null,
         });
+        // Unlock (or migrate) the account DEK with the login password, then
+        // store the imported key sealed with the DEK.
+        await session.ensureVault(loginPassword);
+        await session.updatePrivateKey(privateKey);
+        if (accountName.trim()) {
+          const currentDek = session.getDek();
+          const labelToSend = currentDek
+            ? await sealString(accountName.trim(), currentDek)
+            : accountName.trim();
+          await api.updateSettings({ label: labelToSend });
+          if (session.account) {
+            session.setAccount({ ...session.account, label: accountName.trim() });
+          }
+        }
         onAuthenticated();
         setLoading(false);
         return;
       }
 
       if (accountName.trim()) {
-        await api.updateSettings({ label: accountName.trim() });
+        await api.updateSettings({ label: await sealString(accountName.trim(), dek) });
       }
       setSetupApi(api);
       setStep(4);
@@ -805,6 +820,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                           account: accountFromSessionData(data),
                           expiresAt: loginExpiresAt ?? data.expires_at ?? null,
                         });
+                        await session.ensureVault(loginPassword);
                         onAuthenticated();
                       } else {
                         onComplete();

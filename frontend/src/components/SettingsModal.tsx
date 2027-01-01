@@ -1,6 +1,9 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, saveAccount } from '../lib/storage';
+import { openEntryString } from '../lib/entryCrypto';
+import { exportAllEntries } from '../lib/export';
+import { wrapDekWithPassword, unwrapDekWithPassword } from '../lib/vault';
 import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, upgradeKeyProtection, getKeyProtection, type KeyProtection } from '../lib/crypto';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
@@ -223,7 +226,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setError('');
     try {
       if (!session.api) throw new Error('Not logged in');
-      const blob = await session.api.exportAll();
+      const blob = await exportAllEntries();
       downloadBlob(blob, 'password-store.tar.gz');
       setSuccess('Export complete');
       setTimeout(() => setSuccess(''), 3000);
@@ -262,7 +265,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         session.setCachedPrivateKey(decryptedKey);
       }
       
-      const decryptedPAT = await decryptPAT(config.encrypted_pat, decryptedKey);
+      const decryptedPAT = await decryptPAT(await openEntryString(config.encrypted_pat), decryptedKey);
       return decryptedPAT;
     } catch (e: any) {
       throw new Error('Failed to decrypt PAT: ' + (e.message || 'Unknown error'));
@@ -621,13 +624,27 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       if (!totpEnabled && passkeys.length > 0) {
         reauthToken = await verifyWithPasskey(currentPassword);
       }
+      // Re-wrap the LUKS-like master key (DEK) with the new login password.
+      const account = await getAccount(fp);
+      let newWrappedDek: string | undefined;
+      if (account?.wrappedDek) {
+        let dek = session.getDek();
+        if (!dek) {
+          dek = await unwrapDekWithPassword(account.wrappedDek, currentPassword);
+        }
+        newWrappedDek = await wrapDekWithPassword(dek, newPassword);
+      }
       // The server revokes all sessions and clears the auth cookie on success.
       await session.api.changePassword(
         currentPassword,
         newPassword,
         totpEnabled ? passwordMfaCode.trim() : undefined,
-        reauthToken
+        reauthToken,
+        newWrappedDek
       );
+      if (newWrappedDek && account) {
+        session.setAccount({ ...account, wrappedDek: newWrappedDek });
+      }
 
       setSuccess('Password changed successfully. Please login with your new password.');
 

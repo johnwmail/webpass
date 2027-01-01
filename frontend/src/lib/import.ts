@@ -11,6 +11,8 @@ import type * as openpgp from 'openpgp';
 import { extractTarGz, type TarEntry } from './tar';
 import { decryptBinary, encryptBinary, clearSensitiveData } from './crypto';
 
+export type EntrySealer = (data: Uint8Array) => Promise<Uint8Array>;
+
 /**
  * Convert Uint8Array to base64 string
  * Backend supports both base64 and armored PGP, but base64 is preferred
@@ -54,7 +56,7 @@ export type ImportProgressCallback = (progress: ImportProgress) => void;
  * Flow:
  * 1. Extract tar.gz
  * 2. Decrypt each .gpg file with imported private key
- * 3. Re-encrypt with account public key
+ * 3. Re-encrypt with account public key and seal with the account DEK
  * 4. Return array of entries for upload
  * 
  * @param archiveFile - The tar.gz file to import
@@ -69,7 +71,8 @@ export async function processImport(
   privateKey: openpgp.PrivateKey,
   accountPublicKey: string,
   onProgress?: ImportProgressCallback,
-  signingKey?: openpgp.PrivateKey
+  signingKey?: openpgp.PrivateKey,
+  sealEntries?: EntrySealer
 ): Promise<ImportEntry[]> {
   let extractedEntries: TarEntry[] = [];
   let passphraseForCleanup: string | null = null;
@@ -108,7 +111,8 @@ export async function processImport(
 
         // Re-encrypt with account public key. With signing enabled this also
         // signs, so strictly-checked devices can open the imported entries.
-        const encrypted = await encryptBinary(plaintext, accountPublicKey, signingKey);
+        const pgpEncrypted = await encryptBinary(plaintext, accountPublicKey, signingKey);
+        const encrypted = sealEntries ? await sealEntries(pgpEncrypted) : pgpEncrypted;
 
         // Convert to base64 for JSON transport (backend expects base64-encoded binary)
         const base64Content = arrayBufferToBase64(encrypted);
@@ -241,7 +245,8 @@ export async function importArchive(
   },
   fingerprint: string,
   onProgress?: ImportProgressCallback,
-  signingKey?: openpgp.PrivateKey
+  signingKey?: openpgp.PrivateKey,
+  sealEntries?: EntrySealer
 ): Promise<ImportResult> {
   // Process: extract, decrypt, re-encrypt
   const entries = await processImport(
@@ -249,7 +254,8 @@ export async function importArchive(
     privateKey,
     accountPublicKey,
     onProgress,
-    signingKey
+    signingKey,
+    sealEntries
   );
 
   // Upload to server

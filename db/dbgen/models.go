@@ -103,6 +103,7 @@ type User struct {
 	StrictSigning       int64      `json:"strict_signing"`
 	PolicyVersion       int64      `json:"policy_version"`
 	PolicyStrict        int64      `json:"policy_strict"`
+	WrappedDek          string     `json:"wrapped_dek"`
 }
 
 type Visitor struct {

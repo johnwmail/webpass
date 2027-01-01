@@ -16,10 +16,11 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **Import/Export** — Compatible with standard `.password-store` directory format (pass CLI compatible)
 - **Password generator** — Configurable random password generation
 - **Session management** — 30-minute hard session limit (JWT/cookie) plus a 5-minute inactivity limit; both configurable, and the footer shows the time left
-- **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea)
+- **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea); remote blobs carry the DEK envelope so WebPass-to-WebPass sync works, while Settings export produces raw pass-compatible `.gpg` files
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
-- **Zero client-side persistence** — No IndexedDB, localStorage or sessionStorage for account data; the wrapped key and settings are fetched into memory per session and cleared on logout/close
+- **Zero client-side persistence** — No IndexedDB, localStorage or sessionStorage for account data; the wrapped key, master key and settings are fetched into memory per session and cleared on logout/close
+- **LUKS-like master key (DEK)** — a random account DEK is wrapped with the login password; the DEK seals entries, the PGP private key, git credentials, label and account policy client-side. Reading entries needs both login password and PGP passphrase
 - **Account management** — Permanently delete account with passphrase confirmation
 - **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries, on one device or all of them
 - **Argon2id key protection** — the private key is always protected with Argon2id (RFC 9580); keys from older versions still unlock and can be upgraded in one click
@@ -135,8 +136,9 @@ up: without them the encrypted vault cannot be recovered. Run
 
 ### Import a pass(1) password store
 
-WebPass entry content is pass-compatible. If the account uses the **same key**
-as your `pass` store, import the encrypted entries directly:
+The client-side export archive is pass-compatible (the DEK outer layer is
+unwrapped on export). If the account uses the **same key** as your `pass` store,
+import the encrypted entries directly:
 
 ```bash
 ./scripts/import-passstore.sh --url https://webpass.example.com \
@@ -161,8 +163,10 @@ tar -czf passstore.tar.gz -C ~/.password-store .
 Open **Settings → PGP Key Management → Change PGP Passphrase**. The client
 decrypts the private key with the current passphrase and re-encrypts it with
 the new one; the key, fingerprint, public key and all entries stay the same.
-Only the new wrapped key blob is sent to the server (`PUT /api/{fp}/key`);
-the passphrase never leaves the browser.
+Only the new DEK-sealed key blob is sent to the server (`PUT /api/{fp}/key`);
+the passphrase and DEK never leave the browser in plaintext. Changing the login
+password re-wraps the DEK with the new password (`wrapped_dek` sent with the
+password-change request).
 
 - The **login password is separate** and is not changed.
 - **Other devices** and previously exported `.asc` backups still use the old
@@ -558,9 +562,10 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 | POST   | `/api`                            | No    | Create user (`email` + wrapped key; CSRF required) |
 | POST   | `/api/login`                      | No    | Login by PGP key email → sets session cookie or 2FA challenge (returns `fingerprint`) |
 | GET    | `/api/{fingerprint}`              | No    | Get public user info                             |
-| GET    | `/api/session`                    | Cookie | Restore account + wrapped key + settings into memory after reload |
+| GET    | `/api/session`                    | Cookie | Restore account + wrapped key + wrapped DEK + settings into memory after reload |
+| PUT    | `/api/{fingerprint}/dek`          | Cookie | Replace the login-password-wrapped DEK (password change) |
 | GET    | `/api/{fingerprint}/key`          | Cookie | Fetch wrapped private key                        |
-| PUT    | `/api/{fingerprint}/key`          | Cookie | Replace wrapped private key (passphrase change/upgrade) |
+| PUT    | `/api/{fingerprint}/key`          | Cookie | Replace wrapped/sealed private key (passphrase change/upgrade) |
 | PUT    | `/api/{fingerprint}/settings`     | Cookie | Persist label and signing flags (no client storage) |
 | POST   | `/api/{fingerprint}/login`        | No    | Legacy path login (fingerprint) → 2FA challenge or session cookie |
 | POST   | `/api/{fingerprint}/login/2fa`    | No    | Complete 2FA login                               |
@@ -632,8 +637,9 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 
 ## 🔒 Security Model
 
-- **Zero client-side persistence** — Account data, the wrapped private key and settings live in session memory only (no IndexedDB/localStorage/sessionStorage); the httpOnly auth cookie is session-only (no `Max-Age`). The wrapped key is restored from `GET /api/session` after reload
-- **Private key is PGP-passphrase-protected (Argon2id) before upload** — The server stores the armored wrapped key blob but never receives the PGP passphrase; decrypted private keys exist only in browser memory
+- **Zero client-side persistence** — Account data, the wrapped private key/DEK and settings live in session memory only (no IndexedDB/localStorage/sessionStorage); the httpOnly auth cookie is session-only (no `Max-Age`). After reload `VaultUnlock` asks for the login password once to unwrap the in-memory DEK
+- **LUKS-like master key + PGP passphrase** — A random account DEK is wrapped with the login password (`PBKDF2-SHA256 600k -> AES-256-GCM`, `wrapped_dek`). The DEK seals entries (outer AES-GCM layer around the PGP message), the PGP-passphrase-protected (Argon2id) private key, git credentials, label and signed policy. The server never receives the DEK or PGP passphrase and stores only a bcrypt hash of the login password; reading an entry requires both the login password (DEK) and PGP passphrase (private key)
+- **Server-readable metadata** — Auth fields (email, password hash, public key, fingerprint), TOTP secrets (`DATA_ENCRYPTION_KEY`), audit IP/UA and entry path/folder names remain server-readable; entry contents and sensitive blobs are DEK-sealed
 - **Server stores only encrypted blobs** — Database leak reveals no plaintext entries; wrapped private keys still require the PGP passphrase
 - **Login by unique PGP key email** — Email is the human login ID; the key fingerprint stays the API/key identity. Passwords are bcrypt-verified server-side with timing-equalised failures
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)

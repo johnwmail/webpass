@@ -1,6 +1,14 @@
 import { ApiClient } from './api';
 import type { Account, AccountSessionData } from '../types';
 import type { PrivateKey } from 'openpgp';
+import {
+  generateDek,
+  isSealedString,
+  openString,
+  sealString,
+  unwrapDekWithPassword,
+  wrapDekWithPassword,
+} from './vault';
 
 const DEFAULT_KEY_TIMEOUT_SECONDS = 30;
 const MIN_KEY_TIMEOUT_SECONDS = 5;
@@ -21,6 +29,7 @@ export function accountFromSessionData(data: AccountSessionData): Account {
     email: data.email || '',
     privateKey: data.encrypted_private_key || '',
     publicKey: data.public_key || '',
+    wrappedDek: data.wrapped_dek || undefined,
     label: data.label || undefined,
     signEntries: !!data.sign_entries,
     strictSigning: !!data.strict_signing,
@@ -87,6 +96,8 @@ class Session {
   expiresAt: number | null = null;
   publicKey: string | null = null;
   account: Account | null = null;
+  private _dek: Uint8Array | null = null;
+  private _vaultUnlocked = false;
   private _privateKey: PrivateKey | null = null;
   private _listeners: Set<() => void> = new Set();
   private _keyTimeoutMs: number;
@@ -180,15 +191,118 @@ class Session {
     expiresAt?: number | null;
   }) {
     const account = opts.account;
-    this.account = account;
+    this.account = { ...account };
     this.fingerprint = account.fingerprint;
     this.publicKey = account.publicKey;
+    this._dek = null;
+    this._vaultUnlocked = !account.wrappedDek;
+    this._privateKey = null;
     this.api = new ApiClient(opts.apiUrl);
     this.api.fingerprint = account.fingerprint;
     this.api.authenticated = true;
     this.api.onActivity = () => this.touchActivity();
     this.lastActivityAt = Date.now();
     this.expiresAt = opts.expiresAt ?? null;
+    this._notify();
+  }
+
+  /** True when the account has a wrapped DEK that has not been unlocked yet. */
+  needsVaultUnlock(): boolean {
+    return !!this.account && !!this.account.wrappedDek && !this._vaultUnlocked;
+  }
+
+  /** Raw account data-encryption key (in memory only; null for legacy accounts). */
+  getDek(): Uint8Array | null {
+    return this._dek;
+  }
+
+  setDek(dek: Uint8Array): void {
+    this._dek = dek;
+    this._vaultUnlocked = true;
+    this._notify();
+  }
+
+  /**
+   * Unlock the LUKS-like master key with the login password: unwrap the DEK,
+   * then unseal the PGP private key (which stays protected by the PGP
+   * passphrase). Keeps both in memory for this session only.
+   */
+  async unlockVault(loginPassword: string): Promise<void> {
+    if (!this.account) throw new Error('Not logged in');
+    if (!this.account.wrappedDek) {
+      this._vaultUnlocked = true;
+      this._notify();
+      return;
+    }
+    const dek = await unwrapDekWithPassword(this.account.wrappedDek, loginPassword);
+    let innerPrivateKey = this.account.privateKey;
+    if (isSealedString(innerPrivateKey)) {
+      innerPrivateKey = await openString(innerPrivateKey, dek);
+    }
+    let label = this.account.label;
+    if (label && isSealedString(label)) {
+      label = await openString(label, dek);
+    }
+    this._dek = dek;
+    this.account = { ...this.account, privateKey: innerPrivateKey, label };
+    this._vaultUnlocked = true;
+    this._notify();
+  }
+
+  /**
+   * Unlock the vault, or migrate a legacy account (no wrapped DEK) to the
+   * master-key scheme using the login password (available right after login).
+   */
+  async ensureVault(loginPassword: string): Promise<void> {
+    if (!this.account) return;
+    if (this.account.wrappedDek) {
+      await this.unlockVault(loginPassword);
+      return;
+    }
+    // Legacy account created before the DEK layer: wrap a fresh DEK with the
+    // login password and seal the existing armored private key with it. Old
+    // entries remain readable via the legacy PGP fallback.
+    if (
+      this.api &&
+      this.account.privateKey.startsWith('-----BEGIN PGP PRIVATE KEY BLOCK-----')
+    ) {
+      const dek = generateDek();
+      const wrappedDek = await wrapDekWithPassword(dek, loginPassword);
+      const sealedKey = await sealString(this.account.privateKey, dek);
+      await this.api.updateDek(wrappedDek);
+      await this.api.updateKey(sealedKey);
+      this._dek = dek;
+      this._vaultUnlocked = true;
+      this.account = { ...this.account, wrappedDek };
+      this._notify();
+      return;
+    }
+    this._vaultUnlocked = true;
+    this._notify();
+  }
+
+  /** Seal the PGP-passphrase-protected private key with the DEK for upload. */
+  async sealPrivateKeyForUpload(armoredPrivateKey: string): Promise<string> {
+    if (!this._dek) return armoredPrivateKey;
+    return sealString(armoredPrivateKey, this._dek);
+  }
+
+  /** Replace the in-memory inner private key and store its sealed blob server-side. */
+  async updatePrivateKey(armoredPrivateKey: string): Promise<void> {
+    const sealed = await this.sealPrivateKeyForUpload(armoredPrivateKey);
+    if (this.api && this.api.authenticated) {
+      await this.api.updateKey(sealed);
+    }
+    if (this.account) {
+      this.account = { ...this.account, privateKey: armoredPrivateKey };
+    }
+    this._notify();
+  }
+
+  /** Wipe the master key from memory (e.g. when the page is hidden). */
+  clearDek(): void {
+    this._dek = null;
+    this._vaultUnlocked = false;
     this._notify();
   }
 
@@ -267,6 +381,8 @@ class Session {
     this.lastActivityAt = null;
     this.publicKey = null;
     this.account = null;
+    this._dek = null;
+    this._vaultUnlocked = false;
     this._privateKey = null;
     this._clearKeyTimer();
     this._notify();

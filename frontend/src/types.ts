@@ -4,6 +4,7 @@ export interface Account {
   email: string;            // login ID (PGP key email)
   privateKey: string;       // PGP armored, passphrase-protected (Argon2id)
   publicKey: string;        // PGP armored public key
+  wrappedDek?: string;      // login-password-wrapped account data encryption key (JSON)
   label?: string;           // optional friendly name (stored on server)
   signEntries?: boolean;    // sign new/edited entries with the PGP key
   strictSigning?: boolean;  // block unsigned entries on open/edit (implies signEntries)
@@ -17,6 +18,7 @@ export interface AccountSessionData {
   email: string;
   public_key: string;
   encrypted_private_key: string;
+  wrapped_dek?: string;
   label: string;
   sign_entries: boolean;
   strict_signing: boolean;

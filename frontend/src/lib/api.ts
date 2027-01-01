@@ -217,6 +217,7 @@ export class ApiClient {
     fingerprint: string;
     email?: string;
     encryptedPrivateKey?: string;
+    wrappedDek?: string;
     registrationCode?: string;
   }): Promise<{ fingerprint: string }> {
     const headers = this.headers();
@@ -233,6 +234,7 @@ export class ApiClient {
         fingerprint: params.fingerprint,
         ...(params.email ? { email: params.email } : {}),
         ...(params.encryptedPrivateKey ? { encrypted_private_key: params.encryptedPrivateKey } : {}),
+        ...(params.wrappedDek ? { wrapped_dek: params.wrappedDek } : {}),
       }),
     });
     if (!res.ok) {
@@ -344,6 +346,20 @@ export class ApiClient {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `Key update failed (${res.status})` }));
       throw new Error(err.error || `Key update failed (${res.status})`);
+    }
+  }
+
+  /** PUT /api/:fp/dek — replace the login-password-wrapped data key */
+  async updateDek(wrappedDek: string): Promise<void> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/dek`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ wrapped_dek: wrappedDek }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `DEK update failed (${res.status})` }));
+      throw new Error(err.error || `DEK update failed (${res.status})`);
     }
   }
 
@@ -1318,7 +1334,8 @@ export class ApiClient {
     currentPassword: string,
     newPassword: string,
     currentCode?: string,
-    mfaReauthToken?: string
+    mfaReauthToken?: string,
+    wrappedDek?: string
   ): Promise<{ status: string }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/password`),
@@ -1331,6 +1348,7 @@ export class ApiClient {
           new_password: newPassword,
           ...(currentCode ? { current_code: currentCode } : {}),
           ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+          ...(wrappedDek ? { wrapped_dek: wrappedDek } : {}),
         }),
       }
     );

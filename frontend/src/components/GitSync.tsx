@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getPublicKey, getStoredPrivateKey, getAccount } from '../lib/storage';
+import { openEntryBlob, openEntryString, sealEntryString } from '../lib/entryCrypto';
 import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey, decryptBinaryVerified } from '../lib/crypto';
 import { splitEntryContent } from '../lib/otp';
 import type { GitMergeChoice, GitMergeConflict, GitMergeResult } from '../lib/api';
@@ -411,7 +412,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           setLoading(false);
           return;
         }
-        const sshData = await decryptSSHKey(encryptedSshKey, privateKey);
+        const sshData = await decryptSSHKey(await openEntryString(encryptedSshKey), privateKey);
         if (!sshData.key) {
           setError('Failed to decrypt SSH key. Check passphrase.');
           setLoading(false);
@@ -424,7 +425,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           setLoading(false);
           return;
         }
-        token = await decryptPAT(encryptedPat, privateKey);
+        token = await decryptPAT(await openEntryString(encryptedPat), privateKey);
         if (!token) {
           setError('Failed to decrypt PAT. Check passphrase.');
           setLoading(false);
@@ -488,7 +489,8 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
         throw new Error('Incorrect PGP passphrase.');
       }
 
-      const bytes = base64ToBytes(data.content);
+      const rawBytes = base64ToBytes(data.content);
+      const bytes = await openEntryBlob(rawBytes);
       const { text, signature } = await decryptBinaryVerified(
         bytes,
         privateKey,
@@ -578,10 +580,10 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
       let encryptedSshKeyData = '';
 
       if (authType === 'https') {
-        encryptedPatData = await encryptPAT(pat, publicKey);
+        encryptedPatData = await sealEntryString(await encryptPAT(pat, publicKey));
       } else {
-        // Encrypt SSH key (+ optional passphrase) into one blob
-        encryptedSshKeyData = await encryptSSHKey(sshKey, sshPassphrase, publicKey);
+        // Encrypt SSH key (+ optional passphrase) into one blob, sealed with the DEK
+        encryptedSshKeyData = await sealEntryString(await encryptSSHKey(sshKey, sshPassphrase, publicKey));
       }
 
       // Configure server (auto-detect auth type from URL too)
@@ -646,7 +648,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           return;
         }
         // Decrypt SSH key + passphrase
-        const sshData = await decryptSSHKey(encryptedSshKey, privateKey);
+        const sshData = await decryptSSHKey(await openEntryString(encryptedSshKey), privateKey);
         if (!sshData.key) {
           setError('Failed to decrypt SSH key. Check passphrase.');
           setLoading(false);
@@ -661,7 +663,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           setLoading(false);
           return;
         }
-        token = await decryptPAT(encryptedPat, privateKey);
+        token = await decryptPAT(await openEntryString(encryptedPat), privateKey);
         if (!token) {
           setError('Failed to decrypt PAT. Check passphrase.');
           setLoading(false);
@@ -709,7 +711,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           setLoading(false);
           return;
         }
-        const sshData = await decryptSSHKey(encryptedSshKey, privateKey);
+        const sshData = await decryptSSHKey(await openEntryString(encryptedSshKey), privateKey);
         if (!sshData.key) {
           setError('Failed to decrypt SSH key. Check passphrase.');
           setLoading(false);
@@ -722,7 +724,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
           setLoading(false);
           return;
         }
-        token = await decryptPAT(encryptedPat, privateKey);
+        token = await decryptPAT(await openEntryString(encryptedPat), privateKey);
         if (!token) {
           setError('Failed to decrypt PAT. Check passphrase.');
           setLoading(false);

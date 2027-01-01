@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
+import { openEntryBlob } from '../lib/entryCrypto';
 import {
   decryptPrivateKey,
   decryptBinaryVerified,
@@ -75,7 +76,8 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
         session.setCachedPrivateKey(privateKey);
       }
 
-      const encrypted = await session.api.getEntry(path);
+      const rawBlob = await session.api.getEntry(path);
+      const encrypted = await openEntryBlob(rawBlob);
       // A signature that is present but does not verify blocks the entry.
       // Missing signatures are reported to the UI, or block the entry when
       // strict signing is on.

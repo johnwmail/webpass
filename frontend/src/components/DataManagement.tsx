@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { session } from '../lib/session';
+import { exportAllEntries } from '../lib/export';
 
 interface Props {
   onImportClick: () => void;
@@ -24,7 +25,7 @@ export function DataManagement({ onImportClick, onSuccess, onError }: Props) {
     onError('');
     try {
       if (!session.api) throw new Error('Not logged in');
-      const blob = await session.api.exportAll();
+      const blob = await exportAllEntries();
       downloadBlob(blob, 'password-store.tar.gz');
       onSuccess('Export complete');
     } catch (e: any) {

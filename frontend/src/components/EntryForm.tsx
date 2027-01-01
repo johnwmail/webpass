@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
+import { openEntryBlob, sealEntryBlob } from '../lib/entryCrypto';
 import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, WrongKeyError, type PrivateKey } from '../lib/crypto';
 import { awaitPolicySync } from '../lib/policy';
 import { isSigningEnabled } from '../lib/signing';
@@ -61,7 +62,8 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
         session.setCachedPrivateKey(privateKey);
       }
 
-      const encrypted = await session.api.getEntry(editPath!);
+      const rawBlob = await session.api.getEntry(editPath!);
+      const encrypted = await openEntryBlob(rawBlob);
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
       // A present-but-invalid signature blocks editing. Unsigned entries can be
@@ -136,14 +138,14 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
         }
       }
 
-      const encrypted = await encryptBinary(content, account.publicKey, signingKey);
+      const sealed = await sealEntryBlob(await encryptBinary(content, account.publicKey, signingKey));
       const fullPath = folder ? `${folder.replace(/\/+$/, '')}/${name}` : name;
 
       if (editPath && editPath !== fullPath) {
         await session.api.moveEntry(editPath, fullPath);
       }
 
-      await session.api.putEntry(fullPath, encrypted);
+      await session.api.putEntry(fullPath, sealed);
       onSave();
     } catch (e: any) {
       setError(e.message || 'Save failed');

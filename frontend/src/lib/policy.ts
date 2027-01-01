@@ -1,4 +1,5 @@
 import { session } from './session';
+import { sealEntryString, openEntryString } from './entryCrypto';
 import { getAccount, saveAccount } from './storage';
 import { signCleartext, verifyCleartext, type PrivateKey } from './crypto';
 import { PolicyConflictError } from './api';
@@ -211,7 +212,9 @@ export function syncAccountPolicy(): Promise<PolicyOutcome | null> {
     try {
       account = await getAccount(fp);
       if (!account) return null;
-      const outcome = await evaluatePolicy(account, await api.getPolicy());
+      const server = await api.getPolicy();
+      const policy = server.policy ? await openEntryString(server.policy) : null;
+      const outcome = await evaluatePolicy(account, { version: server.version, policy });
       if (outcome.kind === 'applied') {
         // Merge into a fresh copy so a concurrent settings change is not lost,
         // and never move policyVersion backwards if another tab published.
@@ -265,7 +268,7 @@ export async function publishPolicy(
     const version = Math.max(account.policyVersion ?? 0, server.version) + 1;
     const signed = await signPolicy(key, account.fingerprint, version, strict);
     try {
-      await api.putPolicy(version, signed);
+      await api.putPolicy(version, await sealEntryString(signed));
       return version;
     } catch (e) {
       if (e instanceof PolicyConflictError && attempt === 0) continue;

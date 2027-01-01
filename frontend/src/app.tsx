@@ -4,6 +4,7 @@ import { Welcome } from './components/Welcome';
 import { Setup } from './components/Setup';
 import { MainApp } from './components/MainApp';
 import { TransferRestore } from './components/TransferRestore';
+import { VaultUnlock } from './components/VaultUnlock';
 import { parseTransferHash, type TransferLink } from './lib/keyTransfer';
 
 // Expose the session ONLY for E2E tests (e.g. to override the auto-lock
@@ -56,7 +57,10 @@ export function App() {
 
   // Never leave an unlocked PGP key in memory when the page goes away.
   useEffect(() => {
-    const onPageHide = () => session.clearPrivateKey();
+    const onPageHide = () => {
+      session.clearPrivateKey();
+      session.clearDek();
+    };
     window.addEventListener('pagehide', onPageHide);
     return () => window.removeEventListener('pagehide', onPageHide);
   }, []);
@@ -108,6 +112,13 @@ export function App() {
   }
 
   if (route === 'main' && session.isActive()) {
+    if (session.needsVaultUnlock()) {
+      return (
+        <div class="route-view">
+          <VaultUnlock onUnlocked={() => setTick((t) => t + 1)} onLock={goToWelcome} />
+        </div>
+      );
+    }
     return <div class="route-view"><MainApp onLock={goToWelcome} /></div>;
   }
 

@@ -1,5 +1,6 @@
 import type { Account } from '../types';
 import { session } from './session';
+import { sealEntryString, openEntryString } from './entryCrypto';
 
 /**
  * Account "storage" is memory-only. There is no IndexedDB, localStorage or
@@ -18,7 +19,7 @@ export async function saveAccount(account: Account): Promise<void> {
 
   try {
     if (!prev || prev.privateKey !== account.privateKey) {
-      await api.updateKey(account.privateKey);
+      await api.updateKey(await session.sealPrivateKeyForUpload(account.privateKey));
     }
 
     const changed =
@@ -29,17 +30,22 @@ export async function saveAccount(account: Account): Promise<void> {
       (prev.policyVersion ?? 0) !== (account.policyVersion ?? 0) ||
       !!prev.policyStrict !== !!account.policyStrict;
     if (changed) {
+      const sealedLabel = account.label ? await sealEntryString(account.label) : '';
       const data = await api.updateSettings({
-        label: account.label || '',
+        label: sealedLabel,
         sign_entries: !!account.signEntries,
         strict_signing: !!account.strictSigning,
         policy_version: account.policyVersion ?? 0,
         policy_strict: !!account.policyStrict,
       });
       // Keep the in-memory record in sync with server-normalized values.
+      let label = account.label;
+      if (data.label) {
+        label = await openEntryString(data.label);
+      }
       session.setAccount({
         ...account,
-        label: data.label || undefined,
+        label: label || undefined,
         signEntries: !!data.sign_entries,
         strictSigning: !!data.strict_signing,
         policyVersion: data.policy_version ?? 0,

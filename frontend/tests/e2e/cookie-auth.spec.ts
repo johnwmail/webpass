@@ -206,8 +206,12 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Complete Setup/i }).click();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
-    // Reload the page
+    // Reload the page: cookie restores the account, then the login password
+    // unwraps the in-memory DEK (LUKS-like vault unlock).
     await page.reload();
+    await page.getByRole('heading', { name: 'Unlock Vault' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Unlock Vault/i }).click();
 
     // Should still be logged in (session should persist)
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });

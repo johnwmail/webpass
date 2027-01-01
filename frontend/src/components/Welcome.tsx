@@ -42,7 +42,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
     return /invalid credentials/i.test(msg) ? 'Wrong password' : msg;
   };
 
-  const finishLogin = async (api: ApiClient, apiBase: string, expiresAt?: number) => {
+  const finishLogin = async (api: ApiClient, apiBase: string, loginPassword: string, expiresAt?: number) => {
     api.authenticated = true;
     const data = await api.getSession();
     if (!data.encrypted_private_key) {
@@ -53,6 +53,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
       account: accountFromSessionData(data),
       expiresAt: expiresAt ?? data.expires_at ?? null,
     });
+    await session.ensureVault(loginPassword);
     onLogin();
   };
 
@@ -64,7 +65,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
       const begin = await client.webauthnLoginBegin(password);
       const assertion = await startAuthentication({ optionsJSON: begin.options as any });
       const result = await client.webauthnLoginFinish(begin.challenge_id, assertion);
-      await finishLogin(client, client.baseUrl, result.expires_at);
+      await finishLogin(client, client.baseUrl, password, result.expires_at);
     } catch (e: any) {
       setError(loginErrorMessage(e, 'Passkey login failed'));
     }
@@ -97,7 +98,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
           }
           result = await client.login2fa(password, totpCode);
         }
-        await finishLogin(client, client.baseUrl, result.expires_at);
+        await finishLogin(client, client.baseUrl, password, result.expires_at);
       } else {
         const base = (apiUrl.trim() || defaultApiUrl()).replace(/\/+$/, '');
         const api = new ApiClient(base);
@@ -112,7 +113,7 @@ export function Welcome({ onSetup, onLogin }: Props) {
           setLoading(false);
           return;
         }
-        await finishLogin(api, base, result.expires_at);
+        await finishLogin(api, base, password, result.expires_at);
       }
     } catch (err: any) {
       setError(loginErrorMessage(err, 'Login failed'));

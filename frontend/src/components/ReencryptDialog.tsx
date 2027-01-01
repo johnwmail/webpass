@@ -1,6 +1,7 @@
 import { useState, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
+import { openEntryBlob, sealEntryBlob } from '../lib/entryCrypto';
 import {
   importPrivateKey,
   decryptBinary,
@@ -42,7 +43,7 @@ export function ReencryptDialog({ entryPath, onReencryptComplete, onCancel }: Pr
     // also signs, so the entry is not left unsigned (and blocked in strict mode).
     const reencrypted = await encryptBinary(pending.plaintext, pending.account.publicKey, signingKey);
 
-    await api.putEntry(entryPath, reencrypted);
+    await api.putEntry(entryPath, await sealEntryBlob(reencrypted));
 
     clearSensitiveData(pending.plaintext);
     pendingRef.current = null;
@@ -70,8 +71,9 @@ export function ReencryptDialog({ entryPath, onReencryptComplete, onCancel }: Pr
       // Step 2: Decrypt with imported private key
       importedPrivateKey = await importPrivateKey(privateKeyArmored, passphrase);
 
-      // Step 3: Fetch encrypted entry from server
-      const encryptedBlob = await session.api.getEntry(entryPath);
+      // Step 3: Fetch encrypted entry from server and unwrap the DEK layer
+      const rawBlob = await session.api.getEntry(entryPath);
+      const encryptedBlob = await openEntryBlob(rawBlob);
 
       // Step 4: Decrypt with imported key
       const plaintext = await decryptBinary(encryptedBlob, importedPrivateKey);

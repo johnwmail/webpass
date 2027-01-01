@@ -4,7 +4,7 @@
  * Extracts .gpg files from a tar.gz or plain tar archive
  */
 
-import { gunzip } from 'fflate';
+import { gunzip, gzipSync } from 'fflate';
 
 export interface TarEntry {
   path: string;
@@ -292,4 +292,51 @@ export async function countGpgFiles(file: File): Promise<number> {
   } catch {
     return 0;
   }
+}
+
+
+/**
+ * Build a .password-store-compatible tar.gz containing <path>.gpg files.
+ */
+export function createTarGz(entries: TarEntry[]): Uint8Array {
+  const encoder = new TextEncoder();
+  const blocks: Uint8Array[] = [];
+
+  for (const entry of entries) {
+    const name = entry.path.endsWith('.gpg') ? entry.path : `${entry.path}.gpg`;
+    const header = new Uint8Array(512);
+    const writeAscii = (offset: number, length: number, value: string) => {
+      const bytes = encoder.encode(value);
+      header.set(bytes.slice(0, length), offset);
+    };
+    writeAscii(0, 100, name);
+    writeAscii(100, 8, '0000644\0');
+    writeAscii(108, 8, '0000000\0');
+    writeAscii(116, 8, '0000000\0');
+    writeAscii(124, 12, entry.content.length.toString(8).padStart(11, '0') + '\0');
+    writeAscii(136, 12, Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0');
+    // Checksum field is 8 spaces while computing.
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30; // '0' regular file
+    writeAscii(257, 6, 'ustar\0');
+    writeAscii(263, 2, '00');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += header[i];
+    writeAscii(148, 8, sum.toString(8).padStart(6, '0') + '\0 ');
+    blocks.push(header);
+    blocks.push(entry.content);
+    const pad = (512 - (entry.content.length % 512)) % 512;
+    if (pad) blocks.push(new Uint8Array(pad));
+  }
+  // Two zero blocks terminate the archive.
+  blocks.push(new Uint8Array(1024));
+
+  const total = blocks.reduce((n, b) => n + b.length, 0);
+  const tar = new Uint8Array(total);
+  let off = 0;
+  for (const block of blocks) {
+    tar.set(block, off);
+    off += block.length;
+  }
+  return gzipSync(tar);
 }

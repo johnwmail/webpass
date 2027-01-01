@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, saveAccount } from '../lib/storage';
+import { openEntryBlob, sealEntryBlob } from '../lib/entryCrypto';
 import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, type PrivateKey } from '../lib/crypto';
 import { publishPolicy } from '../lib/policy';
 import { isSigningEnabled } from '../lib/signing';
@@ -143,13 +144,14 @@ export function SigningSettings() {
     const failed: string[] = [];
     for (const entry of entries) {
       try {
-        const blob = await api.getEntry(entry.path);
+        const rawBlob = await api.getEntry(entry.path);
+        const blob = await openEntryBlob(rawBlob);
         const { text, signature } = await decryptBinaryVerified(blob, key, account.publicKey);
         if (signature === 'valid') {
           already++;
           continue;
         }
-        await api.putEntry(entry.path, await encryptBinary(text, account.publicKey, key));
+        await api.putEntry(entry.path, await sealEntryBlob(await encryptBinary(text, account.publicKey, key)));
         signed++;
       } catch {
         // Never re-sign something that failed verification, and skip
@@ -175,7 +177,8 @@ export function SigningSettings() {
     let skipped = 0;
     for (const entry of entries) {
       try {
-        const blob = await api.getEntry(entry.path);
+        const rawBlob = await api.getEntry(entry.path);
+        const blob = await openEntryBlob(rawBlob);
         const { signature } = await decryptBinaryVerified(blob, key, account.publicKey);
         if (signature === 'unsigned') unsigned.push(entry.path);
       } catch {

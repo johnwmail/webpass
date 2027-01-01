@@ -1,6 +1,7 @@
 package srv
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -262,4 +263,79 @@ func TestEmailLoginRequiresSecondFactor(t *testing.T) {
 		t.Fatal("2FA login did not set auth cookie")
 	}
 	_ = token
+}
+
+func validWrappedDek(cipher byte) string {
+	// salt 16 bytes, iv 12 bytes, ciphertext 48 bytes (>32) base64.
+	salt := strings.Repeat("A", 22) + "=="
+	iv := strings.Repeat("A", 16)
+	ct := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string([]byte{cipher}), 48)))
+	return fmt.Sprintf(`{"v":1,"kdf":"pbkdf2-sha256","iterations":600000,"salt":%q,"iv":%q,"ciphertext":%q}`, salt, iv, ct)
+}
+
+func TestWrappedDekEndpoints(t *testing.T) {
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	csrf := getCSRFToken(t, ts)
+
+	fp := "DEKFP1"
+	dek1 := validWrappedDek('A')
+	body := fmt.Sprintf(`{"password":"password1234","public_key":"pk","fingerprint":%q,"email":"dek@example.com","encrypted_private_key":%q,"wrapped_dek":%q}`,
+		fp, testWrappedKey, dek1)
+	resp := doReqWithCSRF(t, ts, "POST", "/api", body, "", csrf)
+	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
+
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"dek@example.com","password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusOK)
+	token := loginCookie(t, resp)
+
+	resp = doReq(t, ts, "GET", "/api/session", "", token)
+	expectStatus(t, resp, http.StatusOK)
+	var sess map[string]any
+	decodeJSON(t, resp, &sess)
+	if sess["wrapped_dek"] != dek1 {
+		t.Fatalf("session wrapped_dek = %v", sess["wrapped_dek"])
+	}
+
+	// Invalid wrapped DEK is rejected.
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/"+fp+"/dek",
+		`{"wrapped_dek":"not-json"}`, token, csrf)
+	expectStatus(t, resp, http.StatusBadRequest)
+	_ = resp.Body.Close()
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/"+fp+"/dek",
+		`{"wrapped_dek":"{\"v\":1,\"kdf\":\"pbkdf2-sha256\",\"iterations\":1000,\"salt\":\"A\",\"iv\":\"A\",\"ciphertext\":\"A\"}"}`, token, csrf)
+	expectStatus(t, resp, http.StatusBadRequest)
+	_ = resp.Body.Close()
+
+	// Updating the DEK requires CSRF.
+	dek2 := validWrappedDek('B')
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/"+fp+"/dek",
+		fmt.Sprintf(`{"wrapped_dek":%q}`, dek2), token, "")
+	expectStatus(t, resp, http.StatusForbidden)
+	_ = resp.Body.Close()
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/"+fp+"/dek",
+		fmt.Sprintf(`{"wrapped_dek":%q}`, dek2), token, csrf)
+	expectStatus(t, resp, http.StatusOK)
+	_ = resp.Body.Close()
+
+	// Password change updates the wrapped DEK atomically.
+	dek3 := validWrappedDek('C')
+	resp = doReqWithCSRF(t, ts, "POST", "/api/"+fp+"/password",
+		fmt.Sprintf(`{"current_password":"password1234","new_password":"newpassword1234","wrapped_dek":%q}`, dek3), token, csrf)
+	expectStatus(t, resp, http.StatusOK)
+	_ = resp.Body.Close()
+
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"dek@example.com","password":"newpassword1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusOK)
+	token = loginCookie(t, resp)
+	resp = doReq(t, ts, "GET", "/api/session", "", token)
+	expectStatus(t, resp, http.StatusOK)
+	decodeJSON(t, resp, &sess)
+	if sess["wrapped_dek"] != dek3 {
+		t.Fatalf("wrapped_dek after password change = %v", sess["wrapped_dek"])
+	}
 }
