@@ -9,9 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -74,10 +72,11 @@ func (b *SecretBox) DecryptString(value string) (string, error) {
 
 // loadSecretBox returns the key used to encrypt secrets at rest.
 //
-// Priority:
-//  1. DATA_ENCRYPTION_KEY (64 hex chars, base64, or >=32 raw bytes)
-//  2. a persisted key file next to the SQLite database
-//  3. a key derived from JWT_SECRET (dev / in-memory databases only)
+// The key must be supplied externally via DATA_ENCRYPTION_KEY (64 hex chars,
+// base64, or >=32 raw bytes) and must NOT be stored next to the database or in
+// the same backup: if the key and DB leak together, at-rest encryption is
+// useless. In-memory databases (tests/dev only) derive an ephemeral key from
+// JWT_SECRET instead.
 func loadSecretBox(dbPath string, jwtKey []byte) (*SecretBox, error) {
 	if raw := strings.TrimSpace(os.Getenv("DATA_ENCRYPTION_KEY")); raw != "" {
 		key, err := parseEncryptionKey(raw)
@@ -87,35 +86,20 @@ func loadSecretBox(dbPath string, jwtKey []byte) (*SecretBox, error) {
 		return newSecretBox(key)
 	}
 
-	// Key file next to the database gives zero-config persistence across
-	// restarts without requiring a new environment variable.
 	if isMemoryDB(dbPath) {
 		return newSecretBox(deriveKey(jwtKey))
 	}
 
-	keyPath := filepath.Join(filepath.Dir(dbPath), "data_encryption.key")
-	if data, err := os.ReadFile(keyPath); err == nil {
-		key, err := parseEncryptionKey(strings.TrimSpace(string(data)))
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", keyPath, err)
-		}
-		return newSecretBox(key)
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read %s: %w", keyPath, err)
-	}
-
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, key); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(keyPath, []byte(hex.EncodeToString(key)), 0600); err != nil {
-		return nil, fmt.Errorf("write %s: %w", keyPath, err)
-	}
-	slog.Warn("generated data encryption key; back it up together with the database", "path", keyPath)
-	return newSecretBox(key)
+	return nil, fmt.Errorf("DATA_ENCRYPTION_KEY is required for a persistent database; " +
+		"supply it from an external secret/environment (generate with: openssl rand -hex 32). " +
+		"Do not store it next to the database or in the same backup.")
 }
 
 func parseEncryptionKey(raw string) ([]byte, error) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if strings.Contains(lower, "change-me") || strings.Contains(lower, "your-random") || strings.Contains(lower, "placeholder") {
+		return nil, fmt.Errorf("value is an example/placeholder; generate one with: openssl rand -hex 32")
+	}
 	if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == 32 {
 		return decoded, nil
 	}

@@ -237,7 +237,6 @@ func run() error {
 	sandboxPaths := srv.SandboxPaths{
 		DBPath:               dbPath,
 		RepoRoot:             gitRepoRoot,
-		DataKeyPath:          srv.DataEncryptionKeyPath(dbPath),
 		RegistrationCodeFile: registrationCodeFile,
 		StaticDir:            staticDir,
 	}

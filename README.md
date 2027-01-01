@@ -95,6 +95,7 @@ go build -o webpass-server ./cmd/srv
 ```bash
 # Set environment variables
 export JWT_SECRET=$(openssl rand -hex 32)
+export DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)
 export DB_PATH=./db.sqlite3
 
 # Run server (development)
@@ -283,6 +284,7 @@ docker run -d \
   -p 127.0.0.1:8080:8080 \
   -v webpass-data:/data \
   -e JWT_SECRET="$(openssl rand -hex 32)" \
+  -e DATA_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   --read-only \
   --security-opt no-new-privileges:true \
   webpass:latest
@@ -330,7 +332,7 @@ release workflow. Do not run it.
 ```bash
 # Configure environment
 cp .env.example .env
-# Edit .env and set JWT_SECRET
+# Edit .env and set JWT_SECRET and DATA_ENCRYPTION_KEY
 # Production: set WEBPASS_IMAGE=ghcr.io/johnwmail/webpass@sha256:<digest>
 # (otherwise the image is built from this checkout as webpass:local)
 
@@ -371,32 +373,32 @@ user setup, and filesystem paths.
 
 ### Backups
 
-Back up **all three** of these together (paths are the Docker defaults; on
-OpenBSD see [`DEPLOY-OPENBSD.md`](DEPLOY-OPENBSD.md)):
+Back up the database and Git repos (paths are the Docker defaults; on OpenBSD
+see [`DEPLOY-OPENBSD.md`](DEPLOY-OPENBSD.md)):
 
 | What | Where | Notes |
 | ---- | ----- | ----- |
 | SQLite database | `/data/db/db.sqlite3` (+ `-wal`, `-shm`) | WAL mode: copy it with `sqlite3 ... ".backup"` (below), not a plain `cp` while the server runs |
-| `data_encryption.key` | `/data/db/data_encryption.key` (or the `DATA_ENCRYPTION_KEY` env value) | Without it every stored TOTP secret is undecryptable and 2FA logins stop working |
-| Git repos | `/data/git-repos` | Encrypted blobs only; optional if the Git remote holds the data |
+| Git repos | `/data/git-repos` | Encrypted PGP blobs only; optional if the Git remote holds the data |
+| `DATA_ENCRYPTION_KEY` | External secret store / environment | **Do not** store it next to the database or in the same backup. Without it every stored TOTP secret is undecryptable and 2FA logins stop working |
 
-Store the key **separately** from the database backups (different location or
-secret store): together they would let anyone read the TOTP secrets, apart they
-protect each other.
+Keep `DATA_ENCRYPTION_KEY` **outside** the database backups (separate secret
+store): if the key and DB backup leak together, TOTP at-rest encryption is
+useless. The server refuses to start with a persistent database when
+`DATA_ENCRYPTION_KEY` is missing.
 
 ```bash
 # Consistent online backup of the database (the container has no sqlite3, so
-# use a throw-away one against the volume), then the key file and git repos:
+# use a throw-away one against the volume) and git repos:
 docker run --rm -v webpass-data:/data -v "$PWD":/backup alpine:3 sh -c '
   apk add --no-cache sqlite >/dev/null &&
   sqlite3 /data/db/db.sqlite3 ".backup /backup/db.sqlite3" &&
-  cp /data/db/data_encryption.key /backup/data_encryption.key &&
   tar -C /data -czf /backup/git-repos.tar.gz git-repos'
-chmod 600 data_encryption.key
 ```
 
-To restore, stop the container, put the three items back into the volume and
-start it again.
+To restore, stop the container, put database and git repos back into the
+volume, provide the same `DATA_ENCRYPTION_KEY` from your secret store, and start
+it again.
 
 ### Database Migrations & Upgrades
 
@@ -657,7 +659,7 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 - **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)
 - **Registration code lock-out** — a global failed-guess budget (`REGISTRATION_MAX_FAILURES`/hour) stops distributed enumeration of the 6-digit code
 - **No test hooks in production** — `window.__webpass` only exists in `VITE_E2E` builds; CI fails if it appears in the production bundle
-- **TOTP secrets encrypted at rest** — AES-256-GCM via `DATA_ENCRYPTION_KEY` (or an auto-generated key file), with atomic replay protection and a 16-byte minimum secret
+- **TOTP secrets encrypted at rest** — AES-256-GCM via externally supplied `DATA_ENCRYPTION_KEY` (required for persistent DBs; never stored next to the DB), with atomic replay protection and a 16-byte minimum secret
 - **Password policy** — minimum 12 characters, max 72 bytes (bcrypt limit), enforced server-side
 - **Security headers** — HSTS on HTTPS, `Cache-Control: no-store` for API responses, COOP/CORP, strict CSP
 - **All traffic over HTTPS** required in production
@@ -667,7 +669,7 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 ### Key rotation
 
 - **JWT_SECRET**: rotating it invalidates every existing session immediately (users re-login). Generate a new value with `openssl rand -hex 32`.
-- **DATA_ENCRYPTION_KEY**: encrypts TOTP secrets at rest. Rotating it requires re-encrypting existing `totp_secret` values; there is no automatic rotation tool yet, so back up the key file (`data_encryption.key`) with the database.
+- **DATA_ENCRYPTION_KEY**: encrypts TOTP secrets at rest and must be supplied externally (not in the DB directory/backups). Rotating it requires re-encrypting existing `totp_secret` values; there is no automatic rotation tool yet.
 - **PGP keys**: users can export their private key from Settings and re-import it on a new account if needed.
 
 ### Reporting Vulnerabilities
@@ -708,7 +710,7 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `WEBAUTHN_RP_ID` | No | Enable passkeys; relying-party ID (registrable domain, no scheme/port) |
 | `WEBAUTHN_RP_NAME` | No | Passkey display name (default: `WebPass`) |
 | `WEBAUTHN_RP_ORIGINS` | No | Comma-separated allowed origins (default: `https://<RP_ID>`) |
-| `DATA_ENCRYPTION_KEY` | No | Encrypts TOTP secrets at rest; auto-generated key file if unset |
+| `DATA_ENCRYPTION_KEY` | Yes (persistent DB) | Encrypts TOTP secrets at rest (`openssl rand -hex 32`); must come from an external secret store, never stored next to the DB |
 | `PORT`         | No       | HTTP listen port on all interfaces (default: `8080`) |
 | `LISTEN_ADDR`  | No       | Full `host:port` to bind (for example `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |

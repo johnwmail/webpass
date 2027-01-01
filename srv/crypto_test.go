@@ -61,11 +61,22 @@ func TestSecretBoxRejectsTamperedCiphertext(t *testing.T) {
 	}
 }
 
-func TestLoadSecretBoxPersistsKeyFile(t *testing.T) {
+func TestLoadSecretBoxRequiresExternalKey(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.sqlite3")
 	jwtKey := []byte("0123456789abcdef0123456789abcdef")
 
+	t.Setenv("DATA_ENCRYPTION_KEY", "")
+	if _, err := loadSecretBox(dbPath, jwtKey); err == nil {
+		t.Fatal("expected an error when DATA_ENCRYPTION_KEY is unset for a persistent DB")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data_encryption.key")); !os.IsNotExist(err) {
+		t.Fatal("loadSecretBox must not create a key file next to the database")
+	}
+
+	// An explicitly supplied key works and is used consistently across loads.
+	hexKey := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	t.Setenv("DATA_ENCRYPTION_KEY", hexKey)
 	box1, err := loadSecretBox(dbPath, jwtKey)
 	if err != nil {
 		t.Fatalf("loadSecretBox: %v", err)
@@ -74,20 +85,19 @@ func TestLoadSecretBoxPersistsKeyFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
-
-	keyPath := filepath.Join(dir, "data_encryption.key")
-	if _, err := os.Stat(keyPath); err != nil {
-		t.Fatalf("expected key file: %v", err)
-	}
-
-	// A second load must use the persisted key and decrypt the value.
 	box2, err := loadSecretBox(dbPath, jwtKey)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	plain, err := box2.DecryptString(enc)
 	if err != nil || plain != "value" {
-		t.Fatalf("expected persisted key to decrypt, got %q %v", plain, err)
+		t.Fatalf("expected external key to decrypt, got %q %v", plain, err)
+	}
+
+	// In-memory databases may derive an ephemeral key from JWT_SECRET.
+	t.Setenv("DATA_ENCRYPTION_KEY", "")
+	if _, err := loadSecretBox(":memory:", jwtKey); err != nil {
+		t.Fatalf("memory db without DATA_ENCRYPTION_KEY: %v", err)
 	}
 }
 
@@ -103,22 +113,7 @@ func TestParseEncryptionKey(t *testing.T) {
 	if _, err := parseEncryptionKey("short"); err == nil {
 		t.Fatal("expected short key to be rejected")
 	}
-}
-
-func TestDataEncryptionKeyPath(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "db.sqlite3")
-
-	t.Setenv("DATA_ENCRYPTION_KEY", "")
-	if got := DataEncryptionKeyPath(dbPath); got != filepath.Join(dir, "data_encryption.key") {
-		t.Fatalf("unexpected key path: %q", got)
-	}
-	if got := DataEncryptionKeyPath(":memory:"); got != "" {
-		t.Fatalf("expected no key path for in-memory db, got %q", got)
-	}
-
-	t.Setenv("DATA_ENCRYPTION_KEY", "some-configured-key")
-	if got := DataEncryptionKeyPath(dbPath); got != "" {
-		t.Fatalf("expected no file path when DATA_ENCRYPTION_KEY is set, got %q", got)
+	if _, err := parseEncryptionKey("change-me-to-a-random-32-byte-hex"); err == nil {
+		t.Fatal("expected placeholder key to be rejected")
 	}
 }

@@ -121,7 +121,7 @@ npm run typecheck
 | `WEBAUTHN_RP_NAME` | Passkey display name (default: `WebPass`) |
 | `WEBAUTHN_RP_ORIGINS` | Comma-separated allowed origins (default: `https://<RP_ID>`) |
 | `GIT_REPO_ROOT`   | Git repos directory (default: `/data/git-repos`) |
-| `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest (optional; auto-generated as `data_encryption.key` next to the DB). Back it up with the DB. |
+| `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest. Required for persistent databases; must be supplied externally (env/secret store) and never stored next to or in the same backup as the DB. |
 | `SESSION_HARDLIMIT_MINUTES` | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | Inactivity limit in minutes (default: 5, range: 1-60): no API request for this long ends the session; injected into `index.html` (`session-idle-seconds`) and shown in the footer next to the hard limit |
 | `PGP_KEY_TIMEOUT_SECONDS` | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
@@ -426,7 +426,7 @@ client-side re-wrap:
   every Docker base image to a digest; Dependabot updates both. Never use a movable tag
 - No third-party origins in the CSP: fonts are self-hosted, `font-src 'self'`;
   `Referrer-Policy: no-referrer` in both `srv/server.go` and `_headers`
-- Back up `data_encryption.key` (or `DATA_ENCRYPTION_KEY`) together with the DB (`sqlite3 .backup`), but store it separately
+- Back up the DB (`sqlite3 .backup`) separately from `DATA_ENCRYPTION_KEY` (external secret store); never store the key next to the DB or in the same backup
 
 ## Deployment
 

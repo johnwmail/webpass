@@ -37,6 +37,7 @@ export default defineConfig({
       PORT: '18080',
       JWT_SECRET: process.env.JWT_SECRET || 'test-secret-key-32-bytes-long!!!',
       DB_PATH: process.env.DB_PATH || ':memory:',
+      DATA_ENCRYPTION_KEY: process.env.DATA_ENCRYPTION_KEY || 'test-data-encryption-key-32-bytes-long',
       DISABLE_FRONTEND: 'false',
       STATIC_DIR: 'dist',
       GIT_REPO_ROOT: '/tmp/git-repos',

@@ -59,6 +59,7 @@ start_server() {
 	local port="$1" secret="${2:-}"
 	mkdir -p "$WORK/git-repos-$port"
 	JWT_SECRET=test-secret-key-32-bytes-long-xx \
+		DATA_ENCRYPTION_KEY=test-data-encryption-key-32-bytes-long \
 		DB_PATH="$WORK/db-$port.sqlite3" \
 		GIT_REPO_ROOT="$WORK/git-repos-$port" \
 		REGISTRATION_ENABLED=true \
