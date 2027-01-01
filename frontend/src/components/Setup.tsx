@@ -260,11 +260,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         await session.ensureVault(loginPassword);
         await session.updatePrivateKey(privateKey);
         if (accountName.trim()) {
-          const currentDek = session.getDek();
-          const labelToSend = currentDek
-            ? await sealString(accountName.trim(), currentDek)
-            : accountName.trim();
-          await api.updateSettings({ label: labelToSend });
+          await api.updateSettings({ label: accountName.trim() });
           if (session.account) {
             session.setAccount({ ...session.account, label: accountName.trim() });
           }
@@ -275,7 +271,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       }
 
       if (accountName.trim()) {
-        await api.updateSettings({ label: await sealString(accountName.trim(), dek) });
+        await api.updateSettings({ label: accountName.trim() });
       }
       setSetupApi(api);
       setStep(4);

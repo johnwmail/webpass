@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getPublicKey, getStoredPrivateKey, getAccount } from '../lib/storage';
-import { openEntryBlob, openEntryString, sealEntryString } from '../lib/entryCrypto';
+import { openEntryBlob, openEntryString } from '../lib/entryCrypto';
 import { encryptPAT, decryptPAT, encryptSSHKey, decryptSSHKey, decryptPrivateKey, decryptBinaryVerified } from '../lib/crypto';
 import { splitEntryContent } from '../lib/otp';
 import type { GitMergeChoice, GitMergeConflict, GitMergeResult } from '../lib/api';
@@ -580,10 +580,10 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
       let encryptedSshKeyData = '';
 
       if (authType === 'https') {
-        encryptedPatData = await sealEntryString(await encryptPAT(pat, publicKey));
+        encryptedPatData = await encryptPAT(pat, publicKey);
       } else {
         // Encrypt SSH key (+ optional passphrase) into one blob, sealed with the DEK
-        encryptedSshKeyData = await sealEntryString(await encryptSSHKey(sshKey, sshPassphrase, publicKey));
+        encryptedSshKeyData = await encryptSSHKey(sshKey, sshPassphrase, publicKey);
       }
 
       // Configure server (auto-detect auth type from URL too)

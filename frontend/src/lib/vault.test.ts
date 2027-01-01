@@ -54,16 +54,19 @@ describe('LUKS-like master key (DEK)', () => {
     expect(await openString('legacy-plaintext', dek)).toBe('legacy-plaintext');
   });
 
-  it('double-protects an entry: DEK seal + PGP message + PGP passphrase', async () => {
+  it('double-protects the PGP private key: DEK seal + PGP passphrase', async () => {
     const kp = await generateKeyPair('pgp-passphrase-123', 'vault@example.com');
-    const key = await decryptPrivateKey(kp.privateKey, 'pgp-passphrase-123');
-    const { sig, text } = { sig: 'valid' as const, text: 'hunter2' };
-    const pgp = await encryptBinary(text, kp.publicKey, key);
     const dek = generateDek();
-    const sealed = await sealBytes(pgp, dek);
-    expect(isSealedBytes(sealed)).toBe(true);
-    const inner = await openSealedBytes(sealed, dek);
-    const opened = await decryptBinaryVerified(inner, key, kp.publicKey);
-    expect(opened).toEqual({ text, signature: sig });
+    const sealedKey = await sealString(kp.privateKey, dek);
+    expect(isSealedString(sealedKey)).toBe(true);
+    // An attacker with the DB blob but the wrong DEK password cannot get the key.
+    const wrongDek = generateDek();
+    await expect(openString(sealedKey, wrongDek)).rejects.toThrow();
+    // With the DEK the blob is still a PGP-passphrase-protected private key.
+    const innerArmored = await openString(sealedKey, dek);
+    const key = await decryptPrivateKey(innerArmored, 'pgp-passphrase-123');
+    const pgp = await encryptBinary('hunter2', kp.publicKey, key);
+    const opened = await decryptBinaryVerified(pgp, key, kp.publicKey);
+    expect(opened).toEqual({ text: 'hunter2', signature: 'valid' });
   }, 60000);
 });

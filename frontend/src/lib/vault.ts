@@ -4,17 +4,15 @@
  * A random 256-bit account Data Encryption Key (DEK) is generated in the
  * browser. The DEK is wrapped with a key derived from the login password
  * (PBKDF2-SHA256 600k -> AES-256-GCM) and stored on the server as
- * `wrapped_dek`. The DEK seals the sensitive database blobs client-side:
+ * `wrapped_dek`. The DEK seals the PGP private key blob client-side:
  *
- *   - entry blobs: DEK(AES-256-GCM) around the existing PGP message
- *   - the PGP private key: DEK(AES-256-GCM) around the armored
- *     PGP-passphrase-protected key
- *   - git PAT / SSH key blobs: DEK(AES-256-GCM) around the PGP message
+ *   - private key: DEK(AES-256-GCM) around the armored
+ *     PGP-passphrase-protected key (double protection: login password + PGP passphrase)
  *
- * Reading entries therefore needs the login password (to unwrap the DEK) and
- * the PGP passphrase (to decrypt the PGP private key and inner PGP message).
- * The server never sees the DEK, the login password is only used for auth, and
- * legacy/API clients without a DEK continue to work with plain PGP blobs.
+ * Entries, git credentials and policies stay as raw PGP/signed data encrypted
+ * to the account public key; without the private key they are useless to an
+ * attacker. The server never sees the DEK, and legacy/API clients without a
+ * DEK continue to work with plain PGP blobs.
  */
 
 import {

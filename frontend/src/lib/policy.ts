@@ -1,5 +1,5 @@
 import { session } from './session';
-import { sealEntryString, openEntryString } from './entryCrypto';
+import { openEntryString } from './entryCrypto';
 import { getAccount, saveAccount } from './storage';
 import { signCleartext, verifyCleartext, type PrivateKey } from './crypto';
 import { PolicyConflictError } from './api';
@@ -268,7 +268,7 @@ export async function publishPolicy(
     const version = Math.max(account.policyVersion ?? 0, server.version) + 1;
     const signed = await signPolicy(key, account.fingerprint, version, strict);
     try {
-      await api.putPolicy(version, await sealEntryString(signed));
+      await api.putPolicy(version, signed);
       return version;
     } catch (e) {
       if (e instanceof PolicyConflictError && attempt === 0) continue;

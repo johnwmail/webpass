@@ -1,9 +1,7 @@
 import { session } from './session';
 import {
-  sealBytes,
   openSealedBytes,
   isSealedBytes,
-  sealString,
   openString,
   isSealedString,
 } from './vault';
@@ -21,28 +19,33 @@ function requireDek(): Uint8Array {
   return dek;
 }
 
-/** Seal an entry blob with the account DEK (legacy accounts without a DEK pass through). */
+/**
+ * Entries are stored as raw PGP messages encrypted to the account public key.
+ * The DEK protects the PGP private key itself (double protection); without
+ * that key, raw PGP entries are useless to an attacker.
+ *
+ * Kept as async pass-throughs for call sites and to preserve compatibility
+ * with entries created by an earlier DEK-outer-envelope build.
+ */
 export async function sealEntryBlob(data: Uint8Array): Promise<Uint8Array> {
-  const dek = session.getDek();
-  return dek ? sealBytes(data, dek) : data;
+  return data;
 }
 
-/** Open a DEK-sealed entry blob; legacy plain PGP blobs pass through. */
+/** Open an entry blob; legacy `WPD1`-sealed blobs are unwrapped, raw PGP passes through. */
 export async function openEntryBlob(data: Uint8Array): Promise<Uint8Array> {
   if (!isSealedBytes(data)) return data;
   return openSealedBytes(data, requireDek());
 }
 
 /**
- * Seal a string value (e.g. an encrypted git PAT/SSH key) with the account DEK.
- * Legacy accounts without a DEK keep the old value format.
+ * Git credentials, labels and policies are raw PGP/signed/plain values again;
+ * legacy `WPD1:` strings are still opened with the DEK if present.
  */
 export async function sealEntryString(value: string): Promise<string> {
-  const dek = session.getDek();
-  return dek ? sealString(value, dek) : value;
+  return value;
 }
 
-/** Open a DEK-sealed string; legacy plain/armored values pass through. */
+/** Open a legacy DEK-sealed string; raw/legacy plain values pass through. */
 export async function openEntryString(value: string): Promise<string> {
   if (!isSealedString(value)) return value;
   return openString(value, requireDek());
