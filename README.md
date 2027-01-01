@@ -1,6 +1,6 @@
 # 🔐 WebPass
 
-A web-based password manager with zero-knowledge architecture. All cryptography happens client-side in the browser using OpenPGP.js. The server stores only encrypted blobs — it never sees plaintext passwords or private keys.
+A web-based password manager with zero-knowledge architecture. All cryptography happens client-side in the browser using OpenPGP.js. The server stores only encrypted blobs and a PGP-passphrase-protected (Argon2id) private key — it never sees plaintext passwords, PGP passphrases or decrypted private keys.
 
 [![CI](https://github.com/johnwmail/webpass/actions/workflows/ci.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/ci.yml)
 [![Integration Tests](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml)
@@ -11,7 +11,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 
 - **Client-side encryption** — PGP encryption/decryption in the browser with OpenPGP.js
 - **Zero-knowledge architecture** — Server never sees plaintext passwords or private keys
-- **Multi-user support** — Each user identified by their PGP key fingerprint
+- **Multi-user support** — Login ID is the PGP key email (unique); the PGP key fingerprint remains the key identity
 - **Two-factor authentication** — Optional TOTP (2FA) for server access
 - **Import/Export** — Compatible with standard `.password-store` directory format (pass CLI compatible)
 - **Password generator** — Configurable random password generation
@@ -19,7 +19,8 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 - **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea)
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
-- **Account management** — Clear local data or permanently delete account with passphrase confirmation
+- **Zero client-side persistence** — No IndexedDB, localStorage or sessionStorage for account data; the wrapped key and settings are fetched into memory per session and cleared on logout/close
+- **Account management** — Permanently delete account with passphrase confirmation
 - **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries, on one device or all of them
 - **Argon2id key protection** — the private key is always protected with Argon2id (RFC 9580); keys from older versions still unlock and can be upgraded in one click
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
@@ -32,14 +33,14 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 ```
 ┌─────────────────────────────────────┐
 │  Browser (SPA)                      │
-│  + OpenPGP.js + IndexedDB           │
+│  + OpenPGP.js + in-memory key only  │
 │  + PGP encrypt/decrypt              │
 │  + TOTP code generation             │
 └────────────────────────────────────┘
-               │ HTTPS + CORS + JWT
+               │ HTTPS + same-origin cookies + CSRF
 ┌──────────────▼──────────────────────┐
 │  Go API Server (SQLite backend)     │
-│  + JWT Auth + bcrypt + TOTP         │
+│  + Cookie auth + bcrypt + TOTP      │
 │  + Rate limiting                    │
 │  + Git sync (go-git)                │
 └─────────────────────────────────────┘
@@ -58,7 +59,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 | Crypto   | OpenPGP.js + Web Crypto API (PBKDF2)   |
 | Backend  | Go 1.26 + SQLite (pure-Go, no CGO)     |
 | Git      | go-git (pure Go, no Git CLI needed)    |
-| Auth     | bcrypt + JWT (5-min) + TOTP (2FA)      |
+| Auth     | httpOnly session cookie + CSRF + bcrypt + TOTP/WebAuthn |
 | Testing  | Playwright (88 E2E tests) + Vitest     |
 | Deploy   | Single binary (embedded SPA) / Docker  |
 
@@ -107,8 +108,10 @@ Server listens on `:8080` by default.
 ### Create an account from the CLI
 
 The web UI normally creates the account because it generates the OpenPGP
-keypair in the browser. For headless setups, `scripts/create-account.sh` can
-register an account with **your existing key** or generate a new one:
+keypair in the browser. The login email is embedded in the PGP key user ID.
+For headless setups, `scripts/create-account.sh` can register an account with
+**your existing key** or generate a new one (the email is derived from the key
+if `--email` is omitted):
 
 ```bash
 # Use an existing key from the local GnuPG keyring
@@ -157,8 +160,9 @@ tar -czf passstore.tar.gz -C ~/.password-store .
 
 Open **Settings → PGP Key Management → Change PGP Passphrase**. The client
 decrypts the private key with the current passphrase and re-encrypts it with
-the new one; the key, fingerprint, public key and all entries stay the same,
-and the server is not involved.
+the new one; the key, fingerprint, public key and all entries stay the same.
+Only the new wrapped key blob is sent to the server (`PUT /api/{fp}/key`);
+the passphrase never leaves the browser.
 
 - The **login password is separate** and is not changed.
 - **Other devices** and previously exported `.asc` backups still use the old
@@ -168,7 +172,7 @@ and the server is not involved.
 - **Always Argon2id**: new keys and every passphrase change use the RFC 9580
   Argon2id string-to-key (AEAD-protected), which is far more expensive to
   brute-force offline than the old iterated-and-salted S2K (matters for exported
-  `.asc` backups and your browser's IndexedDB). There is no option to go back.
+  `.asc` backups and the server-held wrapped key). There is no option to go back.
   Trade-offs: exported private keys need GnuPG 2.5+ (or another RFC 9580 tool)
   to be imported, and unlocking needs WebAssembly (the CSP allows
   `'wasm-unsafe-eval'`; browsers that disable it, such as Lockdown Mode, cannot
@@ -216,8 +220,9 @@ edited entries**, each saved entry is signed with your private key
     warning banner (a device never relaxes because of it).
   - A device that has never seen a policy cannot tell that the server withheld
     it or replayed an older signed one; the first login on a new browser
-    therefore trusts the server once. Without the account-wide option, strict
-    mode is a per-device setting stored in that browser's IndexedDB.
+    therefore trusts the server once. Strict/signing flags are returned by
+    `GET /api/session`; the last verified signed policy remains authoritative
+    and is re-applied if the server-side settings record is tampered with.
 - Entries are only checked when you open them (listing, searching and Git
   sync do not verify signatures). If an entry is blocked (bad signature, or
   unsigned under strict mode), **Download encrypted entry (.gpg)** saves it as
@@ -544,74 +549,79 @@ tests skip rather than fail.
 
 ## 📡 API Endpoints
 
-All endpoints require JWT authentication except where noted.
+All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header on state-changing requests) except where noted.
 
 ### Authentication & User Management
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| POST   | `/api`                            | No    | Create user (first-time setup)                   |
-| GET    | `/api/{fingerprint}`              | JWT   | Get user info                                    |
-| POST   | `/api/{fingerprint}/login`        | No    | Login → returns JWT or 2FA challenge             |
+| POST   | `/api`                            | No    | Create user (`email` + wrapped key; CSRF required) |
+| POST   | `/api/login`                      | No    | Login by PGP key email → sets session cookie or 2FA challenge (returns `fingerprint`) |
+| GET    | `/api/{fingerprint}`              | No    | Get public user info                             |
+| GET    | `/api/session`                    | Cookie | Restore account + wrapped key + settings into memory after reload |
+| GET    | `/api/{fingerprint}/key`          | Cookie | Fetch wrapped private key                        |
+| PUT    | `/api/{fingerprint}/key`          | Cookie | Replace wrapped private key (passphrase change/upgrade) |
+| PUT    | `/api/{fingerprint}/settings`     | Cookie | Persist label and signing flags (no client storage) |
+| POST   | `/api/{fingerprint}/login`        | No    | Legacy path login (fingerprint) → 2FA challenge or session cookie |
 | POST   | `/api/{fingerprint}/login/2fa`    | No    | Complete 2FA login                               |
 | POST   | `/api/{fingerprint}/login/recovery` | No  | Login with a one-time 2FA recovery code           |
-| DELETE | `/api/{fingerprint}/account`      | JWT   | Delete account permanently                       |
-| POST   | `/api/{fingerprint}/password`     | JWT   | Change password (revokes other sessions)         |
-| POST   | `/api/{fingerprint}/sessions/revoke` | JWT | Revoke all sessions (log out everywhere)        |
-| GET    | `/api/{fingerprint}/audit`       | JWT   | Recent security events for the account           |
-| GET    | `/api/{fingerprint}/policy`      | JWT   | Account policy: signed blob + version (`null` if none) |
-| PUT    | `/api/{fingerprint}/policy`      | JWT   | Store a newer client-signed policy (`{version, policy}`; version must increase) |
+| DELETE | `/api/{fingerprint}/account`      | Cookie | Delete account permanently                       |
+| POST   | `/api/{fingerprint}/password`     | Cookie | Change password (revokes other sessions)         |
+| POST   | `/api/{fingerprint}/sessions/revoke` | Cookie | Revoke all sessions (log out everywhere)        |
+| GET    | `/api/{fingerprint}/audit`       | Cookie | Recent security events for the account           |
+| GET    | `/api/{fingerprint}/policy`      | Cookie | Account policy: signed blob + version (`null` if none) |
+| PUT    | `/api/{fingerprint}/policy`      | Cookie | Store a newer client-signed policy (`{version, policy}`; version must increase) |
 
 ### Device Transfer
 
 | Method | Path                                        | Auth | Description                                      |
 | ------ | ------------------------------------------- | ---- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/key-transfer`           | JWT  | Create a 15-minute transfer (`envelope`, `approval_hash`) |
-| POST   | `/api/{fingerprint}/key-transfer/envelope`  | JWT  | Fetch ciphertext (body: one-time link `token`)   |
-| POST   | `/api/{fingerprint}/key-transfer/request`   | JWT  | Send the pairing-code proof and request approval |
-| POST   | `/api/{fingerprint}/key-transfer/approve`   | JWT  | Approve the requesting device (`approval_secret`) |
-| POST   | `/api/{fingerprint}/key-transfer/deny`      | JWT  | Deny the requesting device (`approval_secret`)   |
-| POST   | `/api/{fingerprint}/key-transfer/redeem`    | JWT  | Redeem after approval (single-use)               |
-| DELETE | `/api/{fingerprint}/key-transfer`           | JWT  | Revoke the active transfer                       |
-| GET    | `/api/{fingerprint}/key-transfer/status`    | JWT  | Status, requesting IP/User-Agent and proof       |
+| POST   | `/api/{fingerprint}/key-transfer`           | Cookie | Create a 15-minute transfer (`envelope`, `approval_hash`) |
+| POST   | `/api/{fingerprint}/key-transfer/envelope`  | Cookie | Fetch ciphertext (body: one-time link `token`)   |
+| POST   | `/api/{fingerprint}/key-transfer/request`   | Cookie | Send the pairing-code proof and request approval |
+| POST   | `/api/{fingerprint}/key-transfer/approve`   | Cookie | Approve the requesting device (`approval_secret`) |
+| POST   | `/api/{fingerprint}/key-transfer/deny`      | Cookie | Deny the requesting device (`approval_secret`)   |
+| POST   | `/api/{fingerprint}/key-transfer/redeem`    | Cookie | Redeem after approval (single-use)               |
+| DELETE | `/api/{fingerprint}/key-transfer`           | Cookie | Revoke the active transfer                       |
+| GET    | `/api/{fingerprint}/key-transfer/status`    | Cookie | Status, requesting IP/User-Agent and proof       |
 
 ### TOTP Setup
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/totp/setup`   | JWT   | Begin TOTP 2FA setup                             |
-| POST   | `/api/{fingerprint}/totp/confirm` | JWT   | Confirm TOTP 2FA setup                           |
-| GET    | `/api/{fingerprint}/totp/status`  | JWT   | Whether 2FA is enabled (Settings)                |
-| POST   | `/api/{fingerprint}/totp/disable` | JWT   | Disable 2FA (login password + TOTP/recovery code) |
+| POST   | `/api/{fingerprint}/totp/setup`   | Cookie | Begin TOTP 2FA setup                             |
+| POST   | `/api/{fingerprint}/totp/confirm` | Cookie | Confirm TOTP 2FA setup                           |
+| GET    | `/api/{fingerprint}/totp/status`  | Cookie | Whether 2FA is enabled (Settings)                |
+| POST   | `/api/{fingerprint}/totp/disable` | Cookie | Disable 2FA (login password + TOTP/recovery code) |
 
 ### Entries (Password Store)
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/entries`      | JWT   | List all entry paths                             |
-| GET    | `/api/{fingerprint}/entries/*`    | JWT   | Download encrypted blob                          |
-| PUT    | `/api/{fingerprint}/entries/*`    | JWT   | Upload encrypted blob                            |
-| DELETE | `/api/{fingerprint}/entries/*`    | JWT   | Delete entry                                     |
-| POST   | `/api/{fingerprint}/entries/move` | JWT   | Rename/move entry                                |
+| GET    | `/api/{fingerprint}/entries`      | Cookie | List all entry paths                             |
+| GET    | `/api/{fingerprint}/entries/*`    | Cookie | Download encrypted blob                          |
+| PUT    | `/api/{fingerprint}/entries/*`    | Cookie | Upload encrypted blob                            |
+| DELETE | `/api/{fingerprint}/entries/*`    | Cookie | Delete entry                                     |
+| POST   | `/api/{fingerprint}/entries/move` | Cookie | Rename/move entry                                |
 
 ### Import/Export
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/export`       | JWT   | Export all entries as `.tar.gz`                  |
-| POST   | `/api/{fingerprint}/import`       | JWT   | Import password store (JSON or `.tar.gz`)        |
+| GET    | `/api/{fingerprint}/export`       | Cookie | Export all entries as `.tar.gz`                  |
+| POST   | `/api/{fingerprint}/import`       | Cookie | Import password store (JSON or `.tar.gz`)        |
 
 ### Git Sync
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/git/status`   | JWT   | Get git sync status                              |
-| GET    | `/api/{fingerprint}/git/config`   | JWT   | Get git configuration                            |
-| POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
-| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in body; `force` overrides a conflict) |
-| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in body; `force` overrides a conflict) |
-| POST   | `/api/{fingerprint}/git/merge`    | JWT   | 3-way merge (`token`, optional per-path `resolutions`); 409 `merge_conflict` lists conflicting entries and both ciphertext sides |
-| GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
+| GET    | `/api/{fingerprint}/git/status`   | Cookie | Get git sync status                              |
+| GET    | `/api/{fingerprint}/git/config`   | Cookie | Get git configuration                            |
+| POST   | `/api/{fingerprint}/git/config`   | Cookie | Configure git sync                               |
+| POST   | `/api/{fingerprint}/git/push`     | Cookie | Manual push to remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/pull`     | Cookie | Manual pull from remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/merge`    | Cookie | 3-way merge (`token`, optional per-path `resolutions`); 409 `merge_conflict` lists conflicting entries and both ciphertext sides |
+| GET    | `/api/{fingerprint}/git/log`      | Cookie | Get sync operation history (last 50)             |
 
 ### System
 
@@ -622,9 +632,10 @@ All endpoints require JWT authentication except where noted.
 
 ## 🔒 Security Model
 
-- **Private keys never leave the browser** — Stored AES-wrapped in IndexedDB
-- **Server stores only PGP-encrypted blobs** — Database leak reveals nothing
-- **Password validates locally first** — Wrong password fails before network call
+- **Zero client-side persistence** — Account data, the wrapped private key and settings live in session memory only (no IndexedDB/localStorage/sessionStorage); the httpOnly auth cookie is session-only (no `Max-Age`). The wrapped key is restored from `GET /api/session` after reload
+- **Private key is PGP-passphrase-protected (Argon2id) before upload** — The server stores the armored wrapped key blob but never receives the PGP passphrase; decrypted private keys exist only in browser memory
+- **Server stores only encrypted blobs** — Database leak reveals no plaintext entries; wrapped private keys still require the PGP passphrase
+- **Login by unique PGP key email** — Email is the human login ID; the key fingerprint stays the API/key identity. Passwords are bcrypt-verified server-side with timing-equalised failures
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
 - **Same-origin by default** — cookies are always host-only and `Secure` (auth cookie also `HttpOnly`), `SameSite=Strict` by default. Optional `FRONTEND_ORIGIN` allows one exact split frontend origin with CORS + `SameSite=None` + CSRF header bootstrap; serving the frontend and API from the same origin (reverse proxy) is recommended
@@ -643,7 +654,6 @@ All endpoints require JWT authentication except where noted.
 - **No test hooks in production** — `window.__webpass` only exists in `VITE_E2E` builds; CI fails if it appears in the production bundle
 - **TOTP secrets encrypted at rest** — AES-256-GCM via `DATA_ENCRYPTION_KEY` (or an auto-generated key file), with atomic replay protection and a 16-byte minimum secret
 - **Password policy** — minimum 12 characters, max 72 bytes (bcrypt limit), enforced server-side
-- **Local key derivation** — PBKDF2-HMAC-SHA256 with 600k iterations; legacy 100k records are transparently upgraded on login
 - **Security headers** — HSTS on HTTPS, `Cache-Control: no-store` for API responses, COOP/CORP, strict CSP
 - **All traffic over HTTPS** required in production
 - **Rate limiting** on authentication endpoints (sliding window, 5 attempts / 15 min default)
@@ -829,7 +839,7 @@ Auto-switching theme system with manual override:
 
 **Manual override**: Click theme toggle button to cycle: `🔄 Auto → 🌙 Ocean → ☀️ Daylight →  Auto`
 
-Preference saved to localStorage and persists across sessions.
+Preference is kept in memory for the current page session only (zero localStorage persistence).
 
 ## 📁 Project Structure
 

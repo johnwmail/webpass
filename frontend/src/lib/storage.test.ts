@@ -2,17 +2,14 @@
  * Unit tests for storage utilities
  */
 
-import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { Account } from '../types';
+import { session } from './session';
 import {
   saveAccount,
   getAccount,
   listAccounts,
   deleteAccount,
-  saveGitToken,
-  getGitToken,
-  deleteGitToken,
   aesEncrypt,
   aesDecrypt,
   aesDecryptWithFallback,
@@ -23,26 +20,20 @@ import {
   getStoredPrivateKey,
 } from './storage';
 
-describe('Account CRUD', () => {
+describe('In-memory Account store (no persistent client storage)', () => {
   const mockAccount: Account = {
     fingerprint: 'abc123',
+    email: 'user@example.com',
     privateKey: '-----BEGIN PGP PRIVATE KEY BLOCK-----\ntest\n-----END PGP PRIVATE KEY BLOCK-----',
     publicKey: '-----BEGIN PGP PUBLIC KEY BLOCK-----\ntest\n-----END PGP PUBLIC KEY BLOCK-----',
-    apiUrlEncrypted: 'encrypted-data',
-    apiUrlSalt: 'salt123',
-    apiUrlIv: 'iv456',
     label: 'Test Account',
   };
 
-  beforeEach(async () => {
-    // Clean up any existing accounts
-    const accounts = await listAccounts();
-    for (const acc of accounts) {
-      await deleteAccount(acc.fingerprint);
-    }
+  beforeEach(() => {
+    session.clear();
   });
 
-  it('saves and retrieves an account', async () => {
+  it('saves and retrieves an account in memory', async () => {
     await saveAccount(mockAccount);
     const retrieved = await getAccount('abc123');
     expect(retrieved).toEqual(mockAccount);
@@ -53,63 +44,27 @@ describe('Account CRUD', () => {
     expect(retrieved).toBeNull();
   });
 
-  it('lists all accounts', async () => {
+  it('lists the active account only', async () => {
     await saveAccount(mockAccount);
-    await saveAccount({ ...mockAccount, fingerprint: 'def456', label: 'Second' });
-
     const accounts = await listAccounts();
-    expect(accounts).toHaveLength(2);
-    expect(accounts.map((a) => a.fingerprint)).toContain('abc123');
-    expect(accounts.map((a) => a.fingerprint)).toContain('def456');
+    expect(accounts).toEqual([mockAccount]);
   });
 
-  it('returns empty array when no accounts', async () => {
-    const accounts = await listAccounts();
-    expect(accounts).toEqual([]);
+  it('returns empty array when no account is active', async () => {
+    expect(await listAccounts()).toEqual([]);
   });
 
-  it('deletes an account', async () => {
+  it('clears the account from memory on delete', async () => {
     await saveAccount(mockAccount);
     await deleteAccount('abc123');
-    const retrieved = await getAccount('abc123');
-    expect(retrieved).toBeNull();
+    expect(await getAccount('abc123')).toBeNull();
   });
 
-  it('updates an existing account', async () => {
+  it('updates an existing account in memory', async () => {
     await saveAccount(mockAccount);
     await saveAccount({ ...mockAccount, label: 'Updated' });
     const retrieved = await getAccount('abc123');
     expect(retrieved?.label).toBe('Updated');
-  });
-});
-
-describe('Git Token Storage', () => {
-  beforeEach(async () => {
-    const token = await getGitToken('test-fp');
-    if (token) await deleteGitToken('test-fp');
-  });
-
-  it('saves and retrieves git token', async () => {
-    await saveGitToken('test-fp', 'encrypted-token', 'salt123', 'iv456');
-    const retrieved = await getGitToken('test-fp');
-    expect(retrieved).toEqual({
-      fingerprint: 'test-fp',
-      encryptedToken: 'encrypted-token',
-      salt: 'salt123',
-      iv: 'iv456',
-    });
-  });
-
-  it('returns null for non-existent token', async () => {
-    const retrieved = await getGitToken('nonexistent');
-    expect(retrieved).toBeNull();
-  });
-
-  it('deletes git token', async () => {
-    await saveGitToken('test-fp', 'token', 'salt', 'iv');
-    await deleteGitToken('test-fp');
-    const retrieved = await getGitToken('test-fp');
-    expect(retrieved).toBeNull();
   });
 });
 
@@ -191,73 +146,46 @@ describe('AES Encrypt/Decrypt', () => {
   });
 });
 
-describe('PGP Key Storage', () => {
-  beforeEach(async () => {
-    const accounts = await listAccounts();
-    for (const acc of accounts) {
-      await deleteAccount(acc.fingerprint);
-    }
+describe('PGP Key Storage (in memory)', () => {
+  beforeEach(() => {
+    session.clear();
   });
 
-  it('saves and retrieves public key', async () => {
+  it('reads the public key of the active account', async () => {
     const fp = 'key-fp-123';
     const pubKey = '-----BEGIN PGP PUBLIC KEY BLOCK-----\ntest-key\n-----END PGP PUBLIC KEY BLOCK-----';
-
-    await savePublicKey(fp, pubKey);
-    const retrieved = await getPublicKey(fp);
-    expect(retrieved).toBe(pubKey);
+    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'priv', publicKey: pubKey });
+    expect(await getPublicKey(fp)).toBe(pubKey);
   });
 
-  it('falls back to account store for public key', async () => {
+  it('updates the public key of the active account', async () => {
     const fp = 'key-fp-456';
     const pubKey = 'fallback-public-key';
-    const account: Account = {
-      fingerprint: fp,
-      privateKey: 'priv',
-      publicKey: pubKey,
-      apiUrlEncrypted: 'enc',
-      apiUrlSalt: 'salt',
-      apiUrlIv: 'iv',
-    };
-
-    await saveAccount(account);
-    const retrieved = await getPublicKey(fp);
-    expect(retrieved).toBe(pubKey);
+    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'priv', publicKey: 'old' });
+    await savePublicKey(fp, pubKey);
+    expect(await getPublicKey(fp)).toBe(pubKey);
   });
 
   it('returns null for missing public key', async () => {
-    const retrieved = await getPublicKey('nonexistent');
-    expect(retrieved).toBeNull();
+    expect(await getPublicKey('nonexistent')).toBeNull();
   });
 
-  it('saves and retrieves private key', async () => {
+  it('reads the wrapped private key of the active account', async () => {
     const fp = 'key-fp-789';
     const privKey = '-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate\n-----END PGP PRIVATE KEY BLOCK-----';
-
-    await savePrivateKey(fp, privKey);
-    const retrieved = await getStoredPrivateKey(fp);
-    expect(retrieved).toBe(privKey);
+    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: privKey, publicKey: 'pub' });
+    expect(await getStoredPrivateKey(fp)).toBe(privKey);
   });
 
-  it('falls back to account store for private key', async () => {
+  it('updates the private key of the active account', async () => {
     const fp = 'key-fp-abc';
     const privKey = 'fallback-private-key';
-    const account: Account = {
-      fingerprint: fp,
-      privateKey: privKey,
-      publicKey: 'pub',
-      apiUrlEncrypted: 'enc',
-      apiUrlSalt: 'salt',
-      apiUrlIv: 'iv',
-    };
-
-    await saveAccount(account);
-    const retrieved = await getStoredPrivateKey(fp);
-    expect(retrieved).toBe(privKey);
+    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'old', publicKey: 'pub' });
+    await savePrivateKey(fp, privKey);
+    expect(await getStoredPrivateKey(fp)).toBe(privKey);
   });
 
   it('returns null for missing private key', async () => {
-    const retrieved = await getStoredPrivateKey('nonexistent');
-    expect(retrieved).toBeNull();
+    expect(await getStoredPrivateKey('nonexistent')).toBeNull();
   });
 });

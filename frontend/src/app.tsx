@@ -31,10 +31,34 @@ export function App() {
     session.isActive() ? 'main' : 'welcome'
   );
   const [transferParams, setTransferParams] = useState<TransferParams | null>(parseTransferParams);
+  const [restoring, setRestoring] = useState(!session.isActive() && !parseTransferParams());
   const [, setTick] = useState(0);
 
   useEffect(() => {
     return session.subscribe(() => setTick((t) => t + 1));
+  }, []);
+
+  // Zero local persistence: after a reload, ask the server (httpOnly session
+  // cookie) for the account record and wrapped key, into memory only.
+  useEffect(() => {
+    if (!restoring) return;
+    let cancelled = false;
+    (async () => {
+      const ok = await session.restoreFromServer();
+      if (cancelled) return;
+      if (ok) setRoute('main');
+      setRestoring(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [restoring]);
+
+  // Never leave an unlocked PGP key in memory when the page goes away.
+  useEffect(() => {
+    const onPageHide = () => session.clearPrivateKey();
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
   }, []);
 
   const goToSetup = useCallback(() => setRoute('setup'), []);
@@ -73,6 +97,10 @@ export function App() {
         />
       </div>
     );
+  }
+
+  if (restoring) {
+    return <div class="route-view"><div class="loading"><span class="spinner" /> Restoring session...</div></div>;
   }
 
   if (route === 'setup') {

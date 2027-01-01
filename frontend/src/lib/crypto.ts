@@ -29,19 +29,22 @@ async function argon2Config() {
 }
 
 /** Generate new ECC Curve25519 keypair, protected with the passphrase (Argon2id) */
-export async function generateKeyPair(passphrase: string): Promise<{
+export async function generateKeyPair(passphrase: string, email?: string): Promise<{
   publicKey: string;
   privateKey: string;
   fingerprint: string;
 }> {
   const config = await argon2Config();
   const openpgp = await getOpenPGP();
+  const userID = email?.trim()
+    ? { name: 'WebPass User', email: email.trim().toLowerCase() }
+    : { name: 'WebPass User' };
   const { privateKey, publicKey } = await openpgp.generateKey({
     type: 'ecc',
     // openpgp.js 6.3.x only exposes the legacy curve name in its public
     // types/API; v6 curve25519 key generation is not available yet upstream.
     curve: 'curve25519Legacy',
-    userIDs: [{ name: 'WebPass User' }],
+    userIDs: [userID],
     passphrase,
     format: 'armored',
     config,
@@ -51,6 +54,34 @@ export async function generateKeyPair(passphrase: string): Promise<{
   const fingerprint = pubKeyObj.getFingerprint().toUpperCase();
 
   return { publicKey, privateKey, fingerprint };
+}
+
+/**
+ * Read the email address embedded in a PGP key's primary user ID.
+ * Returns null when the key has no email (older WebPass keys).
+ */
+export async function getKeyEmail(keyData: string | Uint8Array): Promise<string | null> {
+  const openpgp = await getOpenPGP();
+  const isPrivate =
+    typeof keyData === 'string'
+      ? keyData.includes('BEGIN PGP PRIVATE KEY')
+      : (() => {
+          const text = new TextDecoder().decode(keyData.slice(0, 64));
+          return text.includes('PRIVATE KEY');
+        })();
+  const key =
+    typeof keyData === 'string'
+      ? isPrivate
+        ? await openpgp.readPrivateKey({ armoredKey: keyData })
+        : await openpgp.readKey({ armoredKey: keyData })
+      : isPrivate
+        ? await openpgp.readPrivateKey({ binaryKey: keyData })
+        : await openpgp.readKey({ binaryKey: keyData });
+  for (const uid of key.getUserIDs()) {
+    const match = uid.match(/<([^<>\s]+@[^<>\s]+)>/);
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
 }
 
 /** Read fingerprint from armored public key */

@@ -85,17 +85,24 @@ type RecoveryCode struct {
 }
 
 type User struct {
-	Fingerprint    string     `json:"fingerprint"`
-	PasswordHash   string     `json:"password_hash"`
-	PublicKey      string     `json:"public_key"`
-	TotpSecret     *string    `json:"totp_secret"`
-	TotpEnabled    *int64     `json:"totp_enabled"`
-	Created        *time.Time `json:"created"`
-	LoginTime      *time.Time `json:"login_time"`
-	LastActivity   *time.Time `json:"last_activity"`
-	GpgID          *string    `json:"gpg_id"`
-	SessionVersion int64      `json:"session_version"`
-	LastTotpStep   int64      `json:"last_totp_step"`
+	Fingerprint         string     `json:"fingerprint"`
+	PasswordHash        string     `json:"password_hash"`
+	PublicKey           string     `json:"public_key"`
+	TotpSecret          *string    `json:"totp_secret"`
+	TotpEnabled         *int64     `json:"totp_enabled"`
+	Created             *time.Time `json:"created"`
+	LoginTime           *time.Time `json:"login_time"`
+	LastActivity        *time.Time `json:"last_activity"`
+	GpgID               *string    `json:"gpg_id"`
+	SessionVersion      int64      `json:"session_version"`
+	LastTotpStep        int64      `json:"last_totp_step"`
+	Email               string     `json:"email"`
+	EncryptedPrivateKey string     `json:"encrypted_private_key"`
+	Label               string     `json:"label"`
+	SignEntries         int64      `json:"sign_entries"`
+	StrictSigning       int64      `json:"strict_signing"`
+	PolicyVersion       int64      `json:"policy_version"`
+	PolicyStrict        int64      `json:"policy_strict"`
 }
 
 type Visitor struct {

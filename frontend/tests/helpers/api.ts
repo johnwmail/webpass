@@ -7,6 +7,7 @@ const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
 
 export interface TestUser {
   fingerprint: string;
+  email?: string;
   password: string;
   publicKey: string;
   privateKey?: string;

@@ -55,10 +55,8 @@ test.describe('Change Password', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
 
-    // Click on the first (and only) account - storage was cleared in beforeEach
-    const accountItem = page.locator('.account-item').first();
-    await accountItem.waitFor({ state: 'visible', timeout: 10000 });
-    await accountItem.click({ timeout: 5000 });
+    // Zero local storage: enter the login email directly.
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
 
     // Wait for password input to be visible AND enabled
     const passwordInput = page.getByPlaceholder('Enter your login password');
@@ -85,8 +83,8 @@ test.describe('Change Password', () => {
 
     // Fill in wrong current password
     await page.getByPlaceholder('Enter current password').fill('wrong-password');
-    await page.getByPlaceholder('Enter new password').fill('newpass123');
-    await page.getByPlaceholder('Confirm new password').fill('newpass123');
+    await page.getByPlaceholder('Enter new password').fill('newpass123456');
+    await page.getByPlaceholder('Confirm new password').fill('newpass123456');
 
     // Submit
     await page.getByRole('button', { name: /Save New Password/i }).click();
@@ -109,7 +107,7 @@ test.describe('Change Password', () => {
 
     // Fill in mismatched passwords
     await page.getByPlaceholder('Enter current password').fill(testUser.password);
-    await page.getByPlaceholder('Enter new password').fill('newpass123');
+    await page.getByPlaceholder('Enter new password').fill('newpass123456');
     await page.getByPlaceholder('Confirm new password').fill('different-pass');
 
     // Submit
@@ -173,10 +171,8 @@ test.describe('Change Password', () => {
     await page.getByRole('button', { name: 'Lock Session' }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-    // Login with 2FA - click on the first (and only) account
-    const accountItem = page.locator('.account-item').first();
-    await accountItem.waitFor({ state: 'visible', timeout: 10000 });
-    await accountItem.click({ timeout: 5000 });
+    // Login with 2FA using the login email.
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
 
@@ -206,10 +202,7 @@ test.describe('Change Password', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
 
-    // Click on the first (and only) account - storage was cleared in beforeEach
-    const accountItem2 = page.locator('.account-item').first();
-    await accountItem2.waitFor({ state: 'visible', timeout: 10000 });
-    await accountItem2.click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
 
     // Wait for password input to be visible AND enabled
     const passwordInput = page.getByPlaceholder('Enter your login password');
@@ -282,10 +275,7 @@ test.describe('Change Password', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
 
-    // Click on the first (and only) account
-    const accountItem = page.locator('.account-item').first();
-    await accountItem.waitFor({ state: 'visible', timeout: 10000 });
-    await accountItem.click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
 
     // Wait for password input to be visible AND enabled
     const passwordInput = page.getByPlaceholder('Enter your login password');

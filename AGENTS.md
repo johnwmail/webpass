@@ -5,7 +5,7 @@
 WebPass is a zero-knowledge password manager with:
 - **Frontend**: Preact + TypeScript SPA (client-side PGP encryption)
 - **Backend**: Go HTTP API with SQLite storage
-- **Security**: All crypto in browser; server stores only encrypted blobs
+- **Security**: All crypto in browser; server stores encrypted blobs + the PGP-passphrase-protected private key; no persistent client-side storage
 - **Git Sync**: Manual push/pull to any Git repository (PGP-encrypted PAT)
 
 ## Code Layout
@@ -14,7 +14,8 @@ WebPass is a zero-knowledge password manager with:
 .
 ├── cmd/srv/main.go      # Binary entrypoint
 ├── srv/
-│   ├── server.go        # HTTP handlers + auth middleware
+│   ├── server.go        # HTTP handlers + auth/CSRF middleware
+│   ├── account.go       # Email login ID, /api/session, wrapped key + settings
 │   ├── git.go           # Git sync service (push, pull, reset)
 │   ├── keytransfer.go   # Temporary client-encrypted key transfer
 │   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
@@ -134,9 +135,11 @@ cd db && sqlc generate
 
 ## Authentication Flow
 
-1. **Setup**: User creates account → PGP keypair generated → public key + bcrypt hash stored
-2. **Login**: Password verified → JWT returned (5-min expiry)
-3. **2FA** (optional): TOTP code required after password verification
+1. **Setup**: User creates account → PGP keypair generated with the login email in its user ID → public key, bcrypt hash, unique lower-cased `email` and the passphrase-protected (Argon2id) wrapped private key are stored server-side via `POST /api`
+2. **Login**: `POST /api/login` verifies the password against the unique PGP key email (login ID) and returns the key `fingerprint`; a session-only httpOnly cookie is set. Password checks share a per-IP and per-identifier rate-limit budget
+3. **2FA** (optional): TOTP/recovery/passkey required after password verification; the fingerprint from step 2 identifies the account
+4. **Session restore**: `GET /api/session` returns email, public key, wrapped private key, label and signing flags into memory after reload. The browser writes no IndexedDB/localStorage/sessionStorage data; theme is memory-only; logout/page close discards everything
+5. **Cookies**: auth (`webpass_auth`, HttpOnly, Path=/api) and CSRF (`webpass_csrf`, Path=/) cookies are session-only (no Max-Age). All state-changing endpoints require the `X-CSRF-Token` header
 
 ## Registration
 
@@ -266,14 +269,14 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
 ## Entry Signing (opt-in integrity)
 
 - Entries are encrypted to the public key, which the server and a Git remote
- also know. `Account.signEntries` (IndexedDB, per device) makes the client
+ also know. `Account.signEntries` (in-memory session, persisted via server settings) makes the client
  sign-then-encrypt (`encryptBinary(text, publicKey, signingKey)`).
 - `decryptBinaryVerified(enc, key, publicKey, { requireSignature })` returns
  `valid` / `unsigned`; a present-but-invalid signature throws
  `InvalidSignatureError` and blocks the entry (always, even if signing is off).
  Unsigned entries only warn when signing is enabled, unless
  `requireSignature` is set, in which case they throw `UnsignedEntryError`.
-- `Account.strictSigning` (IndexedDB, per device; implies `signEntries`) is
+- `Account.strictSigning` (in-memory session, persisted via server settings; implies `signEntries`) is
  "strict mode": `useEntry` (view) and `EntryForm` (edit) pass
  `requireSignature: !!account.strictSigning`. Enabling it checks every entry
  (needs the unlocked key) and is refused while any entry is unsigned; turning
@@ -303,8 +306,8 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  after a failure) and `useEntry` / `EntryForm` call `awaitPolicySync()` before
  opening entries so a failed fetch is retried. `evaluatePolicy()` verifies
  against the account public key, requires the signed fingerprint and version
- to match, applies only a version greater than `Account.policyVersion`
- (anti-rollback, and never merges an older patch), and never relaxes on an
+ to match, rejects older versions (anti-rollback), re-applies strict flags if
+ the server-side settings mirror was tampered with, and never relaxes on an
  invalid, older, missing or unreachable policy (`policy-warning` banner
  instead). A strict policy sets `strictSigning` + `signEntries`; the per-device
  toggles are disabled while `Account.policyStrict` is set.
@@ -339,14 +342,23 @@ client-side re-wrap:
 
 - Decrypt the private key with the current passphrase, re-encrypt with
   `openpgp.encryptKey(newPassphrase)`, verify the fingerprint and decrypt the
-  new blob once before saving it to IndexedDB.
+  new blob once before saving it to the server (`PUT /api/{fp}/key`).
 - The key material, fingerprint, public key and entries are unchanged; no
-  server call and no re-encryption of entries.
+  entry re-encryption and the PGP passphrase never leaves the browser.
 - The login password is separate and unaffected.
 - Clear the cached private key after the change (the next unlock uses the new
   passphrase).
 - Other devices and previously exported `.asc` backups still use the old
   passphrase; re-export/update them. Cancel active device transfers first.
+
+## Zero Client-Side Persistence & Email Login ID
+
+- `users.email` is unique (case-insensitive partial index) and is the human login ID; `users.fingerprint` remains the PGP key identity used by all `/api/{fingerprint}/...` routes and Git sync.
+- New PGP keys embed the login email in their user ID (`generateKeyPair(passphrase, email)`); Setup validates imported keys have the matching email. Login accepts the email or, for legacy accounts, a fingerprint fallback.
+- `users.encrypted_private_key` stores the armored PGP private key already protected by the independent PGP passphrase (Argon2id). The server never sees the PGP passphrase or decrypted key.
+- `users.label`, `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
+- `client` 401 handling: `ApiClient.guardedFetch` only dispatches `session-expired` when the server's 401 error is a session-ending one (`unauthorized`/session expired/revoked); re-auth failures such as `invalid current password` return to the caller without logging out.
+- `policy.ts` treats the last verified signed policy as authoritative: if the server-side settings mirror is tampered with (e.g. strict mode disabled while the signed policy still says strict), `evaluatePolicy` re-applies the strict/signing flags.
 
 ## Security Rules
 
@@ -384,9 +396,11 @@ client-side re-wrap:
 - New accounts start with a random non-zero `session_version`, so a JWT from a
  deleted account never becomes valid again if the same fingerprint is
  re-registered.
-- Never send private keys to server
+- Never persist account, key or settings data in the browser (no IndexedDB/localStorage/sessionStorage); keep it in the in-memory session and restore from `GET /api/session`
+- Never send the PGP passphrase or an unencrypted private key to the server; only the passphrase-protected (Argon2id) wrapped key blob is stored
 - Authenticated API calls must go through `ApiClient.guardedFetch`: it dispatches
-  `session-expired` on 401 and refreshes the idle clock (`onActivity`) on success.
+  `session-expired` only for session-ending 401 responses (re-auth failures such as
+  `invalid current password` stay in the modal) and refreshes the idle clock (`onActivity`) on success.
   Raw `fetch` is only for unauthenticated endpoints (registration, version,
   logout); using it for an authenticated endpoint silently skips both.
 - Always validate JWT fingerprint matches request path

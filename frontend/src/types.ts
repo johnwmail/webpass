@@ -1,16 +1,28 @@
-// Stored in IndexedDB per fingerprint
+// Held in memory only for the active session; restored from GET /api/session.
 export interface Account {
   fingerprint: string;
-  privateKey: string;       // PGP armored (encrypted with PGP passphrase natively)
+  email: string;            // login ID (PGP key email)
+  privateKey: string;       // PGP armored, passphrase-protected (Argon2id)
   publicKey: string;        // PGP armored public key
-  apiUrlEncrypted: string;  // AES-GCM encrypted
-  apiUrlSalt: string;       // base64
-  apiUrlIv: string;         // base64
-  label?: string;           // optional friendly name
-  signEntries?: boolean;    // sign new/edited entries with the PGP key (this device)
-  strictSigning?: boolean;  // block unsigned entries on open/edit (implies signEntries; this device)
-  policyVersion?: number;   // highest account policy version seen on this device (anti-rollback)
+  label?: string;           // optional friendly name (stored on server)
+  signEntries?: boolean;    // sign new/edited entries with the PGP key
+  strictSigning?: boolean;  // block unsigned entries on open/edit (implies signEntries)
+  policyVersion?: number;   // highest account policy version applied (anti-rollback)
   policyStrict?: boolean;   // strict mode as set by the last verified account policy
+}
+
+/** Shape returned by GET /api/session and PUT /api/{fp}/settings. */
+export interface AccountSessionData {
+  fingerprint: string;
+  email: string;
+  public_key: string;
+  encrypted_private_key: string;
+  label: string;
+  sign_entries: boolean;
+  strict_signing: boolean;
+  policy_version: number;
+  policy_strict: boolean;
+  expires_at?: number;
 }
 
 // Entry metadata from API
@@ -36,7 +48,7 @@ export interface EntryContent {
   notes: string;
 }
 
-// Session state
+// Session state (in memory only; never persisted)
 export interface SessionState {
   fingerprint: string | null;
   expiresAt: number | null;

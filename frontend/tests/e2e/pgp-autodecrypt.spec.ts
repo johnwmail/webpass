@@ -24,6 +24,7 @@ test.describe('PGP Key Auto-Decrypt', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -37,13 +38,7 @@ test.describe('PGP Key Auto-Decrypt', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Unlock|Login|Sign In/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
     await page.waitForTimeout(1500);
 
     // Create first entry

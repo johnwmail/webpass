@@ -43,6 +43,7 @@ test.describe('Import Entries', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(accountA.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(accountA.password);
     await page.getByPlaceholder('Confirm your password').fill(accountA.password);
     await fillRegistrationCode(page, accountA.registrationCode);
@@ -56,13 +57,7 @@ test.describe('Import Entries', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login to Account A
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(accountA.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Create test entries in Account A
     await page.getByRole('button', { name: 'Entry' }).click();
@@ -157,6 +152,7 @@ test.describe('Import Entries', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(accountB.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(accountB.password);
     await page.getByPlaceholder('Confirm your password').fill(accountB.password);
     await fillRegistrationCode(page, accountB.registrationCode);
@@ -170,13 +166,7 @@ test.describe('Import Entries', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login to Account B
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(accountB.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Verify Account B has no entries yet
     await expect(page.getByText('No entries yet')).toBeVisible();

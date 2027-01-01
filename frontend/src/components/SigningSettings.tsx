@@ -78,19 +78,21 @@ export function SigningSettings() {
   const toggleSigning = async (next: boolean) => {
     setError('');
     setMessage('');
+    // Optimistic UI: the setting is persisted to the server, so keep the
+    // checkbox responsive and roll back if the request fails.
+    setEnabled(next);
+    if (!next) setStrict(false);
     try {
       if (next) {
         await updateAccount({ signEntries: true });
-        setEnabled(true);
-        setMessage('Entry signing enabled on this device. Use "Sign all entries" to sign existing entries.');
+        setMessage('Entry signing enabled. Use "Sign all entries" to sign existing entries.');
       } else {
         // Strict mode needs signing: without it new entries would be blocked.
         await updateAccount({ signEntries: false, strictSigning: false });
-        setEnabled(false);
-        setStrict(false);
-        setMessage('Entry signing disabled on this device (strict mode turned off too). Existing signatures are still verified.');
+        setMessage('Entry signing disabled (strict mode turned off too). Existing signatures are still verified.');
       }
     } catch (e: any) {
+      setEnabled(!next);
       setError(e?.message || 'Could not change the setting');
     }
   };
@@ -99,11 +101,12 @@ export function SigningSettings() {
     setError('');
     setMessage('');
     if (!next) {
+      setStrict(false);
       try {
         await updateAccount({ strictSigning: false });
-        setStrict(false);
         setMessage('Strict mode off. Unsigned entries open with a warning.');
       } catch (e: any) {
+        setStrict(true);
         setError(e?.message || 'Could not change the setting');
       }
       return;

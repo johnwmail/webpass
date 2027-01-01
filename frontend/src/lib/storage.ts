@@ -1,118 +1,98 @@
 import type { Account } from '../types';
+import { session } from './session';
 
-const DB_NAME = 'webpass';
-const DB_VERSION = 1;
-const STORE_NAME = 'accounts';
-const GIT_STORE_NAME = 'git_tokens';
-const KEYS_STORE_NAME = 'keys';
-
-function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION + 1);
-    request.onupgradeneeded = (event) => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'fingerprint' });
-      }
-      if (!db.objectStoreNames.contains(GIT_STORE_NAME)) {
-        db.createObjectStore(GIT_STORE_NAME, { keyPath: 'fingerprint' });
-      }
-      if (!db.objectStoreNames.contains(KEYS_STORE_NAME)) {
-        db.createObjectStore(KEYS_STORE_NAME, { keyPath: 'fingerprint' });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
+/**
+ * Account "storage" is memory-only. There is no IndexedDB, localStorage or
+ * sessionStorage persistence: the account record (including the wrapped
+ * private key) lives in the active session object and is restored from the
+ * server with GET /api/session after a reload. These helpers keep the existing
+ * call sites small while enforcing that invariant.
+ */
 
 export async function saveAccount(account: Account): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(account);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  const prev = session.account;
+  session.setAccount(account);
+  const api = session.api;
+  if (!api || !api.authenticated) return;
+  if (prev && prev.fingerprint !== account.fingerprint) return;
+
+  try {
+    if (!prev || prev.privateKey !== account.privateKey) {
+      await api.updateKey(account.privateKey);
+    }
+
+    const changed =
+      !prev ||
+      (prev.label || '') !== (account.label || '') ||
+      !!prev.signEntries !== !!account.signEntries ||
+      !!prev.strictSigning !== !!account.strictSigning ||
+      (prev.policyVersion ?? 0) !== (account.policyVersion ?? 0) ||
+      !!prev.policyStrict !== !!account.policyStrict;
+    if (changed) {
+      const data = await api.updateSettings({
+        label: account.label || '',
+        sign_entries: !!account.signEntries,
+        strict_signing: !!account.strictSigning,
+        policy_version: account.policyVersion ?? 0,
+        policy_strict: !!account.policyStrict,
+      });
+      // Keep the in-memory record in sync with server-normalized values.
+      session.setAccount({
+        ...account,
+        label: data.label || undefined,
+        signEntries: !!data.sign_entries,
+        strictSigning: !!data.strict_signing,
+        policyVersion: data.policy_version ?? 0,
+        policyStrict: !!data.policy_strict,
+      });
+    }
+  } catch (err) {
+    // Roll back the in-memory record if the server rejected the update.
+    if (prev) session.setAccount(prev);
+    throw err;
+  }
 }
 
-export async function getAccount(fingerprint: string): Promise<Account | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).get(fingerprint);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error);
-  });
+export async function getAccount(fingerprint?: string): Promise<Account | null> {
+  const account = session.account;
+  if (!account) return null;
+  if (fingerprint && account.fingerprint !== fingerprint) return null;
+  return account;
 }
 
 export async function listAccounts(): Promise<Account[]> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
+  return session.account ? [session.account] : [];
 }
 
 export async function deleteAccount(fingerprint: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).delete(fingerprint);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  if (session.account?.fingerprint === fingerprint) {
+    session.clear();
+  }
 }
 
-// Git token storage (encrypted with login password)
-// GIT_STORE_NAME is already defined at the top of the file
-
-export async function saveGitToken(
-  fingerprint: string,
-  encryptedToken: string,
-  salt: string,
-  iv: string
-): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(GIT_STORE_NAME, 'readwrite');
-    tx.objectStore(GIT_STORE_NAME).put({ fingerprint, encryptedToken, salt, iv });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+export async function getPublicKey(fingerprint?: string): Promise<string | null> {
+  if (fingerprint && session.account?.fingerprint !== fingerprint) return null;
+  return session.account?.publicKey ?? session.publicKey ?? null;
 }
 
-export async function getGitToken(fingerprint: string): Promise<{
-  encryptedToken: string;
-  salt: string;
-  iv: string;
-} | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(GIT_STORE_NAME, 'readonly');
-    const req = tx.objectStore(GIT_STORE_NAME).get(fingerprint);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error);
-  });
+export async function getStoredPrivateKey(fingerprint?: string): Promise<string | null> {
+  if (fingerprint && session.account?.fingerprint !== fingerprint) return null;
+  return session.account?.privateKey ?? null;
 }
 
-export async function deleteGitToken(fingerprint: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(GIT_STORE_NAME, 'readwrite');
-    tx.objectStore(GIT_STORE_NAME).delete(fingerprint);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+export async function savePublicKey(_fingerprint: string, publicKey: string): Promise<void> {
+  if (session.account) session.setAccount({ ...session.account, publicKey });
 }
 
-// --- AES-GCM encryption with PBKDF2 ---
+export async function savePrivateKey(_fingerprint: string, privateKey: string): Promise<void> {
+  if (session.account) session.setAccount({ ...session.account, privateKey });
+}
+
+// --- AES-GCM encryption with PBKDF2 (legacy helpers; no persistence) ---
 
 // OWASP-recommended PBKDF2-HMAC-SHA256 iteration count for new data.
 export const PBKDF2_ITERATIONS = 600000;
-// Previous releases used 100k; kept for decrypting existing accounts.
+// Previous releases used 100k; kept for decrypting existing data.
 export const LEGACY_PBKDF2_ITERATIONS = 100000;
 
 function bufToBase64(buf: ArrayBuffer): string {
@@ -194,8 +174,7 @@ export async function aesDecrypt(
 
 /**
  * Decrypt data that may have been encrypted with the previous (100k) iteration
- * count. Returns whether a legacy parameter set was used so callers can
- * transparently re-encrypt with the current parameters.
+ * count. Returns whether a legacy parameter set was used.
  */
 export async function aesDecryptWithFallback(
   encrypted: string,
@@ -214,86 +193,4 @@ export async function aesDecryptWithFallback(
       usedLegacyIterations: true,
     };
   }
-}
-
-// --- PGP Key storage ---
-
-export async function savePublicKey(fingerprint: string, publicKey: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(KEYS_STORE_NAME, 'readwrite');
-    tx.objectStore(KEYS_STORE_NAME).put({ fingerprint, publicKey });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-export async function getPublicKey(fingerprint: string): Promise<string | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    // Try KEYS_STORE first
-    const tx1 = db.transaction(KEYS_STORE_NAME, 'readonly');
-    const req1 = tx1.objectStore(KEYS_STORE_NAME).get(fingerprint);
-    req1.onsuccess = () => {
-      if (req1.result?.publicKey) {
-        resolve(req1.result.publicKey);
-        return;
-      }
-      
-      // Fall back to ACCOUNTS_STORE
-      const tx2 = db.transaction(STORE_NAME, 'readonly');
-      const req2 = tx2.objectStore(STORE_NAME).get(fingerprint);
-      req2.onsuccess = () => resolve(req2.result?.publicKey || null);
-      req2.onerror = () => reject(req2.error);
-    };
-    req1.onerror = () => {
-      // If KEYS_STORE doesn't exist or error, try ACCOUNTS_STORE
-      const tx2 = db.transaction(STORE_NAME, 'readonly');
-      const req2 = tx2.objectStore(STORE_NAME).get(fingerprint);
-      req2.onsuccess = () => resolve(req2.result?.publicKey || null);
-      req2.onerror = () => reject(req2.error);
-    };
-  });
-}
-
-export async function savePrivateKey(fingerprint: string, privateKey: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(KEYS_STORE_NAME, 'readwrite');
-    tx.objectStore(KEYS_STORE_NAME).put({ fingerprint, privateKey });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/**
- * Return the stored, passphrase-protected private key for an account.
- * Callers must still call decryptPrivateKey(key, passphrase) before use.
- */
-export async function getStoredPrivateKey(fingerprint: string): Promise<string | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    // Try KEYS_STORE first
-    const tx1 = db.transaction(KEYS_STORE_NAME, 'readonly');
-    const req1 = tx1.objectStore(KEYS_STORE_NAME).get(fingerprint);
-    req1.onsuccess = () => {
-      if (req1.result?.privateKey) {
-        resolve(req1.result.privateKey);
-        return;
-      }
-      
-      // Fall back to ACCOUNTS_STORE
-      const tx2 = db.transaction(STORE_NAME, 'readonly');
-      const req2 = tx2.objectStore(STORE_NAME).get(fingerprint);
-      req2.onsuccess = () => resolve(req2.result?.privateKey || null);
-      req2.onerror = () => reject(req2.error);
-    };
-    req1.onerror = () => {
-      // If KEYS_STORE doesn't exist or error, try ACCOUNTS_STORE
-      const tx2 = db.transaction(STORE_NAME, 'readonly');
-      const req2 = tx2.objectStore(STORE_NAME).get(fingerprint);
-      req2.onsuccess = () => resolve(req2.result?.privateKey || null);
-      req2.onerror = () => reject(req2.error);
-    };
-  });
 }

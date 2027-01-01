@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ApiClient } from '../lib/api';
-import { session } from '../lib/session';
-import { saveAccount, aesEncrypt } from '../lib/storage';
+import { session, accountFromSessionData } from '../lib/session';
 import { decryptKeyTransfer, inspectPrivateKey, computePairingProof } from '../lib/keyTransfer';
 import { Footer } from './Footer';
 import { Key, Shield, Lock } from 'lucide-preact';
@@ -42,6 +41,7 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
   const [serverConfirmed, setServerConfirmed] = useState(!crossOrigin);
 
   const finishLogin = (api: ApiClient, result: LoginResult) => {
+    api.authenticated = true;
     setClient(api);
     setLoginResult(result);
     setNeeds2fa(false);
@@ -160,19 +160,28 @@ export function TransferRestore({ apiUrl, fingerprint, token, secret, onComplete
       try {
         await client.redeemKeyTransfer(token);
         const info = await inspectPrivateKey(armoredKey);
-        const encryptedUrl = await aesEncrypt(apiUrl, password);
-        await saveAccount({
-          fingerprint,
-          privateKey: armoredKey,
-          publicKey: info.publicKey,
-          apiUrlEncrypted: encryptedUrl.encrypted,
-          apiUrlSalt: encryptedUrl.salt,
-          apiUrlIv: encryptedUrl.iv,
-        });
+        // Keep the server-side wrapped key in sync with the transferred key,
+        // then load the account into memory only.
+        try {
+          await client.updateKey(armoredKey);
+        } catch {
+          // The server may already hold this key; session restore below is authoritative.
+        }
+        let account;
+        try {
+          const data = await client.getSession();
+          account = accountFromSessionData(data);
+        } catch {
+          account = {
+            fingerprint,
+            email: '',
+            privateKey: armoredKey,
+            publicKey: info.publicKey,
+          };
+        }
         session.activate({
-          fingerprint,
           apiUrl,
-          publicKey: info.publicKey,
+          account: { ...account, privateKey: armoredKey, publicKey: info.publicKey },
           expiresAt: loginResult?.expires_at ?? null,
         });
         window.history.replaceState(null, '', window.location.pathname + window.location.search);

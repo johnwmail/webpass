@@ -1,4 +1,4 @@
-import type { EntryMeta } from '../types';
+import type { AccountSessionData, EntryMeta } from '../types';
 import type { KeyTransferEnvelope } from './keyTransfer';
 
 /** The server holds a policy with an equal or newer version (HTTP 409). */
@@ -177,11 +177,29 @@ export class ApiClient {
     const res = await fetch(url, init);
     if (res.status === 401) {
       if (this.authenticated) {
-        if (!this._sessionExpiredDispatched) {
-          this._sessionExpiredDispatched = true;
-          window.dispatchEvent(new CustomEvent('session-expired'));
+        // A 401 can also mean a re-auth check failed (e.g. wrong current
+        // password). Only a real session expiry ends the session; let the
+        // caller display credential errors without logging the user out.
+        let sessionEnded = true;
+        try {
+          const data = await res.clone().json();
+          const msg = String(data?.error || '').toLowerCase();
+          if (
+            msg &&
+            !/unauthorized|session expired|session revoked|missing auth cookie|invalid token/.test(msg)
+          ) {
+            sessionEnded = false;
+          }
+        } catch {
+          // Non-JSON 401: treat as an expired session (fail closed).
         }
-        throw new Error('Session expired');
+        if (sessionEnded) {
+          if (!this._sessionExpiredDispatched) {
+            this._sessionExpiredDispatched = true;
+            window.dispatchEvent(new CustomEvent('session-expired'));
+          }
+          throw new Error('Session expired');
+        }
       }
     } else {
       // Reset the flag on successful authenticated request
@@ -193,21 +211,29 @@ export class ApiClient {
   }
 
   /** POST /api — create user */
-  async setup(
-    password: string,
-    publicKey: string,
-    fingerprint: string,
-    registrationCode?: string
-  ): Promise<{ fingerprint: string }> {
+  async setup(params: {
+    password: string;
+    publicKey: string;
+    fingerprint: string;
+    email?: string;
+    encryptedPrivateKey?: string;
+    registrationCode?: string;
+  }): Promise<{ fingerprint: string }> {
     const headers = this.headers();
-    if (registrationCode) {
-      headers['X-Registration-Code'] = registrationCode;
+    if (params.registrationCode) {
+      headers['X-Registration-Code'] = params.registrationCode;
     }
     const res = await this.guardedFetch(this.url('/api'), {
       method: 'POST',
       headers: headers,
       credentials: 'include', // Send/receive cookies
-      body: JSON.stringify({ password, public_key: publicKey, fingerprint }),
+      body: JSON.stringify({
+        password: params.password,
+        public_key: params.publicKey,
+        fingerprint: params.fingerprint,
+        ...(params.email ? { email: params.email } : {}),
+        ...(params.encryptedPrivateKey ? { encrypted_private_key: params.encryptedPrivateKey } : {}),
+      }),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -253,6 +279,91 @@ export class ApiClient {
         }
       }
       throw new Error(errMsg);
+    }
+    return res.json();
+  }
+
+  /** POST /api/login — login with the PGP key email (login ID) */
+  async loginByIdentifier(
+    email: string,
+    password: string
+  ): Promise<{
+    fingerprint: string;
+    email?: string;
+    requires_2fa?: boolean;
+    totp?: boolean;
+    webauthn?: boolean;
+    expires_at?: number;
+  }> {
+    const res = await this.guardedFetch(this.url('/api/login'), {
+      method: 'POST',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ email, password }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let errMsg = `Login failed (${res.status})`;
+      try {
+        const err = JSON.parse(text);
+        errMsg = err.error || errMsg;
+      } catch {
+        if (res.status === 429) {
+          errMsg = 'Too many attempts. Please wait before trying again.';
+        } else if (text) {
+          errMsg = text;
+        }
+      }
+      throw new Error(errMsg);
+    }
+    this.refreshCsrfToken();
+    return res.json();
+  }
+
+  /** GET /api/session — restore the logged-in account into memory */
+  async getSession(): Promise<AccountSessionData> {
+    const res = await this.guardedFetch(this.url('/api/session'), {
+      headers: this.headers(),
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Session restore failed (${res.status})` }));
+      throw new Error(err.error || `Session restore failed (${res.status})`);
+    }
+    return res.json();
+  }
+
+  /** PUT /api/:fp/key — replace the wrapped private key on the server */
+  async updateKey(encryptedPrivateKey: string): Promise<void> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ encrypted_private_key: encryptedPrivateKey }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Key update failed (${res.status})` }));
+      throw new Error(err.error || `Key update failed (${res.status})`);
+    }
+  }
+
+  /** PUT /api/:fp/settings — persist account label/signing settings */
+  async updateSettings(settings: {
+    label?: string;
+    sign_entries?: boolean;
+    strict_signing?: boolean;
+    policy_version?: number;
+    policy_strict?: boolean;
+  }): Promise<AccountSessionData> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/settings`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify(settings),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Settings update failed (${res.status})` }));
+      throw new Error(err.error || `Settings update failed (${res.status})`);
     }
     return res.json();
   }

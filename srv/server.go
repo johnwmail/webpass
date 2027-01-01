@@ -216,6 +216,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Rate-limited routes (authentication endpoints)
 	mux.HandleFunc("POST /api", s.rateLimitMiddleware(s.handleCreateUser))
+	mux.HandleFunc("POST /api/login", s.rateLimitMiddleware(s.handleLoginByIdentifier))
 	mux.HandleFunc("POST /api/{fingerprint}/login", s.rateLimitMiddleware(s.handleLogin))
 	mux.HandleFunc("POST /api/{fingerprint}/login/2fa", s.rateLimitMiddleware(s.handleLogin2FA))
 	mux.HandleFunc("POST /api/{fingerprint}/login/webauthn/begin", s.rateLimitMiddleware(s.handleLoginWebAuthnBegin))
@@ -225,6 +226,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Authenticated routes. Endpoints that re-check the current password are
 	// additionally limited (failures only) so a stolen session cannot guess it.
+	mux.HandleFunc("GET /api/session", s.handleSession)
+	mux.HandleFunc("GET /api/{fingerprint}/key", s.requireAuth(s.handleGetKey))
+	mux.HandleFunc("PUT /api/{fingerprint}/key", s.requireAuth(s.handlePutKey))
+	mux.HandleFunc("PUT /api/{fingerprint}/settings", s.requireAuth(s.handlePutSettings))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.reauthRateLimit(s.handleTOTPSetup)))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.reauthRateLimit(s.handleTOTPConfirm)))
 	mux.HandleFunc("GET /api/{fingerprint}/totp/status", s.requireAuth(s.handleTOTPStatus))
@@ -620,11 +625,10 @@ const csrfTokenHeader = "X-CSRF-Token"
 // csrfTokenCookie is the name of the cookie holding the CSRF token
 const csrfTokenCookie = "webpass_csrf"
 
-// csrfTokenCookieMaxAge keeps the double-submit token alive across a long
-// browser session. It is not an authentication credential; the auth cookie
-// keeps its own, shorter lifetime. The SPA stays on one page while the auth
-// session expires and needs a fresh-enough CSRF token for the next login.
-const csrfTokenCookieMaxAge = 24 * time.Hour
+// Both auth and CSRF cookies are session cookies (no Max-Age/Expires): the
+// browser stores nothing persistently for WebPass. Closing the browser drops
+// them; a reload within the same browser session restores state from the
+// server via GET /api/session.
 
 // generateCSRFToken creates a random CSRF token
 func generateCSRFToken() string {
@@ -652,7 +656,6 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					HttpOnly: false,
 					Secure:   true,
 					SameSite: s.cookieSameSite(),
-					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
@@ -1159,7 +1162,6 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: s.cookieSameSite(),
-		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
 }
@@ -1279,9 +1281,11 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Password    string `json:"password"`
-		PublicKey   string `json:"public_key"`
-		Fingerprint string `json:"fingerprint"`
+		Password            string `json:"password"`
+		PublicKey           string `json:"public_key"`
+		Fingerprint         string `json:"fingerprint"`
+		Email               string `json:"email"`
+		EncryptedPrivateKey string `json:"encrypted_private_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1294,6 +1298,26 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if err := validatePassword(body.Password); err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	// New clients register with a login email and the wrapped private key so
+	// the browser never needs local persistence. Legacy API clients that omit
+	// both are still accepted; supplying only one is rejected.
+	var normEmail string
+	if body.Email != "" || body.EncryptedPrivateKey != "" {
+		if body.Email == "" || body.EncryptedPrivateKey == "" {
+			jsonError(w, "email and encrypted_private_key are required together", http.StatusBadRequest)
+			return
+		}
+		var err error
+		normEmail, err = normalizeEmail(body.Email)
+		if err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateWrappedPrivateKey(body.EncryptedPrivateKey); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// If registration is protected (TOTP secret set), validate registration code
@@ -1312,6 +1336,19 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		if !s.Registration.ValidateCode(code) {
 			slog.Warn("registration rejected: invalid code", "fingerprint", body.Fingerprint)
 			jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	if normEmail != "" {
+		// Check uniqueness only after the registration code so a protected
+		// server does not reveal whether an email is registered.
+		if _, err := s.Q.GetUserByEmail(r.Context(), normEmail); err == nil {
+			jsonError(w, "email already exists", http.StatusConflict)
+			return
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("lookup email before registration", "error", err)
+			jsonError(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -1340,12 +1377,18 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Q.CreateUser(r.Context(), dbgen.CreateUserParams{
-		Fingerprint:    fp,
-		PasswordHash:   string(hash),
-		PublicKey:      body.PublicKey,
-		GpgID:          &fp,
-		SessionVersion: sessionVersion,
+		Fingerprint:         fp,
+		PasswordHash:        string(hash),
+		PublicKey:           body.PublicKey,
+		GpgID:               &fp,
+		SessionVersion:      sessionVersion,
+		Email:               normEmail,
+		EncryptedPrivateKey: body.EncryptedPrivateKey,
 	}); err != nil {
+		if strings.Contains(err.Error(), "idx_users_email_lower") {
+			jsonError(w, "email already exists", http.StatusConflict)
+			return
+		}
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			jsonError(w, "user already exists", http.StatusConflict)
 			return
@@ -1589,7 +1632,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: false,
 		Secure:   true,
 		SameSite: s.cookieSameSite(),
-		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
 	if s.frontendOrigin != "" {
