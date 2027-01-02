@@ -91,8 +91,8 @@ func loadSecretBox(dbPath string, jwtKey []byte) (*SecretBox, error) {
 	}
 
 	return nil, fmt.Errorf("DATA_ENCRYPTION_KEY is required for a persistent database; " +
-		"supply it from an external secret/environment (generate with: openssl rand -hex 32). " +
-		"Do not store it next to the database or in the same backup.")
+		"supply it from an external secret/environment (generate with: openssl rand -hex 32); " +
+		"do not store it next to the database or in the same backup")
 }
 
 func parseEncryptionKey(raw string) ([]byte, error) {
