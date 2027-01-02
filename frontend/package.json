@@ -21,8 +21,8 @@
   "dependencies": {
     "@simplewebauthn/browser": "^14.2.0",
     "fflate": "^0.8.4",
-    "lucide-preact": "^1.95.0",
-    "openpgp": "^6.3.3",
+    "lucide-preact": "^1.97.0",
+    "openpgp": "^6.4.0",
     "otpauth": "^9.6.0",
     "preact": "^11.3.0",
     "qrcode": "^1.5.4"
