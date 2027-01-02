@@ -142,8 +142,8 @@ test.describe('Settings', () => {
     await page.getByRole('button', { name: 'Lock Session' }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-    // Login with password
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    // Login with email + password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
 
@@ -162,28 +162,20 @@ test.describe('Settings', () => {
     await expect(page.getByText('Select an entry or create a new one')).toBeVisible();
   });
 
-  test('clear local data - cancel', async ({ page }) => {
+  test('settings reports that nothing is stored in the browser', async ({ page }) => {
     testUser = await generateTestUser();
     await registerAndLogin(page, testUser);
 
-    // Open settings
     await page.getByRole('button', { name: /Settings/i }).click();
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Scroll to danger zone using heading
     await page.getByRole('heading', { name: 'Danger Zone' }).scrollIntoViewIfNeeded();
-
-    // Click clear local data button
-    await page.getByRole('button', { name: /Clear Local Data/i }).click();
-
-    // Passphrase prompt dialog should appear
-    await page.getByText('Enter your PGP passphrase', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Click the first cancel button (in the passphrase prompt)
-    await page.getByRole('button', { name: 'Cancel' }).first().click();
-
-    // Modal should still be open
-    await expect(page.getByText('Settings', { exact: false })).toBeVisible();
+    await expect(page.getByTestId('no-local-storage-note')).toBeVisible();
+    const stored = await page.evaluate(async () => ({
+      local: localStorage.length,
+      session: sessionStorage.length,
+      dbs: (indexedDB.databases ? (await indexedDB.databases()).length : 0),
+    }));
+    expect(stored).toEqual({ local: 0, session: 0, dbs: 0 });
   });
 
   test('delete account - cancel', async ({ page }) => {
@@ -265,7 +257,7 @@ test.describe('Settings', () => {
     await expect(input).toBeFocused();
 
     // Enter account name
-    await input.fill('test-account@example.com');
+    await input.fill('test-account');
 
     // Click save button (checkmark)
     await page.getByRole('button', { name: '✓' }).click();
@@ -274,7 +266,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('test-account@example.com')).toBeVisible();
+    await expect(page.getByText('test-account')).toBeVisible();
 
     // Close and reopen settings to verify persistence
     await page.getByRole('button', { name: '✕' }).click();
@@ -284,7 +276,7 @@ test.describe('Settings', () => {
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
 
     // Verify account name persists
-    await expect(page.getByText('test-account@example.com')).toBeVisible();
+    await expect(page.getByText('test-account')).toBeVisible();
   });
 
   test('edit account name - cancel with escape key', async ({ page }) => {
@@ -301,7 +293,7 @@ test.describe('Settings', () => {
     // Enter account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('should-not-save@example.com');
+    await input.fill('should-not-save');
 
     // Press Escape to cancel
     await input.press('Escape');
@@ -325,7 +317,7 @@ test.describe('Settings', () => {
     // Enter account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('keyboard-user@example.com');
+    await input.fill('keyboard-user');
 
     // Press Enter to save
     await input.press('Enter');
@@ -334,7 +326,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('keyboard-user@example.com')).toBeVisible();
+    await expect(page.getByText('keyboard-user')).toBeVisible();
   });
 
   test('edit existing account name', async ({ page }) => {
@@ -349,7 +341,8 @@ test.describe('Settings', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Enter account name and password
-    await page.getByPlaceholder('e.g., Personal, Work, etc.').fill('original-name@example.com');
+    await page.getByPlaceholder('e.g., Personal, Work, etc.').fill('original-name');
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -363,20 +356,14 @@ test.describe('Settings', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Open settings
     await page.getByRole('button', { name: /Settings/i }).click();
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
 
     // Verify original account name is displayed
-    await expect(page.getByText('original-name@example.com')).toBeVisible();
+    await expect(page.getByText('original-name')).toBeVisible();
 
     // Click edit button
     await page.getByRole('button', { name: /Edit account name/i }).click();
@@ -384,7 +371,7 @@ test.describe('Settings', () => {
     // Change account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('updated-name@example.com');
+    await input.fill('updated-name');
 
     // Click save
     await page.getByRole('button', { name: '✓' }).click();
@@ -393,69 +380,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('updated-name@example.com')).toBeVisible();
-  });
-
-  test('clear local data only', async ({ page }) => {
-    testUser = await generateTestUser();
-    const pgpPassphrase = `pgp-pass-${Date.now()}`;
-
-    // Register and login
-    await page.goto('/');
-    await page.getByRole('button', { name: /Get Started/i }).click();
-    await page.waitForSelector('input[type="url"]', { timeout: 5000 });
-    await page.getByRole('button', { name: /Next/i }).first().click();
-    await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
-    await page.getByPlaceholder('Confirm your password').fill(testUser.password);
-    await fillRegistrationCode(page, testUser.registrationCode);
-    await page.getByRole('button', { name: 'Next' }).click();
-    await page.getByText('PGP Key', { exact: false }).waitFor({ timeout: 5000 });
-
-    await page.getByPlaceholder('Choose a PGP passphrase').fill(pgpPassphrase);
-    await page.getByPlaceholder('Confirm your PGP passphrase').fill(pgpPassphrase);
-    await page.getByRole('button', { name: /Generate Keypair/i }).click();
-    await page.getByText('Key ready!', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Next/i }).last().click();
-    await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
-    await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Verify account is listed
-    await expect(page.locator('.account-item')).toHaveCount(1);
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-    // Open settings
-    await page.getByRole('button', { name: /Settings/i }).click();
-    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Scroll to danger zone
-    await page.getByRole('heading', { name: 'Danger Zone' }).scrollIntoViewIfNeeded();
-
-    // Click clear local data button
-    await page.getByRole('button', { name: /Clear Local Data/i }).click();
-
-    // Passphrase prompt dialog should appear
-    await page.getByText('Enter your PGP passphrase', { exact: false }).waitFor({ timeout: 10000 });
-
-    // Enter the PGP passphrase
-    await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
-
-    // Click confirm button
-    await page.getByRole('button', { name: /Confirm/i }).last().click();
-
-    // Wait for success message and redirect to welcome page
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
-
-    // Account should no longer be listed (local data cleared)
-    await expect(page.locator('.account-item')).toHaveCount(0);
+    await expect(page.getByText('updated-name')).toBeVisible();
   });
 
   test('full account deletion', async ({ page }) => {
@@ -469,6 +394,7 @@ test.describe('Settings', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -482,13 +408,7 @@ test.describe('Settings', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Open settings
     await page.getByRole('button', { name: /Settings/i }).click();
@@ -515,7 +435,7 @@ test.describe('Settings', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
 
-    // Account should no longer be listed
-    await expect(page.locator('.account-item')).toHaveCount(0);
+    // The session is cleared and the login form is shown again.
+    await expect(page.getByPlaceholder('you@example.com')).toBeVisible();
   });
 });

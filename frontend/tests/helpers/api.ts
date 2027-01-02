@@ -7,6 +7,7 @@ const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:18080';
 
 export interface TestUser {
   fingerprint: string;
+  email?: string;
   password: string;
   publicKey: string;
   privateKey?: string;
@@ -47,7 +48,7 @@ function getCookieHeader(fingerprint: string): string | undefined {
  */
 export async function ensureCsrfCookie(user: TestUser): Promise<void> {
   // Make a simple GET request to get a CSRF cookie
-  // Use the checkUserExists endpoint which returns 200 or 404 but still sets cookies
+  // A safe GET that sets the CSRF cookie even when the user does not exist yet.
   try {
     const headers: Record<string, string> = {};
     const cookieHeader = getCookieHeader(user.fingerprint);

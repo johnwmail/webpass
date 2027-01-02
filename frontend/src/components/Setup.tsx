@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
-import { generateKeyPair, getFingerprint, decryptPrivateKey } from '../lib/crypto';
-import { aesEncrypt, saveAccount } from '../lib/storage';
+import { generateKeyPair, getFingerprint, getKeyEmail, decryptPrivateKey } from '../lib/crypto';
 import { ApiClient } from '../lib/api';
-import { session } from '../lib/session';
+import { session, accountFromSessionData } from '../lib/session';
+import { generateDek, wrapDekWithPassword, sealString } from '../lib/vault';
 import QRCode from 'qrcode';
 import { Footer } from './Footer';
 import { Shield, Key, Lock, Check, AlertTriangle, ArrowRight, ArrowLeft } from 'lucide-preact';
@@ -21,6 +21,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
   const [apiUrl, setApiUrl] = useState('');
   const [urlTesting, setUrlTesting] = useState(false);
 
+  const [email, setEmail] = useState('');
   const [accountName, setAccountName] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginPasswordConfirm, setLoginPasswordConfirm] = useState('');
@@ -102,7 +103,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
     }
     setLoading(true);
     try {
-      const result = await generateKeyPair(pgpPassphrase);
+      const result = await generateKeyPair(pgpPassphrase, email.trim().toLowerCase());
       setPublicKey(result.publicKey);
       setPrivateKey(result.privateKey);
       setFingerprint(result.fingerprint);
@@ -138,6 +139,14 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       }
       
       const fp = await getFingerprint(pubKey);
+      const keyEmail = await getKeyEmail(privKeyArmored);
+      const enteredEmail = email.trim().toLowerCase();
+      if (!keyEmail) {
+        throw new Error('This key has no email user ID. Use a key with an email or generate a new key.');
+      }
+      if (keyEmail !== enteredEmail) {
+        throw new Error(`This key belongs to ${keyEmail}, not ${enteredEmail}.`);
+      }
       setPublicKey(pubKey);
       setPrivateKey(privKeyArmored);
       setFingerprint(fp);
@@ -164,17 +173,32 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
     try {
       const url = apiUrl.replace(/\/+$/, '');
       const api = new ApiClient(url);
+      const normalizedEmail = email.trim().toLowerCase();
       api.fingerprint = fingerprint;
 
-      let loginResult: { requires_2fa?: boolean; expires_at?: number } | null = null;
+      let loginResult: { fingerprint?: string; requires_2fa?: boolean; expires_at?: number } | null = null;
       let existingUser = false;
-      let isNewUser = false;
 
-      // Step 1: Try to create user on backend FIRST (before saving to IndexedDB)
+      // Step 1: Try to create user on backend FIRST. The LUKS-like master key
+      // (DEK) is wrapped with the login password; the PGP-passphrase-protected
+      // private key is sealed with that DEK. Nothing is kept in this browser.
+      const dek = generateDek();
+      const wrappedDek = await wrapDekWithPassword(dek, loginPassword);
+      const sealedPrivateKey = await sealString(privateKey, dek);
       try {
-        await api.setup(loginPassword, publicKey, fingerprint, registrationCode || undefined);
-        loginResult = await api.login(loginPassword);
-        isNewUser = true;
+        await api.setup({
+          password: loginPassword,
+          publicKey,
+          fingerprint,
+          email: normalizedEmail,
+          encryptedPrivateKey: sealedPrivateKey,
+          wrappedDek,
+          label: accountName.trim() || undefined,
+          registrationCode: registrationCode || undefined,
+        });
+        loginResult = await api.loginByIdentifier(normalizedEmail, loginPassword);
+        api.fingerprint = loginResult.fingerprint || fingerprint;
+        api.authenticated = true;
       } catch (e: any) {
         const msg = e?.message || '';
         if (/registration is disabled/i.test(msg)) {
@@ -192,15 +216,16 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
           setLoading(false);
           return;
         }
-        if (!/user already exists/i.test(msg)) {
+        if (!/user already exists|email already exists/i.test(msg)) {
           throw e;
         }
         // User already exists - try to login with provided password
         existingUser = true;
         try {
-          loginResult = await api.login(loginPassword);
+          loginResult = await api.loginByIdentifier(normalizedEmail, loginPassword);
+          api.fingerprint = loginResult.fingerprint || fingerprint;
+          api.authenticated = true;
         } catch (loginErr: any) {
-          // Login failed - password doesn't match existing account
           setError('This account already exists with a different password. Please use the original password to access your existing data.');
           setLoading(false);
           return;
@@ -210,50 +235,43 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
       setLoginExpiresAt(loginResult?.expires_at ?? null);
 
       if (loginResult?.requires_2fa) {
-        // 2FA required - save account to IndexedDB first (backend user already exists)
-        // User will complete login on the login page with 2FA code
-        const encrypted = await aesEncrypt(url, loginPassword);
-        await saveAccount({
-          fingerprint,
-          privateKey,
-          publicKey,
-          apiUrlEncrypted: encrypted.encrypted,
-          apiUrlSalt: encrypted.salt,
-          apiUrlIv: encrypted.iv,
-          label: accountName.trim() || undefined,
-        });
+        // 2FA required: finish login on the Welcome page with email + password.
         session.clear();
         onComplete();
+        setLoading(false);
         return;
       }
 
-      if (loginResult) {
-        // Save account to IndexedDB (both new and existing users on this client)
-        const encrypted = await aesEncrypt(url, loginPassword);
-        await saveAccount({
-          fingerprint,
-          privateKey,
-          publicKey,
-          apiUrlEncrypted: encrypted.encrypted,
-          apiUrlSalt: encrypted.salt,
-          apiUrlIv: encrypted.iv,
-          label: accountName.trim() || undefined,
-        });
-
-        if (existingUser) {
-          session.activate({
-            fingerprint,
-            apiUrl: url,
-            publicKey,
-            expiresAt: loginResult?.expires_at ?? null,
-          });
-          onAuthenticated();
+      if (existingUser) {
+        // Importing a key for an existing account: it must be the same PGP
+        // key (fingerprint) so the server cannot be pointed at another key.
+        if ((loginResult?.fingerprint || fingerprint) !== fingerprint) {
+          setError('This email is already registered with a different PGP key.');
+          setLoading(false);
           return;
         }
-
-        setSetupApi(api);
+        const data = await api.getSession();
+        session.activate({
+          apiUrl: url,
+          account: accountFromSessionData(data),
+          expiresAt: loginResult?.expires_at ?? data.expires_at ?? null,
+        });
+        // Unlock (or migrate) the account DEK with the login password, then
+        // store the imported key sealed with the DEK.
+        await session.ensureVault(loginPassword);
+        await session.updatePrivateKey(privateKey);
+        if (accountName.trim()) {
+          await api.updateSettings({ label: accountName.trim() });
+          if (session.account) {
+            session.setAccount({ ...session.account, label: accountName.trim() });
+          }
+        }
+        onAuthenticated();
+        setLoading(false);
+        return;
       }
 
+      setSetupApi(api);
       setStep(4);
     } catch (e: any) {
       setError(e.message || 'Setup failed');
@@ -299,7 +317,9 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
   }, [step, setupApi]);
 
   const canProceedStep1 = apiUrl.trim().length > 0;
-  const canProceedStep2 = loginPassword.length >= 1 && loginPassword === loginPasswordConfirm;
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const accountNameValid = !accountName.includes('@');
+  const canProceedStep2 = emailValid && accountNameValid && loginPassword.length >= 1 && loginPassword === loginPasswordConfirm;
   const canProceedStep3 = keyReady;
 
   const handleStep1Next = async () => {
@@ -383,9 +403,23 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
               </div>
 
               <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 20px; line-height: 1.6;">
-                This password is used for server authentication and to encrypt your API URL locally.
-                It is separate from your PGP passphrase.
+                Your login email is your PGP key email and login ID. The login password authenticates
+                to the server and is separate from your PGP passphrase. Nothing is stored in this browser.
               </p>
+              <div class="field">
+                <label class="label">Login Email</label>
+                <input
+                  class="input"
+                  type="email"
+                  value={email}
+                  onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                  placeholder="you@example.com"
+                  autocomplete="email"
+                />
+                <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
+                  Used to sign in and embedded as the email in your PGP key.
+                </p>
+              </div>
               <div class="field">
                 <label class="label">Account Name (optional)</label>
                 <input
@@ -397,8 +431,9 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                   autocomplete="off"
                 />
                 <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
-                  A friendly name to help you identify this account. You can leave it blank to use the fingerprint.
+                  Optional unique login ID. You can sign in with this name or your email; it cannot contain @.
                 </p>
+                {!accountNameValid && <p class="error-msg">Account name must not contain @</p>}
               </div>
               <div class="field">
                 <label class="label">Login Password</label>
@@ -660,6 +695,10 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                   <span class="value-text">{apiUrl}</span>
                 </div>
                 <div class="settings-row">
+                  <span class="label-text">Login Email</span>
+                  <span class="value-text">{email.trim().toLowerCase()}</span>
+                </div>
+                <div class="settings-row">
                   <span class="label-text">Fingerprint</span>
                   <span class="value-text">{formatFp(fingerprint)}</span>
                 </div>
@@ -768,22 +807,22 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                 <button
                   class="btn btn-primary"
                   onClick={async () => {
-                    // For new users, save session data and redirect to welcome page
-                    // so the account is listed for future logins
-                    if (setupApi) {
-                      // Activate session temporarily to save account data
-                      session.activate({
-                        fingerprint,
-                        apiUrl: setupApi.baseUrl,
-                        publicKey,
-                        expiresAt: loginExpiresAt,
-                      });
-                      // Small delay to ensure session state is saved
-                      await new Promise(resolve => setTimeout(resolve, 50));
-                      // Redirect to welcome page where account will be listed
-                      onComplete();
-                    } else {
-                      onComplete();
+                    try {
+                      if (setupApi) {
+                        setupApi.authenticated = true;
+                        const data = await setupApi.getSession();
+                        session.activate({
+                          apiUrl: setupApi.baseUrl,
+                          account: accountFromSessionData(data),
+                          expiresAt: loginExpiresAt ?? data.expires_at ?? null,
+                        });
+                        await session.ensureVault(loginPassword);
+                        onAuthenticated();
+                      } else {
+                        onComplete();
+                      }
+                    } catch (e: any) {
+                      setError(e.message || 'Setup failed');
                     }
                   }}
                 >

@@ -120,7 +120,38 @@ export async function evaluatePolicy(
   // The version the server reports must match the signed one.
   if (policy.version !== server.version) return { kind: 'invalid' };
   if (policy.version < seen) return { kind: 'rollback' };
-  if (policy.version === seen) return { kind: 'unchanged' };
+  if (policy.version === seen) {
+    // The signed policy is authoritative. If a server-side settings record
+    // was tampered with (e.g. strict mode turned off while policy_strict is
+    // still true), re-apply the policy rather than trusting the mirror.
+    if (policy.strict) {
+      if (account.policyStrict === true && account.strictSigning && account.signEntries) {
+        return { kind: 'unchanged' };
+      }
+      return {
+        kind: 'applied',
+        strict: true,
+        patch: {
+          policyVersion: policy.version,
+          policyStrict: true,
+          strictSigning: true,
+          signEntries: true,
+        },
+      };
+    }
+    if (account.policyStrict === true) {
+      return {
+        kind: 'applied',
+        strict: false,
+        patch: {
+          policyVersion: policy.version,
+          policyStrict: false,
+          strictSigning: false,
+        },
+      };
+    }
+    return { kind: 'unchanged' };
+  }
 
   const patch: Partial<Account> = {
     policyVersion: policy.version,

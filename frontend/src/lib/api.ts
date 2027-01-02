@@ -1,5 +1,4 @@
-import type { EntryMeta } from '../types';
-import type { KeyTransferEnvelope } from './keyTransfer';
+import type { AccountSessionData, EntryMeta } from '../types';
 
 /** The server holds a policy with an equal or newer version (HTTP 409). */
 export class PolicyConflictError extends Error {
@@ -177,11 +176,29 @@ export class ApiClient {
     const res = await fetch(url, init);
     if (res.status === 401) {
       if (this.authenticated) {
-        if (!this._sessionExpiredDispatched) {
-          this._sessionExpiredDispatched = true;
-          window.dispatchEvent(new CustomEvent('session-expired'));
+        // A 401 can also mean a re-auth check failed (e.g. wrong current
+        // password). Only a real session expiry ends the session; let the
+        // caller display credential errors without logging the user out.
+        let sessionEnded = true;
+        try {
+          const data = await res.clone().json();
+          const msg = String(data?.error || '').toLowerCase();
+          if (
+            msg &&
+            !/unauthorized|session expired|session revoked|missing auth cookie|invalid token/.test(msg)
+          ) {
+            sessionEnded = false;
+          }
+        } catch {
+          // Non-JSON 401: treat as an expired session (fail closed).
         }
-        throw new Error('Session expired');
+        if (sessionEnded) {
+          if (!this._sessionExpiredDispatched) {
+            this._sessionExpiredDispatched = true;
+            window.dispatchEvent(new CustomEvent('session-expired'));
+          }
+          throw new Error('Session expired');
+        }
       }
     } else {
       // Reset the flag on successful authenticated request
@@ -193,21 +210,33 @@ export class ApiClient {
   }
 
   /** POST /api — create user */
-  async setup(
-    password: string,
-    publicKey: string,
-    fingerprint: string,
-    registrationCode?: string
-  ): Promise<{ fingerprint: string }> {
+  async setup(params: {
+    password: string;
+    publicKey: string;
+    fingerprint: string;
+    email?: string;
+    encryptedPrivateKey?: string;
+    wrappedDek?: string;
+    label?: string;
+    registrationCode?: string;
+  }): Promise<{ fingerprint: string }> {
     const headers = this.headers();
-    if (registrationCode) {
-      headers['X-Registration-Code'] = registrationCode;
+    if (params.registrationCode) {
+      headers['X-Registration-Code'] = params.registrationCode;
     }
     const res = await this.guardedFetch(this.url('/api'), {
       method: 'POST',
       headers: headers,
       credentials: 'include', // Send/receive cookies
-      body: JSON.stringify({ password, public_key: publicKey, fingerprint }),
+      body: JSON.stringify({
+        password: params.password,
+        public_key: params.publicKey,
+        fingerprint: params.fingerprint,
+        ...(params.email ? { email: params.email } : {}),
+        ...(params.encryptedPrivateKey ? { encrypted_private_key: params.encryptedPrivateKey } : {}),
+        ...(params.wrappedDek ? { wrapped_dek: params.wrappedDek } : {}),
+        ...(params.label ? { label: params.label } : {}),
+      }),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -229,30 +258,101 @@ export class ApiClient {
     return res.json();
   }
 
-  /** GET /api/:fingerprint — check if user exists */
-  async checkUserExists(fingerprint: string): Promise<{ exists: boolean; public_key?: string }> {
-    const res = await fetch(this.url(`/api/${fingerprint}`), {
-      credentials: 'include', // Send/receive cookies
+  /** POST /api/login — login with the login email or account name */
+  async loginByIdentifier(
+    email: string,
+    password: string
+  ): Promise<{
+    fingerprint: string;
+    email?: string;
+    requires_2fa?: boolean;
+    totp?: boolean;
+    webauthn?: boolean;
+    expires_at?: number;
+  }> {
+    const res = await this.guardedFetch(this.url('/api/login'), {
+      method: 'POST',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ email, password }),
     });
-    if (res.status === 404) {
-      throw new Error(`User not found (${res.status})`);
-    }
     if (!res.ok) {
-      // Try to parse JSON error, fallback to text for HTML responses
       const text = await res.text().catch(() => '');
-      let errMsg = `Request failed (${res.status})`;
+      let errMsg = `Login failed (${res.status})`;
       try {
         const err = JSON.parse(text);
         errMsg = err.error || errMsg;
       } catch {
-        // Response was not JSON (e.g., HTML error page)
-        if (res.status === 404) {
-          errMsg = 'User not found';
-        } else if (res.status === 401) {
-          errMsg = 'Unauthorized';
+        if (res.status === 429) {
+          errMsg = 'Too many attempts. Please wait before trying again.';
+        } else if (text) {
+          errMsg = text;
         }
       }
       throw new Error(errMsg);
+    }
+    this.refreshCsrfToken();
+    return res.json();
+  }
+
+  /** GET /api/session — restore the logged-in account into memory */
+  async getSession(): Promise<AccountSessionData> {
+    const res = await this.guardedFetch(this.url('/api/session'), {
+      headers: this.headers(),
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Session restore failed (${res.status})` }));
+      throw new Error(err.error || `Session restore failed (${res.status})`);
+    }
+    return res.json();
+  }
+
+  /** PUT /api/:fp/key — replace the wrapped private key on the server */
+  async updateKey(encryptedPrivateKey: string): Promise<void> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ encrypted_private_key: encryptedPrivateKey }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Key update failed (${res.status})` }));
+      throw new Error(err.error || `Key update failed (${res.status})`);
+    }
+  }
+
+  /** PUT /api/:fp/dek — replace the login-password-wrapped data key */
+  async updateDek(wrappedDek: string): Promise<void> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/dek`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify({ wrapped_dek: wrappedDek }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `DEK update failed (${res.status})` }));
+      throw new Error(err.error || `DEK update failed (${res.status})`);
+    }
+  }
+
+  /** PUT /api/:fp/settings — persist account label/signing settings */
+  async updateSettings(settings: {
+    label?: string;
+    sign_entries?: boolean;
+    strict_signing?: boolean;
+    policy_version?: number;
+    policy_strict?: boolean;
+  }): Promise<AccountSessionData> {
+    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/settings`), {
+      method: 'PUT',
+      headers: this.headers(),
+      credentials: 'include',
+      body: JSON.stringify(settings),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `Settings update failed (${res.status})` }));
+      throw new Error(err.error || `Settings update failed (${res.status})`);
     }
     return res.json();
   }
@@ -541,132 +641,6 @@ export class ApiClient {
     }
   }
 
-  /** POST /api/:fp/key-transfer — create a short-lived key transfer */
-  async createKeyTransfer(envelope: KeyTransferEnvelope, approvalHash: string): Promise<{ token: string; challenge: string; expires_at: string }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ envelope, approval_hash: approvalHash }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Key transfer failed (${res.status})` }));
-      throw new Error(err.error || `Key transfer failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** POST /api/:fp/key-transfer/envelope — fetch ciphertext (needs the link token) to verify the pairing code */
-  async fetchKeyTransferEnvelope(token: string): Promise<{ envelope: KeyTransferEnvelope; challenge: string }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/envelope`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ token }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Key transfer fetch failed (${res.status})` }));
-      throw new Error(err.error || `Key transfer fetch failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** POST /api/:fp/key-transfer/request — prove the pairing code and request approval */
-  async requestKeyTransfer(token: string, proof: string): Promise<{ status: string }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/request`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ token, proof }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Key transfer request failed (${res.status})` }));
-      throw new Error(err.error || `Key transfer request failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** POST /api/:fp/key-transfer/approve — source device approval (needs the approval secret) */
-  async approveKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/approve`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ approval_secret: approvalSecret }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Approve failed (${res.status})` }));
-      throw new Error(err.error || `Approve failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** POST /api/:fp/key-transfer/deny — source device rejection */
-  async denyKeyTransfer(approvalSecret: string): Promise<{ status: string }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/deny`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ approval_secret: approvalSecret }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Deny failed (${res.status})` }));
-      throw new Error(err.error || `Deny failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** POST /api/:fp/key-transfer/redeem — claim the encrypted key envelope */
-  async redeemKeyTransfer(token: string): Promise<{ envelope: KeyTransferEnvelope }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/redeem`), {
-      method: 'POST',
-      headers: this.headers(),
-      credentials: 'include',
-      body: JSON.stringify({ token }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `Key transfer failed (${res.status})` }));
-      throw new Error(err.error || `Key transfer failed (${res.status})`);
-    }
-    return res.json();
-  }
-
-  /** DELETE /api/:fp/key-transfer — revoke the active transfer */
-  async revokeKeyTransfer(): Promise<void> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer`), {
-      method: 'DELETE',
-      headers: this.headers(),
-      credentials: 'include',
-    });
-    if (!res.ok) {
-      throw new Error(`Revoke key transfer failed (${res.status})`);
-    }
-  }
-
-  /** GET /api/:fp/key-transfer/status */
-  async keyTransferStatus(): Promise<{
-    active: boolean;
-    requested: boolean;
-    requested_at: string | null;
-    requested_ip: string;
-    requested_user_agent: string;
-    requested_proof: string;
-    challenge: string;
-    approved: boolean;
-    denied: boolean;
-    redeemed: boolean;
-    expires_at: string | null;
-  }> {
-    const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/key-transfer/status`), {
-      headers: this.headers(),
-      credentials: 'include',
-    });
-    if (!res.ok) {
-      throw new Error(`Key transfer status failed (${res.status})`);
-    }
-    return res.json();
-  }
-
   /** GET /api/:fp/policy — account-wide policy (opaque, client-signed blob) */
   async getPolicy(): Promise<{ version: number; policy: string | null }> {
     const res = await this.guardedFetch(this.url(`/api/${this.fingerprint}/policy`), {
@@ -893,28 +867,6 @@ export class ApiClient {
     );
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     return res.blob();
-  }
-
-  /** POST /api/:fp/import */
-  async importArchive(file: File | Blob): Promise<{ imported: number }> {
-    const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/import`),
-      {
-        method: 'POST',
-        headers: {
-          ...this.headers(true),
-          'Content-Type': 'application/gzip',
-        },
-        credentials: 'include',
-        body: file,
-      }
-    );
-    if (!res.ok) {
-      const errorText = await res.text().catch(() => 'unknown');
-      throw new Error(`Import failed (${res.status})`);
-    }
-    const result = await res.json();
-    return result;
   }
 
   /** POST /api/:fp/import — batch import with JSON array */
@@ -1207,7 +1159,8 @@ export class ApiClient {
     currentPassword: string,
     newPassword: string,
     currentCode?: string,
-    mfaReauthToken?: string
+    mfaReauthToken?: string,
+    wrappedDek?: string
   ): Promise<{ status: string }> {
     const res = await this.guardedFetch(
       this.url(`/api/${this.fingerprint}/password`),
@@ -1220,6 +1173,7 @@ export class ApiClient {
           new_password: newPassword,
           ...(currentCode ? { current_code: currentCode } : {}),
           ...(mfaReauthToken ? { mfa_reauth_token: mfaReauthToken } : {}),
+          ...(wrappedDek ? { wrapped_dek: wrappedDek } : {}),
         }),
       }
     );

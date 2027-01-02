@@ -8,6 +8,7 @@ import { generateTestUser } from '../helpers/test-data';
 import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount } from '../helpers/api';
+import { registerAndLogin } from '../helpers/registration';
 
 test.describe('Authentication', () => {
   let testUser: TestUser;
@@ -37,6 +38,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Set login password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -69,13 +71,15 @@ test.describe('Authentication', () => {
     // Click "Complete Setup" button
     await page.getByRole('button', { name: /Complete Setup/i }).click();
 
-    // Wait for setup completion and redirect to main app (Welcome page with account selection)
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 10000 });
-
-    // Verify the new account is listed
-    await expect(page.locator('.account-item')).toHaveCount(1);
-    await expect(page.getByText('Zero-knowledge password manager')).toBeVisible();
+    // Setup authenticates the new account and opens the main app directly.
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    // Zero client persistence: no account data is written to browser storage.
+    const stored = await page.evaluate(async () => ({
+      local: localStorage.length,
+      session: sessionStorage.length,
+      dbs: (indexedDB.databases ? (await indexedDB.databases()).length : 0),
+    }));
+    expect(stored).toEqual({ local: 0, session: 0, dbs: 0 });
   });
 
   test('login with correct password', async ({ page }) => {
@@ -92,6 +96,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -109,13 +114,12 @@ test.describe('Authentication', () => {
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
     
-    // Wait for Welcome page with account selection
+    // Setup leaves the user logged in; log out to test email/password login.
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    
-    // The account should be listed - just click on the first account item to select it
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    
-    // Wait for password field to be enabled
+
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').waitFor({ state: 'visible', timeout: 5000 });
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
@@ -137,6 +141,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -151,11 +156,12 @@ test.describe('Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-    // Select the account
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
+
     // Enter wrong password
     await page.getByPlaceholder('Enter your login password').fill('wrong-password-12345');
     await page.getByRole('button', { name: /Login/i }).click();
@@ -180,6 +186,7 @@ test.describe('Authentication', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Set login password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -226,23 +233,17 @@ test.describe('Authentication', () => {
     // Click verify button
     await page.getByRole('button', { name: /Verify/i }).click();
 
-    // Wait for the confirmation screen (Step 4 of 4)
-    await page.getByText('Step 4 of 4', { exact: false }).waitFor({ timeout: 10000 });
+    // Wait for TOTP confirmation (session rotates on the server).
+    await page.getByText(/2FA is enabled/i).waitFor({ timeout: 10000 });
 
     // Click "Complete Setup" to finish registration
     await page.getByRole('button', { name: /Complete Setup/i }).click();
 
-    // Should redirect to Welcome page with account saved
+    // Setup opens the main app; log out to test email + password + 2FA login.
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.getByText('Zero-knowledge password manager').waitFor({ timeout: 5000 });
-
-    // Verify account is listed
-    await expect(page.locator('.account-item')).toBeVisible();
-
-    // Now test login with 2FA
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-
-    // Enter password
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
 
@@ -287,7 +288,8 @@ test.describe('Authentication', () => {
     // 2FA is really off: locking and logging in no longer asks for a code.
     await page.getByRole('button', { name: '✕' }).first().click();
     await page.getByRole('button', { name: /Lock Session/i }).click();
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
@@ -305,6 +307,7 @@ test.describe('Authentication', () => {
     await page.waitForSelector('input[type="url"]', { timeout: 5000 });
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     const regCodeField = page.getByPlaceholder('6-digit code from admin (if required)');
@@ -318,11 +321,7 @@ test.describe('Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Enable 2FA through the same API the Settings UI uses to get recovery codes.
     const secret = await page.evaluate(async (pwd) => {
@@ -347,7 +346,7 @@ test.describe('Authentication', () => {
     // Lock and log in using the first recovery code.
     await page.getByRole('button', { name: 'Lock Session' }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
     await page.getByPlaceholder('6-digit code').waitFor({ timeout: 5000 });
@@ -362,7 +361,7 @@ test.describe('Authentication', () => {
     // The same recovery code is single-use and must now be rejected.
     await page.getByRole('button', { name: 'Lock Session' }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
     await page.getByPlaceholder('6-digit code').waitFor({ timeout: 5000 });
@@ -386,6 +385,7 @@ test.describe('Authentication', () => {
     await page.waitForSelector('input[type="url"]', { timeout: 5000 });
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -398,13 +398,7 @@ test.describe('Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-    
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Open settings
     await page.getByRole('button', { name: /Settings/i }).click();
@@ -421,9 +415,31 @@ test.describe('Authentication', () => {
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
     await expect(page.getByText('Zero-knowledge password manager')).toBeVisible();
 
-    // Verify session is cleared by checking that login is required again
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await expect(page.getByPlaceholder('Enter your login password')).toBeVisible();
+    // Verify session memory was cleared and login is required again.
+    await expect(page.getByPlaceholder('you@example.com')).toBeVisible();
+    expect(await page.evaluate(() => (window as any).__webpass.session.isActive())).toBe(false);
+  });
+
+  test('login with account name is case-insensitive', async ({ page }) => {
+    testUser = await generateTestUser();
+    const accountName = `vault-login-${Date.now()}`;
+    await registerAndLogin(page, testUser);
+
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /Edit account name/i }).click();
+    await page.getByPlaceholder('Enter account name').fill(accountName);
+    await page.getByRole('button', { name: '✓' }).click();
+    await page.getByText('Account name updated').waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: '✕' }).click();
+    await page.waitForSelector('.modal-overlay', { state: 'hidden', timeout: 5000 });
+
+    await page.getByRole('button', { name: 'Lock Session' }).click();
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('you@example.com').fill(accountName.toUpperCase());
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
   });
 
 });

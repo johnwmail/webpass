@@ -99,7 +99,7 @@ test.describe('UI Delete - After Logout/Login', () => {
 
     // Step 3 + 4: Logout and re-login
     await logout(page);
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });

@@ -15,6 +15,9 @@ async function startSetup(page: Page): Promise<void> {
 }
 
 async function fillPasswordStep(page: Page, user: TestUser, password = user.password): Promise<void> {
+  const email = user.email || `${user.fingerprint || 'test'}@example.com`;
+  user.email = email;
+  await page.getByPlaceholder('you@example.com').fill(email);
   await page.getByPlaceholder('Choose a strong password').fill(password);
   await page.getByPlaceholder('Confirm your password').fill(password);
   await fillRegistrationCode(page, user.registrationCode);
@@ -30,17 +33,20 @@ async function generateKeyAndComplete(page: Page, pgpPassphrase: string): Promis
   await page.getByRole('button', { name: /Next/i }).last().click();
   await page.getByText('Step 4 of 4: Confirm & 2FA', { exact: false }).waitFor({ timeout: 10000 });
   await page.getByRole('button', { name: /Complete Setup/i }).click();
-  await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+  await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 }
 
 async function captureActualFingerprint(page: Page, user: TestUser): Promise<void> {
-  const fpText = await page.locator('.account-item .fp').first().textContent();
-  const actual = fpText?.replace(/\s/g, '') || '';
-  if (actual) user.fingerprint = actual;
+  const info = await page.evaluate(() => {
+    const s = (window as any).__webpass?.session;
+    return { fingerprint: s?.fingerprint || '', email: s?.account?.email || '' };
+  });
+  if (info.fingerprint) user.fingerprint = info.fingerprint;
+  if (info.email) user.email = info.email;
 }
 
 async function loginFromWelcome(page: Page, user: TestUser): Promise<void> {
-  await page.locator('.account-item').first().click({ timeout: 5000 });
+  await page.getByPlaceholder('you@example.com').fill(user.email || '');
   await page.getByPlaceholder('Enter your login password').fill(user.password);
   await page.getByRole('button', { name: /Login/i }).click();
   await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
@@ -71,7 +77,6 @@ async function exportPrivateKeyAndLogout(page: Page): Promise<string> {
 
   await page.getByRole('button', { name: /Logout/i }).click();
   await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-  await page.locator('.account-item').waitFor({ timeout: 5000 });
   return exported;
 }
 
@@ -115,8 +120,6 @@ export async function registerNewAccount(page: Page, user: TestUser, pgpPassphra
   await startSetup(page);
   await fillPasswordStep(page, user);
   await generateKeyAndComplete(page, pgpPassphrase);
-  await page.locator('.account-item').waitFor({ timeout: 5000 });
-  await expect(page.locator('.account-item')).toHaveCount(1);
   await captureActualFingerprint(page, user);
 }
 
@@ -134,16 +137,12 @@ export async function registerAndLogin(
   const passphrase =
     pgpPassphrase ?? `pgp-pass-${Date.now()}-${randomUUID().slice(0, 8)}`;
   await registerNewAccount(page, testUser, passphrase);
-  await loginFromWelcome(page, testUser);
   return passphrase;
 }
 
 export async function simulateFreshBrowser(page: Page): Promise<void> {
-  await page.evaluate(async () => {
-    indexedDB.deleteDatabase('webpass');
-    localStorage.clear();
-    sessionStorage.clear();
-  });
+  // Zero client-side persistence: reloading after logout starts from the
+  // Welcome screen with nothing to clear in browser storage.
   await page.goto('/');
   await page.getByRole('button', { name: /Get Started/i }).waitFor({ timeout: 10000 });
 }
@@ -155,7 +154,6 @@ export async function existingAccountImportHappyPath(
   pgpPassphrase: string
 ): Promise<void> {
   await registerNewAccount(page, user, pgpPassphrase);
-  await loginFromWelcome(page, user);
   await createEntryViaUi(page, 'Test/import-check', 'test-import@example.com', 'import-test-password-123');
 
   const exported = await exportPrivateKeyAndLogout(page);
@@ -181,7 +179,6 @@ export async function existingAccountImportWith2FA(
 ): Promise<void> {
   const otpauth = await import('otpauth');
   await registerNewAccount(page, user, pgpPassphrase);
-  await loginFromWelcome(page, user);
   await createEntryViaUi(page, 'Test/2fa-import-check', 'test-2fa@example.com', '2fa-import-password-123');
 
   // Enable 2FA in Settings.
@@ -218,9 +215,7 @@ export async function existingAccountImportWith2FA(
 
   // 2FA account: after key import, login is still required.
   await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-  await page.locator('.account-item').waitFor({ timeout: 5000 });
-  await expect(page.locator('.account-item')).toHaveCount(1);
-  await page.locator('.account-item').first().click({ timeout: 5000 });
+  await page.getByPlaceholder('you@example.com').fill(user.email || '');
   await page.getByPlaceholder('Enter your login password').fill(user.password);
   await page.getByRole('button', { name: /Login/i }).click();
   await page.getByPlaceholder('6-digit code').waitFor({ timeout: 10000 });
@@ -239,7 +234,6 @@ export async function existingAccountWrongPassword(
   pgpPassphrase: string
 ): Promise<void> {
   await registerNewAccount(page, user, pgpPassphrase);
-  await loginFromWelcome(page, user);
   const exportedKey = await exportPrivateKeyAndLogout(page);
 
   await simulateFreshBrowser(page);
@@ -268,7 +262,6 @@ export async function existingAccountWrongPassphrase(
   pgpPassphrase: string
 ): Promise<void> {
   await registerNewAccount(page, user, pgpPassphrase);
-  await loginFromWelcome(page, user);
   const exportedKey = await exportPrivateKeyAndLogout(page);
 
   await simulateFreshBrowser(page);

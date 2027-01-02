@@ -43,16 +43,20 @@ func (q *Queries) ClaimTOTPStep(ctx context.Context, arg ClaimTOTPStepParams) (i
 }
 
 const createUser = `-- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek, label)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateUserParams struct {
-	Fingerprint    string  `json:"fingerprint"`
-	PasswordHash   string  `json:"password_hash"`
-	PublicKey      string  `json:"public_key"`
-	GpgID          *string `json:"gpg_id"`
-	SessionVersion int64   `json:"session_version"`
+	Fingerprint         string  `json:"fingerprint"`
+	PasswordHash        string  `json:"password_hash"`
+	PublicKey           string  `json:"public_key"`
+	GpgID               *string `json:"gpg_id"`
+	SessionVersion      int64   `json:"session_version"`
+	Email               string  `json:"email"`
+	EncryptedPrivateKey string  `json:"encrypted_private_key"`
+	WrappedDek          string  `json:"wrapped_dek"`
+	Label               string  `json:"label"`
 }
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
@@ -62,6 +66,10 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 		arg.PublicKey,
 		arg.GpgID,
 		arg.SessionVersion,
+		arg.Email,
+		arg.EncryptedPrivateKey,
+		arg.WrappedDek,
+		arg.Label,
 	)
 	return err
 }
@@ -133,7 +141,7 @@ func (q *Queries) GetSessionInfo(ctx context.Context, fingerprint string) (GetSe
 }
 
 const getUser = `-- name: GetUser :one
-SELECT fingerprint, password_hash, public_key, totp_secret, totp_enabled, created, login_time, last_activity, gpg_id, session_version, last_totp_step FROM users WHERE fingerprint = ?
+SELECT fingerprint, password_hash, public_key, totp_secret, totp_enabled, created, login_time, last_activity, gpg_id, session_version, last_totp_step, email, encrypted_private_key, label, sign_entries, strict_signing, policy_version, policy_strict, wrapped_dek FROM users WHERE fingerprint = ?
 `
 
 func (q *Queries) GetUser(ctx context.Context, fingerprint string) (User, error) {
@@ -151,6 +159,78 @@ func (q *Queries) GetUser(ctx context.Context, fingerprint string) (User, error)
 		&i.GpgID,
 		&i.SessionVersion,
 		&i.LastTotpStep,
+		&i.Email,
+		&i.EncryptedPrivateKey,
+		&i.Label,
+		&i.SignEntries,
+		&i.StrictSigning,
+		&i.PolicyVersion,
+		&i.PolicyStrict,
+		&i.WrappedDek,
+	)
+	return i, err
+}
+
+const getUserByEmail = `-- name: GetUserByEmail :one
+SELECT fingerprint, password_hash, public_key, totp_secret, totp_enabled, created, login_time, last_activity, gpg_id, session_version, last_totp_step, email, encrypted_private_key, label, sign_entries, strict_signing, policy_version, policy_strict, wrapped_dek FROM users
+WHERE email <> '' AND lower(email) = lower(?)
+`
+
+func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (User, error) {
+	row := q.db.QueryRowContext(ctx, getUserByEmail, lower)
+	var i User
+	err := row.Scan(
+		&i.Fingerprint,
+		&i.PasswordHash,
+		&i.PublicKey,
+		&i.TotpSecret,
+		&i.TotpEnabled,
+		&i.Created,
+		&i.LoginTime,
+		&i.LastActivity,
+		&i.GpgID,
+		&i.SessionVersion,
+		&i.LastTotpStep,
+		&i.Email,
+		&i.EncryptedPrivateKey,
+		&i.Label,
+		&i.SignEntries,
+		&i.StrictSigning,
+		&i.PolicyVersion,
+		&i.PolicyStrict,
+		&i.WrappedDek,
+	)
+	return i, err
+}
+
+const getUserByLabel = `-- name: GetUserByLabel :one
+SELECT fingerprint, password_hash, public_key, totp_secret, totp_enabled, created, login_time, last_activity, gpg_id, session_version, last_totp_step, email, encrypted_private_key, label, sign_entries, strict_signing, policy_version, policy_strict, wrapped_dek FROM users
+WHERE label <> '' AND lower(label) = lower(?)
+`
+
+func (q *Queries) GetUserByLabel(ctx context.Context, lower string) (User, error) {
+	row := q.db.QueryRowContext(ctx, getUserByLabel, lower)
+	var i User
+	err := row.Scan(
+		&i.Fingerprint,
+		&i.PasswordHash,
+		&i.PublicKey,
+		&i.TotpSecret,
+		&i.TotpEnabled,
+		&i.Created,
+		&i.LoginTime,
+		&i.LastActivity,
+		&i.GpgID,
+		&i.SessionVersion,
+		&i.LastTotpStep,
+		&i.Email,
+		&i.EncryptedPrivateKey,
+		&i.Label,
+		&i.SignEntries,
+		&i.StrictSigning,
+		&i.PolicyVersion,
+		&i.PolicyStrict,
+		&i.WrappedDek,
 	)
 	return i, err
 }
@@ -322,6 +402,53 @@ func (q *Queries) UpdateUserGpgID(ctx context.Context, arg UpdateUserGpgIDParams
 	return err
 }
 
+const updateUserPrivateKey = `-- name: UpdateUserPrivateKey :exec
+UPDATE users
+SET encrypted_private_key = ?
+WHERE fingerprint = ?
+`
+
+type UpdateUserPrivateKeyParams struct {
+	EncryptedPrivateKey string `json:"encrypted_private_key"`
+	Fingerprint         string `json:"fingerprint"`
+}
+
+func (q *Queries) UpdateUserPrivateKey(ctx context.Context, arg UpdateUserPrivateKeyParams) error {
+	_, err := q.db.ExecContext(ctx, updateUserPrivateKey, arg.EncryptedPrivateKey, arg.Fingerprint)
+	return err
+}
+
+const updateUserSettings = `-- name: UpdateUserSettings :exec
+UPDATE users
+SET label = ?,
+    sign_entries = ?,
+    strict_signing = ?,
+    policy_version = ?,
+    policy_strict = ?
+WHERE fingerprint = ?
+`
+
+type UpdateUserSettingsParams struct {
+	Label         string `json:"label"`
+	SignEntries   int64  `json:"sign_entries"`
+	StrictSigning int64  `json:"strict_signing"`
+	PolicyVersion int64  `json:"policy_version"`
+	PolicyStrict  int64  `json:"policy_strict"`
+	Fingerprint   string `json:"fingerprint"`
+}
+
+func (q *Queries) UpdateUserSettings(ctx context.Context, arg UpdateUserSettingsParams) error {
+	_, err := q.db.ExecContext(ctx, updateUserSettings,
+		arg.Label,
+		arg.SignEntries,
+		arg.StrictSigning,
+		arg.PolicyVersion,
+		arg.PolicyStrict,
+		arg.Fingerprint,
+	)
+	return err
+}
+
 const updateUserTOTP = `-- name: UpdateUserTOTP :exec
 UPDATE users
 SET totp_secret = ?, totp_enabled = ?, last_totp_step = ?
@@ -342,6 +469,22 @@ func (q *Queries) UpdateUserTOTP(ctx context.Context, arg UpdateUserTOTPParams) 
 		arg.LastTotpStep,
 		arg.Fingerprint,
 	)
+	return err
+}
+
+const updateUserWrappedDek = `-- name: UpdateUserWrappedDek :exec
+UPDATE users
+SET wrapped_dek = ?
+WHERE fingerprint = ?
+`
+
+type UpdateUserWrappedDekParams struct {
+	WrappedDek  string `json:"wrapped_dek"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+func (q *Queries) UpdateUserWrappedDek(ctx context.Context, arg UpdateUserWrappedDekParams) error {
+	_, err := q.db.ExecContext(ctx, updateUserWrappedDek, arg.WrappedDek, arg.Fingerprint)
 	return err
 }
 

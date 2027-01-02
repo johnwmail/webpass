@@ -580,7 +580,7 @@ export function GitSync({ onClose, onSuccess, onConfigChange, initialAction }: P
       if (authType === 'https') {
         encryptedPatData = await encryptPAT(pat, publicKey);
       } else {
-        // Encrypt SSH key (+ optional passphrase) into one blob
+        // Encrypt SSH key (+ optional passphrase) into one blob, sealed with the DEK
         encryptedSshKeyData = await encryptSSHKey(sshKey, sshPassphrase, publicKey);
       }
 

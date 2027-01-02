@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: Build and run smoke test in OpenBSD
-        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1.5.0
         with:
           release: "8.0"
           arch: x86_64
@@ -46,9 +46,11 @@ jobs:
             rm -rf "$WORK"
             mkdir -p "$WORK" "$WORK/tmp" "$WORK/extra"
             JWT_SECRET=$(openssl rand -hex 32)
+            DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)
             TMPDIR="$WORK/tmp" \
             OPENBSD_PLEDGE_PROMISES="stdio rpath wpath cpath inet dns unix flock fattr" \
             OPENBSD_UNVEIL_EXTRA_PATHS="$WORK/extra:rwc" \
+            DATA_ENCRYPTION_KEY="$DATA_ENCRYPTION_KEY" \
             DB_PATH="$WORK/db.sqlite3" \
             GIT_REPO_ROOT="$WORK/git-repos" \
             REGISTRATION_ENABLED=true \

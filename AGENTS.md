@@ -5,7 +5,7 @@
 WebPass is a zero-knowledge password manager with:
 - **Frontend**: Preact + TypeScript SPA (client-side PGP encryption)
 - **Backend**: Go HTTP API with SQLite storage
-- **Security**: All crypto in browser; server stores only encrypted blobs
+- **Security**: All crypto in browser; server stores encrypted blobs + the DEK-sealed/PGP-passphrase-protected private key; no persistent client-side storage
 - **Git Sync**: Manual push/pull to any Git repository (PGP-encrypted PAT)
 
 ## Code Layout
@@ -14,9 +14,9 @@ WebPass is a zero-knowledge password manager with:
 .
 ├── cmd/srv/main.go      # Binary entrypoint
 ├── srv/
-│   ├── server.go        # HTTP handlers + auth middleware
+│   ├── server.go        # HTTP handlers + auth/CSRF middleware
+│   ├── account.go       # Email/account-name login IDs, /api/session, wrapped key/DEK + settings
 │   ├── git.go           # Git sync service (push, pull, reset)
-│   ├── keytransfer.go   # Temporary client-encrypted key transfer
 │   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
 │   └── registration.go  # TOTP-based registration code validation
 ├── db/
@@ -29,10 +29,8 @@ WebPass is a zero-knowledge password manager with:
 │   ├── public/.well-known/security.txt # RFC 9116 contact; renew `Expires` yearly
 │   ├── src/assets/fonts/ # Self-hosted Inter + JetBrains Mono (latin, OFL licenses); no font CDN
 │   ├── src/            # Preact components + logic
-│   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
+│   │   ├── lib/vault.ts              # LUKS-like DEK wrapping/sealing (PBKDF2 600k + AES-GCM)
 │   │   ├── lib/policy.ts             # Signed account policy: sign/verify, sync after login, publish
-│   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
-│   │   ├── components/TransferRestore.tsx   # New device restore UI
 │   │   └── components/SigningSettings.tsx   # Entry signing, strict mode + sign-all
 │   ├── index.html
 │   ├── embed.go        # //go:embed all:dist — embeds built SPA into the binary
@@ -118,7 +116,7 @@ npm run typecheck
 | `WEBAUTHN_RP_NAME` | Passkey display name (default: `WebPass`) |
 | `WEBAUTHN_RP_ORIGINS` | Comma-separated allowed origins (default: `https://<RP_ID>`) |
 | `GIT_REPO_ROOT`   | Git repos directory (default: `/data/git-repos`) |
-| `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest (optional; auto-generated as `data_encryption.key` next to the DB). Back it up with the DB. |
+| `DATA_ENCRYPTION_KEY` | Encrypts TOTP secrets at rest. Required for persistent databases; must be supplied externally (env/secret store) and never stored next to or in the same backup as the DB. |
 | `SESSION_HARDLIMIT_MINUTES` | JWT hard limit (max session time) in minutes (default: 30, range: 5-480) |
 | `SESSION_SOFTLIMIT_MINUTES` | Inactivity limit in minutes (default: 5, range: 1-60): no API request for this long ends the session; injected into `index.html` (`session-idle-seconds`) and shown in the footer next to the hard limit |
 | `PGP_KEY_TIMEOUT_SECONDS` | Browser PGP key auto-lock after inactivity in seconds (default: 30; `0` disables caching, otherwise range 5-3600) |
@@ -134,9 +132,11 @@ cd db && sqlc generate
 
 ## Authentication Flow
 
-1. **Setup**: User creates account → PGP keypair generated → public key + bcrypt hash stored
-2. **Login**: Password verified → JWT returned (5-min expiry)
-3. **2FA** (optional): TOTP code required after password verification
+1. **Setup**: User creates account → PGP keypair generated with the login email in its user ID → public key, bcrypt hash, unique lower-cased `email`, optional unique account name (`label`), and the passphrase-protected (Argon2id) wrapped private key are stored server-side via `POST /api`
+2. **Login**: `POST /api/login` resolves the identifier (email, optional case-insensitive unique account name, or legacy fingerprint fallback), verifies the password and returns the key `fingerprint`; a session-only httpOnly cookie is set. Password checks share a per-IP and per-identifier rate-limit budget
+3. **2FA** (optional): TOTP/recovery/passkey required after password verification; the fingerprint from step 2 identifies the account
+4. **Session restore**: `GET /api/session` returns email, public key, wrapped private key, label and signing flags into memory after reload. The browser writes no IndexedDB/localStorage/sessionStorage data; theme is memory-only; logout/page close discards everything
+5. **Cookies**: auth (`webpass_auth`, HttpOnly, Path=/api) and CSRF (`webpass_csrf`, Path=/) cookies are session-only (no Max-Age). All state-changing endpoints require the `X-CSRF-Token` header
 
 ## Registration
 
@@ -223,57 +223,17 @@ Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 
-## Device Transfer (encrypted key handoff, protocol v2)
-
-Temporary, client-encrypted PGP key transfer between devices:
-
-- Source device: the user enters a **pairing code** (masked, never displayed,
- never sent to the server). The client also generates a random **link secret**
- (16 bytes, URL fragment of the link/QR, never sent to the server) and a random
- **approval secret** (kept in the source tab; only its SHA-256 is uploaded).
- The already passphrase-protected private key is encrypted with
- PBKDF2-SHA256 (600k, input = pairing code + link secret) → HKDF-SHA256 into
- separate AES-256-GCM (encryption) and HMAC (pairing proof) keys, and the
- envelope (`version: 2`) is uploaded with `approval_hash`.
-- The server keeps the ciphertext **in memory only** for **15 minutes**, bound
- to the account fingerprint, and clears it on redeem/expiry/deny. It is never
- written to disk; a server restart invalidates active transfers.
- (Migration 015 drops the old `key_transfers` table.) It never sees the pairing
- code, link secret, approval secret or PGP passphrase.
-- The source device displays a QR code **and** the link (for desktops without a
- camera). The target device logs in, enters the same pairing code, **fetches
- the envelope with the one-time link token** (a bare login is not enough),
- and **verifies the code locally**.
-- The target device sends an HMAC **pairing proof**; the source device verifies
- it locally, shows the requesting **IP / User-Agent / time**, and only then
- enables **Approve**. Approve/Deny must present the **approval secret**, so
- another session of the same account cannot approve. Revoke (`DELETE`) stays
- open to any session of the account.
-- After approval the target device redeems (single-use) and imports the key.
- The PGP passphrase is only requested when unlocking entries.
-- v1 envelopes/links (no `k=` fragment, flat create body, `GET …/envelope`) are
- rejected. Code: `srv/keytransfer*.go`, `frontend/src/lib/keyTransfer.ts`.
-
-Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
-`POST /api/{fp}/key-transfer/envelope` (`{token}`),
-`POST /api/{fp}/key-transfer/request`,
-`POST /api/{fp}/key-transfer/approve` (`{approval_secret}`),
-`POST /api/{fp}/key-transfer/deny` (`{approval_secret}`),
-`POST /api/{fp}/key-transfer/redeem`,
-`DELETE /api/{fp}/key-transfer`,
-`GET /api/{fp}/key-transfer/status`.
-
 ## Entry Signing (opt-in integrity)
 
 - Entries are encrypted to the public key, which the server and a Git remote
- also know. `Account.signEntries` (IndexedDB, per device) makes the client
+ also know. `Account.signEntries` (in-memory session, persisted via server settings) makes the client
  sign-then-encrypt (`encryptBinary(text, publicKey, signingKey)`).
 - `decryptBinaryVerified(enc, key, publicKey, { requireSignature })` returns
  `valid` / `unsigned`; a present-but-invalid signature throws
  `InvalidSignatureError` and blocks the entry (always, even if signing is off).
  Unsigned entries only warn when signing is enabled, unless
  `requireSignature` is set, in which case they throw `UnsignedEntryError`.
-- `Account.strictSigning` (IndexedDB, per device; implies `signEntries`) is
+- `Account.strictSigning` (in-memory session, persisted via server settings; implies `signEntries`) is
  "strict mode": `useEntry` (view) and `EntryForm` (edit) pass
  `requireSignature: !!account.strictSigning`. Enabling it checks every entry
  (needs the unlocked key) and is refused while any entry is unsigned; turning
@@ -281,11 +241,11 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  works in strict mode.
 - `lib/signing.ts` exports `isSigningEnabled(account)`, which treats either flag
  as on, so a strict device always signs its own saves (import included).
-- Import and re-encrypt also sign when signing is enabled
- (`processImport(..., signingKey)` / `ReencryptDialog`). If the key is locked
+- Import also signs when signing is enabled
+ (`processImport(..., signingKey)`). If the key is locked
  they ask for the account passphrase instead of writing an unsigned entry.
 - Saving with signing on needs the unlocked key (passphrase prompt otherwise);
- enabling strict mode, "Sign all entries", import and re-encrypt also prompt
+ enabling strict mode, "Sign all entries" and import also prompt
  when the key is locked.
 - Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
  strict toggle (`data-testid="strict-signing-toggle"`) and "Sign all entries"
@@ -303,8 +263,8 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
  after a failure) and `useEntry` / `EntryForm` call `awaitPolicySync()` before
  opening entries so a failed fetch is retried. `evaluatePolicy()` verifies
  against the account public key, requires the signed fingerprint and version
- to match, applies only a version greater than `Account.policyVersion`
- (anti-rollback, and never merges an older patch), and never relaxes on an
+ to match, rejects older versions (anti-rollback), re-applies strict flags if
+ the server-side settings mirror was tampered with, and never relaxes on an
  invalid, older, missing or unreachable policy (`policy-warning` banner
  instead). A strict policy sets `strictSigning` + `signEntries`; the per-device
  toggles are disabled while `Account.policyStrict` is set.
@@ -321,6 +281,8 @@ Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
 
 `generateKeyPair()` and `changePrivateKeyPassphrase()` always protect the key with
 Argon2id (RFC 9580, AEAD); there is no iterated-S2K option for new protection.
+In the DEK architecture the armored key is additionally sealed with the account
+DEK (`WPD1`), while the DEK itself is wrapped with the login password.
 Reading is still backward compatible: legacy iterated-S2K keys unlock normally,
 `getKeyProtection()` reports `argon2 | iterated | unprotected`, and
 `upgradeKeyProtection(key, passphrase)` re-wraps a legacy key in place (same
@@ -339,21 +301,38 @@ client-side re-wrap:
 
 - Decrypt the private key with the current passphrase, re-encrypt with
   `openpgp.encryptKey(newPassphrase)`, verify the fingerprint and decrypt the
-  new blob once before saving it to IndexedDB.
+  new blob once before sealing it with the DEK and saving it to the server
+  (`PUT /api/{fp}/key`). The DEK / wrapped DEK are unchanged.
 - The key material, fingerprint, public key and entries are unchanged; no
-  server call and no re-encryption of entries.
+  entry re-encryption and the PGP passphrase never leaves the browser.
 - The login password is separate and unaffected.
 - Clear the cached private key after the change (the next unlock uses the new
   passphrase).
 - Other devices and previously exported `.asc` backups still use the old
-  passphrase; re-export/update them. Cancel active device transfers first.
+  passphrase; re-export/update them.
+
+## Zero Client-Side Persistence & Email Login ID
+
+- `users.email` is required and unique (case-insensitive partial index); `users.label` is an optional unique account name (case-insensitive partial index, no `@`) that can also be used as a login ID. `users.fingerprint` remains the PGP key identity used by all `/api/{fingerprint}/...` routes and Git sync.
+- New PGP keys embed the login email in their user ID (`generateKeyPair(passphrase, email)`); Setup validates imported keys have the matching email. Login accepts email, the unique account name (`users.label`), or a legacy fingerprint fallback.
+- **LUKS-like master key**: every new client account generates a random 32-byte account DEK. `users.wrapped_dek` stores `PBKDF2-SHA256(600k, login password) -> AES-256-GCM` encryption of the DEK. `users.encrypted_private_key` stores the PGP-passphrase-protected (Argon2id) armored private key sealed with the DEK (`WPD1:<base64>`).
+- **DEK-sealed blob**: only the PGP private key is sealed with the DEK (`WPD1:<base64>` around the armored PGP-passphrase-protected key). Entries remain raw PGP messages encrypted to the account public key; git PAT/SSH blobs remain raw PGP; label is plaintext; account policy is signed cleartext.
+- **Unlock path**: login password unwraps the DEK (`GET /api/session` gives `wrapped_dek`); the DEK unseals the PGP private key; the PGP passphrase decrypts the private key (Argon2id); the private key decrypts raw PGP entries. Raw PGP entries are useless without the private key, so double-protecting the private key (login password + PGP passphrase) protects the whole vault. Writing a new unsigned entry uses only the public key; signing needs the unlocked private key.
+- After a page reload the cookie restores the account metadata, but the DEK is not in memory; `VaultUnlock.tsx` asks for the login password once to unwrap the DEK. Fresh login/Setup unlock it immediately with the password entered there.
+- Password change re-wraps the DEK with the new login password client-side and sends it with `POST /api/{fp}/password` (`wrapped_dek`), updated atomically. `PUT /api/{fp}/dek` can replace the wrapper separately. PGP passphrase change re-seals only the private key blob (DEK/public key unchanged).
+- Legacy accounts without `wrapped_dek` are migrated on web login (`session.ensureVault`): a fresh DEK is wrapped with the login password and the existing armored key is sealed; existing raw PGP entries remain readable.
+- Server metadata that must remain server-readable (email, password hash, public key, fingerprint, TOTP secret under `DATA_ENCRYPTION_KEY`, audit IP/UA, entry path/folder names, label, signed-policy payload, git repo URL/branch) is not DEK-sealed. Path metadata is intentionally still clear for API routing/listing/Git sync.
+- Git sync remote entries are raw PGP `.gpg` blobs (pass/gpg compatible); export/import use the raw PGP `.gpg` format.
+- `users.label` (account name / alternate login ID), `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
+- `client` 401 handling: `ApiClient.guardedFetch` only dispatches `session-expired` when the server's 401 error is a session-ending one (`unauthorized`/session expired/revoked); re-auth failures such as `invalid current password` return to the caller without logging out.
+- `policy.ts` treats the last verified signed policy as authoritative: if the server-side settings mirror is tampered with (e.g. strict mode disabled while the signed policy still says strict), `evaluatePolicy` re-applies the strict/signing flags.
 
 ## Security Rules
 
 - Never log passwords, tokens, or encrypted content
 - Only trust forwarded headers (`X-Forwarded-*`) from `TRUSTED_PROXIES`
 - Never expose test hooks (`window.__webpass`) in production builds (`VITE_E2E` only)
-- Secret fields (PGP passphrase, pairing/transfer codes, PAT, SSH key passphrase)
+- Secret fields (PGP passphrase, PAT, SSH key passphrase)
  use `autocomplete="one-time-code"` plus `data-lpignore` / `data-bwignore` /
  `data-1p-ignore`; only the login password uses `current-password` /
  `new-password`. Preact needs the lowercase attribute (`autoComplete` renders as
@@ -384,9 +363,11 @@ client-side re-wrap:
 - New accounts start with a random non-zero `session_version`, so a JWT from a
  deleted account never becomes valid again if the same fingerprint is
  re-registered.
-- Never send private keys to server
+- Never persist account, key or settings data in the browser (no IndexedDB/localStorage/sessionStorage); keep it in the in-memory session and restore from `GET /api/session`
+- Never send the PGP passphrase or an unencrypted private key to the server; only the passphrase-protected (Argon2id) wrapped key blob is stored
 - Authenticated API calls must go through `ApiClient.guardedFetch`: it dispatches
-  `session-expired` on 401 and refreshes the idle clock (`onActivity`) on success.
+  `session-expired` only for session-ending 401 responses (re-auth failures such as
+  `invalid current password` stay in the modal) and refreshes the idle clock (`onActivity`) on success.
   Raw `fetch` is only for unauthenticated endpoints (registration, version,
   logout); using it for an authenticated endpoint silently skips both.
 - Always validate JWT fingerprint matches request path
@@ -400,7 +381,7 @@ client-side re-wrap:
   every Docker base image to a digest; Dependabot updates both. Never use a movable tag
 - No third-party origins in the CSP: fonts are self-hosted, `font-src 'self'`;
   `Referrer-Policy: no-referrer` in both `srv/server.go` and `_headers`
-- Back up `data_encryption.key` (or `DATA_ENCRYPTION_KEY`) together with the DB (`sqlite3 .backup`), but store it separately
+- Back up the DB (`sqlite3 .backup`) separately from `DATA_ENCRYPTION_KEY` (external secret store); never store the key next to the DB or in the same backup
 
 ## Deployment
 

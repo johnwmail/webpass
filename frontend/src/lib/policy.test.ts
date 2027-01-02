@@ -17,11 +17,9 @@ describe('account policy', () => {
 
   const account = (extra: Partial<Account> = {}): Account => ({
     fingerprint: kp.fingerprint,
+    email: 'policy@example.com',
     privateKey: kp.privateKey,
     publicKey: kp.publicKey,
-    apiUrlEncrypted: '',
-    apiUrlSalt: '',
-    apiUrlIv: '',
     ...extra,
   });
 
@@ -108,13 +106,26 @@ describe('account policy', () => {
       expect(isPolicyWarning(out)).toBe(false);
     });
 
-    it('treats the version this device already applied as unchanged', async () => {
+    it('treats the version already applied as unchanged', async () => {
       const signed = await signPolicy(key, kp.fingerprint, 2, true);
-      const out = await evaluatePolicy(account({ policyVersion: 2, policyStrict: true }), {
-        version: 2,
-        policy: signed,
-      });
+      const out = await evaluatePolicy(
+        account({ policyVersion: 2, policyStrict: true, strictSigning: true, signEntries: true }),
+        { version: 2, policy: signed }
+      );
       expect(out).toEqual({ kind: 'unchanged' });
+    });
+
+    it('re-applies strict mode if the server-side settings mirror was tampered with', async () => {
+      const signed = await signPolicy(key, kp.fingerprint, 2, true);
+      const out = await evaluatePolicy(
+        account({ policyVersion: 2, policyStrict: true, strictSigning: false, signEntries: false }),
+        { version: 2, policy: signed }
+      );
+      expect(out).toEqual({
+        kind: 'applied',
+        strict: true,
+        patch: { policyVersion: 2, policyStrict: true, strictSigning: true, signEntries: true },
+      });
     });
 
     it('lifts only what a policy turned on when a newer non-strict policy arrives', async () => {

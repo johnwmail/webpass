@@ -43,7 +43,6 @@ func HardenProcess(p SandboxPaths) error {
 
 	// Database + WAL/SHM + data encryption key.
 	unveilWithParent(p.DBPath, "rwc")
-	unveilWithParent(p.DataKeyPath, "rwc")
 
 	// Git sync worktrees/clones.
 	unveilWithParent(p.RepoRoot, "rwc")

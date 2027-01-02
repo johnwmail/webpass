@@ -378,6 +378,7 @@ func newTestServerRaw(t *testing.T) *Server {
 	// Set temp git repo root for tests
 	gitRepoRoot := filepath.Join(t.TempDir(), "git-repos")
 	t.Setenv("GIT_REPO_ROOT", gitRepoRoot)
+	t.Setenv("DATA_ENCRYPTION_KEY", "test-data-encryption-key-32-bytes-long")
 
 	// Enable registration for tests (open mode, no TOTP secret required)
 	t.Setenv("REGISTRATION_ENABLED", "true")
@@ -1514,6 +1515,13 @@ func authCookieValue(resp *http.Response) string {
 	return ""
 }
 
+func loginToken(t *testing.T, ts *httptest.Server, fp, password string) string {
+	t.Helper()
+	resp := doReq(t, ts, "POST", "/api/"+fp+"/login", fmt.Sprintf(`{"password":%q}`, password), "")
+	expectStatus(t, resp, http.StatusOK)
+	return loginCookie(t, resp)
+}
+
 // loginCookie returns the webpass_auth cookie value from a successful login
 // response and closes its body.
 func loginCookie(t *testing.T, resp *http.Response) string {
@@ -1970,6 +1978,7 @@ func TestRateLimit_RegistrationSubmit(t *testing.T) {
 	t.Setenv("REGISTRATION_ENABLED", "true")
 	t.Setenv("REGISTRATION_TOTP_SECRET", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
 	t.Setenv("GIT_REPO_ROOT", filepath.Join(t.TempDir(), "git-repos"))
+	t.Setenv("DATA_ENCRYPTION_KEY", "test-data-encryption-key-32-bytes-long")
 
 	dbPath := filepath.Join(t.TempDir(), "test.sqlite3")
 	s, err := New(dbPath, []byte("test-secret-key-32-bytes-long!!!"), 5, 5)

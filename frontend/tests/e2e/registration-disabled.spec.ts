@@ -21,6 +21,7 @@ test.describe('Registration - Disabled Mode', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(`setup-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`);
     await page.getByPlaceholder('Choose a strong password').fill('password12345');
     await page.getByPlaceholder('Confirm your password').fill('password12345');
     await page.getByRole('button', { name: 'Next' }).click();

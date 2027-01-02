@@ -4,7 +4,6 @@ import { getAccount } from '../lib/storage';
 import {
   decryptPrivateKey,
   decryptBinaryVerified,
-  WrongKeyError,
   InvalidSignatureError,
   UnsignedEntryError,
   type EntrySignature,
@@ -20,7 +19,6 @@ export interface EntryState {
   rawContent: string;
   decrypting: boolean;
   error: string;
-  needsReencrypt: boolean;
   copied: boolean;
   confirmDelete: boolean;
   deleteLoading: boolean;
@@ -41,7 +39,6 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
     // the decrypting state so the Decrypt prompt is never painted first.
     decrypting: !!session.getCachedPrivateKey(),
     error: '',
-    needsReencrypt: false,
     copied: false,
     confirmDelete: false,
     deleteLoading: false,
@@ -60,7 +57,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
   };
 
   const handleDecrypt = useCallback(async (passphrase: string) => {
-    setState(s => ({ ...s, decrypting: true, error: '', needsReencrypt: false, signatureBlocked: false }));
+    setState(s => ({ ...s, decrypting: true, error: '', signatureBlocked: false }));
     try {
       const fp = session.fingerprint;
       if (!fp || !session.api) throw new Error('Not logged in');
@@ -94,27 +91,12 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
         signingEnabled: isSigningEnabled(account),
       }));
     } catch (e: any) {
-      if (e instanceof WrongKeyError) {
-        setState(s => ({ ...s, needsReencrypt: true }));
-      } else {
-        const signatureBlocked =
-          e instanceof InvalidSignatureError || e instanceof UnsignedEntryError;
-        setState(s => ({ ...s, error: e.message || 'Decryption failed', signatureBlocked }));
-      }
+      const signatureBlocked =
+        e instanceof InvalidSignatureError || e instanceof UnsignedEntryError;
+      setState(s => ({ ...s, error: e.message || 'Decryption failed', signatureBlocked }));
     }
     setState(s => ({ ...s, decrypting: false }));
   }, [path]);
-
-  const handleReencryptComplete = useCallback(() => {
-    setState(s => ({
-      ...s,
-      needsReencrypt: false,
-      content: null,
-      rawContent: '',
-      error: '',
-      signature: null,
-    }));
-  }, []);
 
   // Drop the decrypted entry from memory as soon as the PGP key locks.
   useKeyLock(() => {
@@ -133,8 +115,7 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
       rawContent: '',
       decrypting: false,
       error: '',
-      needsReencrypt: false,
-      copied: false,
+        copied: false,
       confirmDelete: false,
       deleteLoading: false,
       autoHidden: false,
@@ -209,7 +190,6 @@ export function useEntry(path: string, onEdit: () => void, onDelete: () => void)
   return {
     state,
     handleDecrypt,
-    handleReencryptComplete,
     copyPassword,
     handleDelete,
     cancelDelete,

@@ -1,6 +1,6 @@
 # 🔐 WebPass
 
-A web-based password manager with zero-knowledge architecture. All cryptography happens client-side in the browser using OpenPGP.js. The server stores only encrypted blobs — it never sees plaintext passwords or private keys.
+A web-based password manager with zero-knowledge architecture. All cryptography happens client-side in the browser using OpenPGP.js. The server stores only encrypted blobs and a PGP-passphrase-protected (Argon2id) private key — it never sees plaintext passwords, PGP passphrases or decrypted private keys.
 
 [![CI](https://github.com/johnwmail/webpass/actions/workflows/ci.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/ci.yml)
 [![Integration Tests](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml)
@@ -11,15 +11,17 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 
 - **Client-side encryption** — PGP encryption/decryption in the browser with OpenPGP.js
 - **Zero-knowledge architecture** — Server never sees plaintext passwords or private keys
-- **Multi-user support** — Each user identified by their PGP key fingerprint
+- **Multi-user support** — Login ID is the unique PGP key email or an optional unique account name; the PGP key fingerprint remains the key identity
 - **Two-factor authentication** — Optional TOTP (2FA) for server access
 - **Import/Export** — Compatible with standard `.password-store` directory format (pass CLI compatible)
 - **Password generator** — Configurable random password generation
 - **Session management** — 30-minute hard session limit (JWT/cookie) plus a 5-minute inactivity limit; both configurable, and the footer shows the time left
-- **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea)
+- **Git sync** — Backup and sync encrypted entries to any Git repository (GitHub, GitLab, Gitea); entries are raw PGP `.gpg` blobs (pass/gpg compatible)
 - **TOTP codes** — Store and generate TOTP codes using `otpauth://` URI format (pass-otp compatible)
 - **Theme toggle** — Auto-switching light/dark themes based on time of day (8AM-10PM)
-- **Account management** — Clear local data or permanently delete account with passphrase confirmation
+- **Zero client-side persistence** — No IndexedDB, localStorage or sessionStorage for account data; the wrapped key, master key and settings are fetched into memory per session and cleared on logout/close
+- **LUKS-like master key (DEK)** — a random account DEK is wrapped with the login password; the DEK seals the PGP private key client-side (double protection: login password + PGP passphrase). Entries stay as raw PGP messages encrypted to the public key; without the private key they are useless
+- **Account management** — Permanently delete account with passphrase confirmation
 - **Entry signing (optional)** — sign entries with your PGP key so tampering by the server or the Git remote is detected; optional strict mode refuses unsigned entries, on one device or all of them
 - **Argon2id key protection** — the private key is always protected with Argon2id (RFC 9580); keys from older versions still unlock and can be upgraded in one click
 - **Auto-hide sensitive content** — Password and notes auto-hide after 15 seconds with countdown timer
@@ -32,14 +34,14 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 ```
 ┌─────────────────────────────────────┐
 │  Browser (SPA)                      │
-│  + OpenPGP.js + IndexedDB           │
+│  + OpenPGP.js + in-memory key only  │
 │  + PGP encrypt/decrypt              │
 │  + TOTP code generation             │
 └────────────────────────────────────┘
-               │ HTTPS + CORS + JWT
+               │ HTTPS + same-origin cookies + CSRF
 ┌──────────────▼──────────────────────┐
 │  Go API Server (SQLite backend)     │
-│  + JWT Auth + bcrypt + TOTP         │
+│  + Cookie auth + bcrypt + TOTP      │
 │  + Rate limiting                    │
 │  + Git sync (go-git)                │
 └─────────────────────────────────────┘
@@ -58,7 +60,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 | Crypto   | OpenPGP.js + Web Crypto API (PBKDF2)   |
 | Backend  | Go 1.26 + SQLite (pure-Go, no CGO)     |
 | Git      | go-git (pure Go, no Git CLI needed)    |
-| Auth     | bcrypt + JWT (5-min) + TOTP (2FA)      |
+| Auth     | httpOnly session cookie + CSRF + bcrypt + TOTP/WebAuthn |
 | Testing  | Playwright (88 E2E tests) + Vitest     |
 | Deploy   | Single binary (embedded SPA) / Docker  |
 
@@ -93,6 +95,7 @@ go build -o webpass-server ./cmd/srv
 ```bash
 # Set environment variables
 export JWT_SECRET=$(openssl rand -hex 32)
+export DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)
 export DB_PATH=./db.sqlite3
 
 # Run server (development)
@@ -107,8 +110,10 @@ Server listens on `:8080` by default.
 ### Create an account from the CLI
 
 The web UI normally creates the account because it generates the OpenPGP
-keypair in the browser. For headless setups, `scripts/create-account.sh` can
-register an account with **your existing key** or generate a new one:
+keypair in the browser. The login email is embedded in the PGP key user ID.
+For headless setups, `scripts/create-account.sh` can register an account with
+**your existing key** or generate a new one (the email is derived from the key
+if `--email` is omitted):
 
 ```bash
 # Use an existing key from the local GnuPG keyring
@@ -132,8 +137,8 @@ up: without them the encrypted vault cannot be recovered. Run
 
 ### Import a pass(1) password store
 
-WebPass entry content is pass-compatible. If the account uses the **same key**
-as your `pass` store, import the encrypted entries directly:
+The export archive is pass-compatible. If the account uses the
+**same key** as your `pass` store, import the encrypted entries directly:
 
 ```bash
 ./scripts/import-passstore.sh --url https://webpass.example.com \
@@ -157,18 +162,20 @@ tar -czf passstore.tar.gz -C ~/.password-store .
 
 Open **Settings → PGP Key Management → Change PGP Passphrase**. The client
 decrypts the private key with the current passphrase and re-encrypts it with
-the new one; the key, fingerprint, public key and all entries stay the same,
-and the server is not involved.
+the new one; the key, fingerprint, public key and all entries stay the same.
+Only the new DEK-sealed key blob is sent to the server (`PUT /api/{fp}/key`);
+the passphrase and DEK never leave the browser in plaintext. Changing the login
+password re-wraps the DEK with the new password (`wrapped_dek` sent with the
+password-change request).
 
 - The **login password is separate** and is not changed.
 - **Other devices** and previously exported `.asc` backups still use the old
-  passphrase. Re-export the private key and update them, or use device transfer.
-- Cancel any active device transfer first.
+  passphrase. Re-export the private key and update them.
 - The key is locked after the change; unlock it again with the new passphrase.
 - **Always Argon2id**: new keys and every passphrase change use the RFC 9580
   Argon2id string-to-key (AEAD-protected), which is far more expensive to
   brute-force offline than the old iterated-and-salted S2K (matters for exported
-  `.asc` backups and your browser's IndexedDB). There is no option to go back.
+  `.asc` backups and the server-held wrapped key). There is no option to go back.
   Trade-offs: exported private keys need GnuPG 2.5+ (or another RFC 9580 tool)
   to be imported, and unlocking needs WebAssembly (the CSP allows
   `'wasm-unsafe-eval'`; browsers that disable it, such as Lockdown Mode, cannot
@@ -216,50 +223,15 @@ edited entries**, each saved entry is signed with your private key
     warning banner (a device never relaxes because of it).
   - A device that has never seen a policy cannot tell that the server withheld
     it or replayed an older signed one; the first login on a new browser
-    therefore trusts the server once. Without the account-wide option, strict
-    mode is a per-device setting stored in that browser's IndexedDB.
+    therefore trusts the server once. Strict/signing flags are returned by
+    `GET /api/session`; the last verified signed policy remains authoritative
+    and is re-applied if the server-side settings record is tampered with.
 - Entries are only checked when you open them (listing, searching and Git
   sync do not verify signatures). If an entry is blocked (bad signature, or
   unsigned under strict mode), **Download encrypted entry (.gpg)** saves it as
   stored on the server so you can inspect it offline with `gpg --decrypt`.
 - Signed entries remain normal OpenPGP messages: `gpg`/`pass` can still decrypt
   them (and `gpg` will verify the signature).
-
-### Transfer an account to a new device
-
-1. On the old device open **Settings → Device Transfer**, enter a temporary
-   pairing code twice and press **Create 15-minute link**.
-2. On the new device scan the QR code or open the displayed link, log in, and
-   enter the **same pairing code**. The client downloads the ciphertext (the
-   link's one-time token is required) and verifies the pairing code locally;
-   it then sends a pairing-code proof.
-3. The old device shows the requesting device's **IP and User-Agent** and only
-   enables **Approve** after verifying the proof locally. Press **Approve** (or
-   **Deny**).
-4. The encrypted private key is imported. You will be asked for your PGP
-   passphrase only when you unlock an entry on the new device.
-
-Protocol v2 uses three secrets, none of which the server ever sees:
-
-- the **pairing code** you choose (typed on both devices);
-- a random **link secret** carried in the link's URL fragment (`#/transfer?…&k=…`;
-  browsers never send fragments to servers). It is mixed into the key
-  derivation, so the pairing code cannot be brute-forced offline from the
-  ciphertext the server holds;
-- an **approval secret** that stays in the old device's tab. Only its SHA-256 is
-  uploaded, and approve/deny must present it, so another logged-in session
-  cannot approve a pending request.
-
-The already passphrase-protected private key is wrapped with PBKDF2-SHA256
-(600k) → HKDF-SHA256 into separate AES-256-GCM and HMAC keys. The server keeps
-the ciphertext **in memory only** for 15 minutes (single-use,
-fingerprint-bound); it is **never written to disk** and a server restart
-invalidates active transfers. Treat the link as sensitive: it contains the
-one-time token and the link secret.
-
-> **Compatibility:** v2 is not compatible with v1 links/envelopes. Update both
-> the server and every client (including a Cloudflare Pages frontend), then
-> create a new link.
 
 ##  Deployment
 
@@ -275,6 +247,7 @@ docker run -d \
   -p 127.0.0.1:8080:8080 \
   -v webpass-data:/data \
   -e JWT_SECRET="$(openssl rand -hex 32)" \
+  -e DATA_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   --read-only \
   --security-opt no-new-privileges:true \
   webpass:latest
@@ -322,7 +295,7 @@ release workflow. Do not run it.
 ```bash
 # Configure environment
 cp .env.example .env
-# Edit .env and set JWT_SECRET
+# Edit .env and set JWT_SECRET and DATA_ENCRYPTION_KEY
 # Production: set WEBPASS_IMAGE=ghcr.io/johnwmail/webpass@sha256:<digest>
 # (otherwise the image is built from this checkout as webpass:local)
 
@@ -358,37 +331,37 @@ CGO_ENABLED=0 GOOS=openbsd GOARCH=amd64 \
   go build -ldflags="-s -w" -o webpass-server ./cmd/srv
 ```
 
-See [DEPLOY-OPENBSD.md](DEPLOY-OPENBSD.md) for the `rc.d` service, dedicated
+See [openbsd/DEPLOY-OPENBSD.md](openbsd/DEPLOY-OPENBSD.md) for the `rc.d` service, dedicated
 user setup, and filesystem paths.
 
 ### Backups
 
-Back up **all three** of these together (paths are the Docker defaults; on
-OpenBSD see [`DEPLOY-OPENBSD.md`](DEPLOY-OPENBSD.md)):
+Back up the database and Git repos (paths are the Docker defaults; on OpenBSD
+see [`openbsd/DEPLOY-OPENBSD.md`](openbsd/DEPLOY-OPENBSD.md)):
 
 | What | Where | Notes |
 | ---- | ----- | ----- |
 | SQLite database | `/data/db/db.sqlite3` (+ `-wal`, `-shm`) | WAL mode: copy it with `sqlite3 ... ".backup"` (below), not a plain `cp` while the server runs |
-| `data_encryption.key` | `/data/db/data_encryption.key` (or the `DATA_ENCRYPTION_KEY` env value) | Without it every stored TOTP secret is undecryptable and 2FA logins stop working |
-| Git repos | `/data/git-repos` | Encrypted blobs only; optional if the Git remote holds the data |
+| Git repos | `/data/git-repos` | Encrypted PGP blobs only; optional if the Git remote holds the data |
+| `DATA_ENCRYPTION_KEY` | External secret store / environment | **Do not** store it next to the database or in the same backup. Without it every stored TOTP secret is undecryptable and 2FA logins stop working |
 
-Store the key **separately** from the database backups (different location or
-secret store): together they would let anyone read the TOTP secrets, apart they
-protect each other.
+Keep `DATA_ENCRYPTION_KEY` **outside** the database backups (separate secret
+store): if the key and DB backup leak together, TOTP at-rest encryption is
+useless. The server refuses to start with a persistent database when
+`DATA_ENCRYPTION_KEY` is missing.
 
 ```bash
 # Consistent online backup of the database (the container has no sqlite3, so
-# use a throw-away one against the volume), then the key file and git repos:
+# use a throw-away one against the volume) and git repos:
 docker run --rm -v webpass-data:/data -v "$PWD":/backup alpine:3 sh -c '
   apk add --no-cache sqlite >/dev/null &&
   sqlite3 /data/db/db.sqlite3 ".backup /backup/db.sqlite3" &&
-  cp /data/db/data_encryption.key /backup/data_encryption.key &&
   tar -C /data -czf /backup/git-repos.tar.gz git-repos'
-chmod 600 data_encryption.key
 ```
 
-To restore, stop the container, put the three items back into the volume and
-start it again.
+To restore, stop the container, put database and git repos back into the
+volume, provide the same `DATA_ENCRYPTION_KEY` from your secret store, and start
+it again.
 
 ### Database Migrations & Upgrades
 
@@ -401,6 +374,15 @@ never remove or rename. Upgrading from older versions (e.g. `v0.4.6`) to latest 
 **Rollback ❌** — Not supported. Because sqlc generates `SELECT *` queries, the old
 binary will fail to scan rows if new columns were added. To downgrade, restore both
 the binary and the database from backup.
+
+### Account name login (migration 021)
+
+`users.label` is an optional, case-insensitive unique login ID in addition to the
+login email; `@` is reserved for emails. Migration `021-account-name-login` trims
+labels, clears labels containing `@` and clears duplicate names (keeping one
+account per name). Affected users can still sign in with their email and choose a
+new unique account name in Settings. Setup, Settings and login accept the account
+name; the PGP fingerprint remains unchanged.
 
 ### Upgrading from v0.11.x
 
@@ -424,7 +406,6 @@ there is no new database migration. Things to check:
 
 | Change | Who is affected | What to do |
 | ------ | --------------- | ---------- |
-| Device transfer protocol v2 | Active transfers / old links | Create a new link; v1 links are rejected (they only live 15 minutes anyway) |
 | `X-Forwarded-Proto` only trusted from `TRUSTED_PROXIES` | `REQUIRE_HTTPS` or cookie-auth behind a proxy **without** `TRUSTED_PROXIES` | Set `TRUSTED_PROXIES` to the proxy address (a startup warning tells you) |
 | `docker-compose.yml` binds `127.0.0.1` | Direct LAN access to the published port | Use a reverse proxy, or set `BIND_ADDRESS=0.0.0.0` |
 | Git clones are shallow and size-limited | Remotes larger than 512 MiB | Raise `GIT_MAX_REPO_MB` |
@@ -433,9 +414,9 @@ there is no new database migration. Things to check:
 | Registration code lock-out | Many failed guesses (30/hour, all clients) | Wait, or raise `REGISTRATION_MAX_FAILURES` |
 | Entry signing, strict signing | Nobody unless enabled | Opt-in under Settings |
 
-Rollback to v0.10.x needs no database restore for this release, but v2
-transfers and signed entries created meanwhile are not understood by the old
-client (signed entries still decrypt with it; the signature is just ignored).
+Rollback to v0.10.x needs no database restore for this release, but signed
+entries created meanwhile are not understood by the old client (signed entries
+still decrypt with it; the signature is just ignored).
 A key protected with Argon2id cannot be unlocked by a client older than the
 release that introduced the Argon2id option (its CSP blocks WebAssembly), so do
 not roll back past it once keys have been created or upgraded.
@@ -544,74 +525,67 @@ tests skip rather than fail.
 
 ## 📡 API Endpoints
 
-All endpoints require JWT authentication except where noted.
+All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header on state-changing requests) except where noted.
 
 ### Authentication & User Management
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| POST   | `/api`                            | No    | Create user (first-time setup)                   |
-| GET    | `/api/{fingerprint}`              | JWT   | Get user info                                    |
-| POST   | `/api/{fingerprint}/login`        | No    | Login → returns JWT or 2FA challenge             |
+| POST   | `/api`                            | No    | Create user (`email` + wrapped key; CSRF required) |
+| POST   | `/api/login`                      | No    | Login by email or unique account name → sets session cookie or 2FA challenge (returns `fingerprint`) |
+| GET    | `/api/{fingerprint}`              | No    | Get public user info                             |
+| GET    | `/api/session`                    | Cookie | Restore account + wrapped key + wrapped DEK + settings into memory after reload |
+| PUT    | `/api/{fingerprint}/dek`          | Cookie | Replace the login-password-wrapped DEK (password change) |
+| GET    | `/api/{fingerprint}/key`          | Cookie | Fetch wrapped private key                        |
+| PUT    | `/api/{fingerprint}/key`          | Cookie | Replace wrapped/sealed private key (passphrase change/upgrade) |
+| PUT    | `/api/{fingerprint}/settings`     | Cookie | Persist label and signing flags (no client storage) |
+| POST   | `/api/{fingerprint}/login`        | No    | Legacy path login (fingerprint) → 2FA challenge or session cookie |
 | POST   | `/api/{fingerprint}/login/2fa`    | No    | Complete 2FA login                               |
 | POST   | `/api/{fingerprint}/login/recovery` | No  | Login with a one-time 2FA recovery code           |
-| DELETE | `/api/{fingerprint}/account`      | JWT   | Delete account permanently                       |
-| POST   | `/api/{fingerprint}/password`     | JWT   | Change password (revokes other sessions)         |
-| POST   | `/api/{fingerprint}/sessions/revoke` | JWT | Revoke all sessions (log out everywhere)        |
-| GET    | `/api/{fingerprint}/audit`       | JWT   | Recent security events for the account           |
-| GET    | `/api/{fingerprint}/policy`      | JWT   | Account policy: signed blob + version (`null` if none) |
-| PUT    | `/api/{fingerprint}/policy`      | JWT   | Store a newer client-signed policy (`{version, policy}`; version must increase) |
-
-### Device Transfer
-
-| Method | Path                                        | Auth | Description                                      |
-| ------ | ------------------------------------------- | ---- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/key-transfer`           | JWT  | Create a 15-minute transfer (`envelope`, `approval_hash`) |
-| POST   | `/api/{fingerprint}/key-transfer/envelope`  | JWT  | Fetch ciphertext (body: one-time link `token`)   |
-| POST   | `/api/{fingerprint}/key-transfer/request`   | JWT  | Send the pairing-code proof and request approval |
-| POST   | `/api/{fingerprint}/key-transfer/approve`   | JWT  | Approve the requesting device (`approval_secret`) |
-| POST   | `/api/{fingerprint}/key-transfer/deny`      | JWT  | Deny the requesting device (`approval_secret`)   |
-| POST   | `/api/{fingerprint}/key-transfer/redeem`    | JWT  | Redeem after approval (single-use)               |
-| DELETE | `/api/{fingerprint}/key-transfer`           | JWT  | Revoke the active transfer                       |
-| GET    | `/api/{fingerprint}/key-transfer/status`    | JWT  | Status, requesting IP/User-Agent and proof       |
+| DELETE | `/api/{fingerprint}/account`      | Cookie | Delete account permanently                       |
+| POST   | `/api/{fingerprint}/password`     | Cookie | Change password (revokes other sessions)         |
+| POST   | `/api/{fingerprint}/sessions/revoke` | Cookie | Revoke all sessions (log out everywhere)        |
+| GET    | `/api/{fingerprint}/audit`       | Cookie | Recent security events for the account           |
+| GET    | `/api/{fingerprint}/policy`      | Cookie | Account policy: signed blob + version (`null` if none) |
+| PUT    | `/api/{fingerprint}/policy`      | Cookie | Store a newer client-signed policy (`{version, policy}`; version must increase) |
 
 ### TOTP Setup
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/totp/setup`   | JWT   | Begin TOTP 2FA setup                             |
-| POST   | `/api/{fingerprint}/totp/confirm` | JWT   | Confirm TOTP 2FA setup                           |
-| GET    | `/api/{fingerprint}/totp/status`  | JWT   | Whether 2FA is enabled (Settings)                |
-| POST   | `/api/{fingerprint}/totp/disable` | JWT   | Disable 2FA (login password + TOTP/recovery code) |
+| POST   | `/api/{fingerprint}/totp/setup`   | Cookie | Begin TOTP 2FA setup                             |
+| POST   | `/api/{fingerprint}/totp/confirm` | Cookie | Confirm TOTP 2FA setup                           |
+| GET    | `/api/{fingerprint}/totp/status`  | Cookie | Whether 2FA is enabled (Settings)                |
+| POST   | `/api/{fingerprint}/totp/disable` | Cookie | Disable 2FA (login password + TOTP/recovery code) |
 
 ### Entries (Password Store)
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/entries`      | JWT   | List all entry paths                             |
-| GET    | `/api/{fingerprint}/entries/*`    | JWT   | Download encrypted blob                          |
-| PUT    | `/api/{fingerprint}/entries/*`    | JWT   | Upload encrypted blob                            |
-| DELETE | `/api/{fingerprint}/entries/*`    | JWT   | Delete entry                                     |
-| POST   | `/api/{fingerprint}/entries/move` | JWT   | Rename/move entry                                |
+| GET    | `/api/{fingerprint}/entries`      | Cookie | List all entry paths                             |
+| GET    | `/api/{fingerprint}/entries/*`    | Cookie | Download encrypted blob                          |
+| PUT    | `/api/{fingerprint}/entries/*`    | Cookie | Upload encrypted blob                            |
+| DELETE | `/api/{fingerprint}/entries/*`    | Cookie | Delete entry                                     |
+| POST   | `/api/{fingerprint}/entries/move` | Cookie | Rename/move entry                                |
 
 ### Import/Export
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/export`       | JWT   | Export all entries as `.tar.gz`                  |
-| POST   | `/api/{fingerprint}/import`       | JWT   | Import password store (JSON or `.tar.gz`)        |
+| GET    | `/api/{fingerprint}/export`       | Cookie | Export all entries as `.tar.gz`                  |
+| POST   | `/api/{fingerprint}/import`       | Cookie | Import password store (JSON or `.tar.gz`)        |
 
 ### Git Sync
 
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
-| GET    | `/api/{fingerprint}/git/status`   | JWT   | Get git sync status                              |
-| GET    | `/api/{fingerprint}/git/config`   | JWT   | Get git configuration                            |
-| POST   | `/api/{fingerprint}/git/config`   | JWT   | Configure git sync                               |
-| POST   | `/api/{fingerprint}/git/push`     | JWT   | Manual push to remote (token in body; `force` overrides a conflict) |
-| POST   | `/api/{fingerprint}/git/pull`     | JWT   | Manual pull from remote (token in body; `force` overrides a conflict) |
-| POST   | `/api/{fingerprint}/git/merge`    | JWT   | 3-way merge (`token`, optional per-path `resolutions`); 409 `merge_conflict` lists conflicting entries and both ciphertext sides |
-| GET    | `/api/{fingerprint}/git/log`      | JWT   | Get sync operation history (last 50)             |
+| GET    | `/api/{fingerprint}/git/status`   | Cookie | Get git sync status                              |
+| GET    | `/api/{fingerprint}/git/config`   | Cookie | Get git configuration                            |
+| POST   | `/api/{fingerprint}/git/config`   | Cookie | Configure git sync                               |
+| POST   | `/api/{fingerprint}/git/push`     | Cookie | Manual push to remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/pull`     | Cookie | Manual pull from remote (token in body; `force` overrides a conflict) |
+| POST   | `/api/{fingerprint}/git/merge`    | Cookie | 3-way merge (`token`, optional per-path `resolutions`); 409 `merge_conflict` lists conflicting entries and both ciphertext sides |
+| GET    | `/api/{fingerprint}/git/log`      | Cookie | Get sync operation history (last 50)             |
 
 ### System
 
@@ -622,9 +596,11 @@ All endpoints require JWT authentication except where noted.
 
 ## 🔒 Security Model
 
-- **Private keys never leave the browser** — Stored AES-wrapped in IndexedDB
-- **Server stores only PGP-encrypted blobs** — Database leak reveals nothing
-- **Password validates locally first** — Wrong password fails before network call
+- **Zero client-side persistence** — Account data, the wrapped private key/DEK and settings live in session memory only (no IndexedDB/localStorage/sessionStorage); the httpOnly auth cookie is session-only (no `Max-Age`). After reload `VaultUnlock` asks for the login password once to unwrap the in-memory DEK
+- **LUKS-like master key + PGP passphrase** — A random account DEK is wrapped with the login password (`PBKDF2-SHA256 600k -> AES-256-GCM`, `wrapped_dek`). The DEK seals the PGP-passphrase-protected (Argon2id) private key, so the private key needs both login password (to unwrap DEK) and PGP passphrase; the server never receives the DEK or PGP passphrase. Entries, git credentials and exports remain raw PGP encrypted to the public key — without the private key they are useless
+- **Server-readable metadata** — Auth fields (email, password hash, public key, fingerprint), TOTP secrets (`DATA_ENCRYPTION_KEY`), audit IP/UA, entry path/folder names, label and signed policy payload remain server-readable; entry contents are PGP ciphertext and the private key blob is DEK-sealed
+- **Server stores only encrypted blobs** — Database leak reveals no plaintext entries; wrapped private keys still require the PGP passphrase
+- **Login by unique email or account name** — Email is required and unique; an optional case-insensitive unique account name (no `@`, stored in `users.label`) can also be used to sign in. The key fingerprint stays the API/key identity. Passwords are bcrypt-verified server-side with timing-equalised failures
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
 - **Same-origin by default** — cookies are always host-only and `Secure` (auth cookie also `HttpOnly`), `SameSite=Strict` by default. Optional `FRONTEND_ORIGIN` allows one exact split frontend origin with CORS + `SameSite=None` + CSRF header bootstrap; serving the frontend and API from the same origin (reverse proxy) is recommended
@@ -635,15 +611,13 @@ All endpoints require JWT authentication except where noted.
 - **2FA recovery codes** — 10 one-time codes generated when 2FA is enabled; hashes stored, reusable codes consumed atomically
 - **Passkeys / WebAuthn** — Face ID, Touch ID and security keys as a second factor; password is still required first, TOTP and recovery codes remain as fallback
 - **PGP passphrase rotation** — client-side re-wrap of the same key; fingerprint/entries/server unchanged; other devices and exported backups must be updated
-- **Encrypted device transfer (v2)** — pairing code + random link secret (URL fragment) derive the keys client-side (PBKDF2 → HKDF); the ciphertext is held **in server memory only** for 15 minutes (never written to disk) and is only released to the holder of the one-time link token; single-use link/QR; the target device proves the code with an HMAC proof; approve/deny need a secret only the source device holds; the source device shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code, link secret or PGP passphrase
 - **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry; optional strict mode also blocks unsigned entries (downgrade protection), per device or enforced on all devices through a PGP-signed, versioned account policy the server cannot forge or roll back
 - **Trusted proxy model** — `X-Forwarded-For`/`X-Real-IP` and `X-Forwarded-Proto` are honoured only from `TRUSTED_PROXIES`; `REQUIRE_HTTPS` without it logs a warning
 - **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)
 - **Registration code lock-out** — a global failed-guess budget (`REGISTRATION_MAX_FAILURES`/hour) stops distributed enumeration of the 6-digit code
 - **No test hooks in production** — `window.__webpass` only exists in `VITE_E2E` builds; CI fails if it appears in the production bundle
-- **TOTP secrets encrypted at rest** — AES-256-GCM via `DATA_ENCRYPTION_KEY` (or an auto-generated key file), with atomic replay protection and a 16-byte minimum secret
+- **TOTP secrets encrypted at rest** — AES-256-GCM via externally supplied `DATA_ENCRYPTION_KEY` (required for persistent DBs; never stored next to the DB), with atomic replay protection and a 16-byte minimum secret
 - **Password policy** — minimum 12 characters, max 72 bytes (bcrypt limit), enforced server-side
-- **Local key derivation** — PBKDF2-HMAC-SHA256 with 600k iterations; legacy 100k records are transparently upgraded on login
 - **Security headers** — HSTS on HTTPS, `Cache-Control: no-store` for API responses, COOP/CORP, strict CSP
 - **All traffic over HTTPS** required in production
 - **Rate limiting** on authentication endpoints (sliding window, 5 attempts / 15 min default)
@@ -652,7 +626,7 @@ All endpoints require JWT authentication except where noted.
 ### Key rotation
 
 - **JWT_SECRET**: rotating it invalidates every existing session immediately (users re-login). Generate a new value with `openssl rand -hex 32`.
-- **DATA_ENCRYPTION_KEY**: encrypts TOTP secrets at rest. Rotating it requires re-encrypting existing `totp_secret` values; there is no automatic rotation tool yet, so back up the key file (`data_encryption.key`) with the database.
+- **DATA_ENCRYPTION_KEY**: encrypts TOTP secrets at rest and must be supplied externally (not in the DB directory/backups). Rotating it requires re-encrypting existing `totp_secret` values; there is no automatic rotation tool yet.
 - **PGP keys**: users can export their private key from Settings and re-import it on a new account if needed.
 
 ### Reporting Vulnerabilities
@@ -693,7 +667,7 @@ See [`.env.example`](.env.example) for all available options with detailed comme
 | `WEBAUTHN_RP_ID` | No | Enable passkeys; relying-party ID (registrable domain, no scheme/port) |
 | `WEBAUTHN_RP_NAME` | No | Passkey display name (default: `WebPass`) |
 | `WEBAUTHN_RP_ORIGINS` | No | Comma-separated allowed origins (default: `https://<RP_ID>`) |
-| `DATA_ENCRYPTION_KEY` | No | Encrypts TOTP secrets at rest; auto-generated key file if unset |
+| `DATA_ENCRYPTION_KEY` | Yes (persistent DB) | Encrypts TOTP secrets at rest (`openssl rand -hex 32`); must come from an external secret store, never stored next to the DB |
 | `PORT`         | No       | HTTP listen port on all interfaces (default: `8080`) |
 | `LISTEN_ADDR`  | No       | Full `host:port` to bind (for example `127.0.0.1:8080`); overrides `PORT` and `-listen`. Invalid values abort startup |
 | `GIT_REPO_ROOT`| No       | Git repos directory (default: `/data/git-repos`) |
@@ -829,7 +803,7 @@ Auto-switching theme system with manual override:
 
 **Manual override**: Click theme toggle button to cycle: `🔄 Auto → 🌙 Ocean → ☀️ Daylight →  Auto`
 
-Preference saved to localStorage and persists across sessions.
+Preference is kept in memory for the current page session only (zero localStorage persistence).
 
 ## 📁 Project Structure
 

@@ -1,11 +1,42 @@
 import { ApiClient } from './api';
-import type { SessionState } from '../types';
+import type { Account, AccountSessionData } from '../types';
 import type { PrivateKey } from 'openpgp';
+import {
+  generateDek,
+  isSealedString,
+  openString,
+  sealString,
+  unwrapDekWithPassword,
+  wrapDekWithPassword,
+} from './vault';
 
-const STORAGE_KEY = 'webpass_session';
 const DEFAULT_KEY_TIMEOUT_SECONDS = 30;
 const MIN_KEY_TIMEOUT_SECONDS = 5;
 const MAX_KEY_TIMEOUT_SECONDS = 3600;
+
+/** Default API base for this deployment (same-origin unless VITE_API_URL is set). */
+export function defaultApiUrl(): string {
+  const env = (import.meta as any)?.env?.VITE_API_URL as string | undefined;
+  if (env) return String(env).replace(/\/+$/, '');
+  if (typeof window !== 'undefined' && window.location) return window.location.origin;
+  return '';
+}
+
+/** Convert the server session response into the in-memory Account record. */
+export function accountFromSessionData(data: AccountSessionData): Account {
+  return {
+    fingerprint: data.fingerprint,
+    email: data.email || '',
+    privateKey: data.encrypted_private_key || '',
+    publicKey: data.public_key || '',
+    wrappedDek: data.wrapped_dek || undefined,
+    label: data.label || undefined,
+    signEntries: !!data.sign_entries,
+    strictSigning: !!data.strict_signing,
+    policyVersion: data.policy_version || 0,
+    policyStrict: !!data.policy_strict,
+  };
+}
 
 /** Parse the server-configured PGP key auto-lock timeout (seconds). */
 export function parseKeyTimeoutSeconds(raw: string | null | undefined): number {
@@ -49,11 +80,24 @@ function readKeyTimeoutSeconds(): number {
   );
 }
 
+/**
+ * In-memory session.
+ *
+ * Nothing is written to IndexedDB, localStorage, sessionStorage or cookies
+ * from JavaScript:
+ *   - the auth token lives in the server's httpOnly session cookie;
+ *   - the wrapped private key and account settings are fetched into this
+ *     object from GET /api/session after login or page reload.
+ * Closing the browser or logging out discards everything.
+ */
 class Session {
   fingerprint: string | null = null;
   api: ApiClient | null = null;
   expiresAt: number | null = null;
   publicKey: string | null = null;
+  account: Account | null = null;
+  private _dek: Uint8Array | null = null;
+  private _vaultUnlocked = false;
   private _privateKey: PrivateKey | null = null;
   private _listeners: Set<() => void> = new Set();
   private _keyTimeoutMs: number;
@@ -66,7 +110,6 @@ class Session {
   constructor() {
     this._keyTimeoutMs = readKeyTimeoutSeconds() * 1000;
     this._idleMs = readIdleSeconds() * 1000;
-    this._restore();
   }
 
   /** Server idle limit in seconds: no API activity for this long ends the session. */
@@ -88,7 +131,6 @@ class Session {
   /** Record an API request (the server refreshes its idle clock on each one). */
   touchActivity(): void {
     this.lastActivityAt = Date.now();
-    this._persist();
   }
 
   /** Configured auto-lock timeout in seconds (0 = caching disabled). */
@@ -130,48 +172,10 @@ class Session {
     this._keyExpiresAt = null;
   }
 
-  private _restore() {
-    if (typeof sessionStorage === 'undefined') return;
-    try {
-      const stored = sessionStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const state: SessionState = JSON.parse(stored);
-        // The session token is in the httpOnly cookie; restore metadata only.
-        if (state.fingerprint && state.publicKey && state.apiUrl) {
-          this.fingerprint = state.fingerprint;
-          this.publicKey = state.publicKey;
-          this.api = new ApiClient(state.apiUrl);
-          this.api.fingerprint = state.fingerprint;
-          this.api.authenticated = true;
-          this.api.onActivity = () => this.touchActivity();
-          // Restore expiry so timer survives page refreshes
-          this.expiresAt = state.expiresAt ?? null;
-          this.lastActivityAt = state.lastActivity ?? null;
-        } else {
-          sessionStorage.removeItem(STORAGE_KEY);
-        }
-      }
-    } catch (e) {
-      sessionStorage.removeItem(STORAGE_KEY);
-    }
-  }
-
-  private _persist() {
-    if (typeof sessionStorage === 'undefined') return;
-    try {
-      const state = this.getState();
-      // Only store non-sensitive metadata (fingerprint, publicKey, apiUrl).
-      // The session token stays in the httpOnly cookie.
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (e) {
-      // Ignore persistence errors
-    }
-  }
-
   isActive(): boolean {
     // Session is active if we have fingerprint and API client
     // Token validity is verified server-side via cookie
-    return this.fingerprint !== null && this.api !== null;
+    return this.fingerprint !== null && this.api !== null && this.account !== null;
   }
 
   remainingSeconds(): number {
@@ -181,22 +185,148 @@ class Session {
   }
 
   activate(opts: {
-    fingerprint: string;
     apiUrl: string;
-    publicKey: string;
+    account: Account;
     /** Server-provided expiry (epoch seconds); the JWT itself stays in the httpOnly cookie. */
     expiresAt?: number | null;
   }) {
-    this.fingerprint = opts.fingerprint;
-    this.publicKey = opts.publicKey;
+    const account = opts.account;
+    this.account = { ...account };
+    this.fingerprint = account.fingerprint;
+    this.publicKey = account.publicKey;
+    this._dek = null;
+    this._vaultUnlocked = !account.wrappedDek;
+    this._privateKey = null;
     this.api = new ApiClient(opts.apiUrl);
-    this.api.fingerprint = opts.fingerprint;
+    this.api.fingerprint = account.fingerprint;
     this.api.authenticated = true;
     this.api.onActivity = () => this.touchActivity();
     this.lastActivityAt = Date.now();
     this.expiresAt = opts.expiresAt ?? null;
-    // The session token lives in the httpOnly cookie, not in JS or sessionStorage.
-    this._persist();
+    this._notify();
+  }
+
+  /** True when the account has a wrapped DEK that has not been unlocked yet. */
+  needsVaultUnlock(): boolean {
+    return !!this.account && !!this.account.wrappedDek && !this._vaultUnlocked;
+  }
+
+  /** Raw account data-encryption key (in memory only; null for legacy accounts). */
+  getDek(): Uint8Array | null {
+    return this._dek;
+  }
+
+  /**
+   * Unlock the LUKS-like master key with the login password: unwrap the DEK,
+   * then unseal the PGP private key (which stays protected by the PGP
+   * passphrase). Keeps both in memory for this session only.
+   */
+  async unlockVault(loginPassword: string): Promise<void> {
+    if (!this.account) throw new Error('Not logged in');
+    if (!this.account.wrappedDek) {
+      this._vaultUnlocked = true;
+      this._notify();
+      return;
+    }
+    const dek = await unwrapDekWithPassword(this.account.wrappedDek, loginPassword);
+    let innerPrivateKey = this.account.privateKey;
+    if (isSealedString(innerPrivateKey)) {
+      innerPrivateKey = await openString(innerPrivateKey, dek);
+    }
+    this._dek = dek;
+    this.account = { ...this.account, privateKey: innerPrivateKey };
+    this._vaultUnlocked = true;
+    this._notify();
+  }
+
+  /**
+   * Unlock the vault, or migrate a legacy account (no wrapped DEK) to the
+   * master-key scheme using the login password (available right after login).
+   */
+  async ensureVault(loginPassword: string): Promise<void> {
+    if (!this.account) return;
+    if (this.account.wrappedDek) {
+      await this.unlockVault(loginPassword);
+      return;
+    }
+    // Legacy account created before the DEK layer: wrap a fresh DEK with the
+    // login password and seal the existing armored private key with it. Old
+    // entries remain readable via the legacy PGP fallback.
+    if (
+      this.api &&
+      this.account.privateKey.startsWith('-----BEGIN PGP PRIVATE KEY BLOCK-----')
+    ) {
+      const dek = generateDek();
+      const wrappedDek = await wrapDekWithPassword(dek, loginPassword);
+      const sealedKey = await sealString(this.account.privateKey, dek);
+      await this.api.updateDek(wrappedDek);
+      await this.api.updateKey(sealedKey);
+      this._dek = dek;
+      this._vaultUnlocked = true;
+      this.account = { ...this.account, wrappedDek };
+      this._notify();
+      return;
+    }
+    this._vaultUnlocked = true;
+    this._notify();
+  }
+
+  /** Seal the PGP-passphrase-protected private key with the DEK for upload. */
+  async sealPrivateKeyForUpload(armoredPrivateKey: string): Promise<string> {
+    if (!this._dek) return armoredPrivateKey;
+    return sealString(armoredPrivateKey, this._dek);
+  }
+
+  /** Replace the in-memory inner private key and store its sealed blob server-side. */
+  async updatePrivateKey(armoredPrivateKey: string): Promise<void> {
+    const sealed = await this.sealPrivateKeyForUpload(armoredPrivateKey);
+    if (this.api && this.api.authenticated) {
+      await this.api.updateKey(sealed);
+    }
+    if (this.account) {
+      this.account = { ...this.account, privateKey: armoredPrivateKey };
+    }
+    this._notify();
+  }
+
+  /** Wipe the master key from memory (e.g. when the page is hidden). */
+  clearDek(): void {
+    this._dek = null;
+    this._vaultUnlocked = false;
+    this._notify();
+  }
+
+  /**
+   * Restore the active session from the httpOnly cookie via GET /api/session.
+   * Used on page reload because no account data is persisted in the browser.
+   */
+  async restoreFromServer(apiUrl?: string): Promise<boolean> {
+    if (this.isActive()) return true;
+    const base = (apiUrl || defaultApiUrl()).replace(/\/+$/, '');
+    if (!base) return false;
+    const api = new ApiClient(base);
+    try {
+      const data = await api.getSession();
+      const account = accountFromSessionData(data);
+      if (!account.fingerprint || !account.publicKey || !account.privateKey) return false;
+      this.activate({ apiUrl: base, account, expiresAt: data.expires_at ?? null });
+      // activation's ApiClient is fresh; its authenticated flag is already set.
+      if (this.api) {
+        this.api.authenticated = true;
+        this.api.fingerprint = account.fingerprint;
+        this.api.onActivity = () => this.touchActivity();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Update the in-memory account record without touching persistent storage. */
+  setAccount(account: Account): void {
+    this.account = account;
+    this.fingerprint = account.fingerprint;
+    this.publicKey = account.publicKey;
     this._notify();
   }
 
@@ -205,7 +335,6 @@ class Session {
     if (opts.expiresAt !== undefined) {
       this.expiresAt = opts.expiresAt;
     }
-    this._persist();
     this._notify();
   }
 
@@ -241,22 +370,12 @@ class Session {
     this.expiresAt = null;
     this.lastActivityAt = null;
     this.publicKey = null;
+    this.account = null;
+    this._dek = null;
+    this._vaultUnlocked = false;
     this._privateKey = null;
     this._clearKeyTimer();
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(STORAGE_KEY);
-    }
     this._notify();
-  }
-
-  getState(): SessionState {
-    return {
-      fingerprint: this.fingerprint,
-      expiresAt: this.expiresAt,
-      lastActivity: this.lastActivityAt,
-      apiUrl: this.api?.baseUrl || null,
-      publicKey: this.publicKey,
-    };
   }
 
   subscribe(fn: () => void): () => void {

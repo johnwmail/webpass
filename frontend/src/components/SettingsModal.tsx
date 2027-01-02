@@ -1,12 +1,12 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
-import { getAccount, deleteAccount as deleteAccountFromDB, saveAccount, aesDecryptWithFallback, aesEncrypt } from '../lib/storage';
+import { getAccount, saveAccount } from '../lib/storage';
+import { wrapDekWithPassword, unwrapDekWithPassword } from '../lib/vault';
 import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, upgradeKeyProtection, getKeyProtection, type KeyProtection } from '../lib/crypto';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import QRCode from 'qrcode';
 import { GitSync } from './GitSync';
 import { ImportDialog } from './ImportDialog';
-import { KeyTransferModal } from './KeyTransferModal';
 import { SigningSettings } from './SigningSettings';
 import { VERSION as FRONTEND_VERSION, COMMIT as FRONTEND_COMMIT, BUILD_TIME as FRONTEND_BUILD_TIME } from '../lib/version';
 
@@ -28,7 +28,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
   const [labelError, setLabelError] = useState('');
 
   // Passphrase prompt for delete operations
-  const [showDeletePrompt, setShowDeletePrompt] = useState<'local' | 'full' | null>(null);
+  const [showDeletePrompt, setShowDeletePrompt] = useState<'full' | null>(null);
   const [deletePassphrase, setDeletePassphrase] = useState('');
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteMfaCode, setDeleteMfaCode] = useState('');
@@ -71,7 +71,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   // Import state
   const [showImport, setShowImport] = useState(false);
-  const [showKeyTransfer, setShowKeyTransfer] = useState(false);
 
   // Git sync state
   const [showGitSync, setShowGitSync] = useState(false);
@@ -587,7 +586,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setKeyProtection('argon2');
       setShowUpgradeProtection(false);
       setUpgradePassphrase('');
-      setSuccess('Key protection upgraded to Argon2id. Your passphrase is unchanged; other devices and exported backups still use the old protection until you re-export or re-transfer the key.');
+      setSuccess('Key protection upgraded to Argon2id. Your passphrase is unchanged; previously exported backups still use the old protection until you re-export the key.');
       setTimeout(() => setSuccess(''), 8000);
     } catch (e: any) {
       const msg = e?.message || 'Failed to upgrade key protection';
@@ -617,44 +616,31 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setPasswordChangeLoading(true);
     setError('');
     try {
-      // Get current account to re-encrypt API URL with new password
-      const account = await getAccount(fp);
-      if (!account) {
-        throw new Error('Account not found');
-      }
-
-      // Decrypt API URL with current password (also validates it locally).
-      // Legacy 100k-iteration data is transparently accepted.
-      const { plaintext: apiUrl } = await aesDecryptWithFallback(
-        account.apiUrlEncrypted,
-        currentPassword,
-        account.apiUrlSalt,
-        account.apiUrlIv
-      );
-
-      // Re-encrypt API URL with new password (not persisted yet)
-      const newEncrypted = await aesEncrypt(apiUrl, newPassword);
-
-      // Change the password on the server first. If it fails, the locally
-      // stored data still uses the old (valid) password.
       let reauthToken: string | undefined;
       if (!totpEnabled && passkeys.length > 0) {
         reauthToken = await verifyWithPasskey(currentPassword);
       }
+      // Re-wrap the LUKS-like master key (DEK) with the new login password.
+      const account = await getAccount(fp);
+      let newWrappedDek: string | undefined;
+      if (account?.wrappedDek) {
+        let dek = session.getDek();
+        if (!dek) {
+          dek = await unwrapDekWithPassword(account.wrappedDek, currentPassword);
+        }
+        newWrappedDek = await wrapDekWithPassword(dek, newPassword);
+      }
+      // The server revokes all sessions and clears the auth cookie on success.
       await session.api.changePassword(
         currentPassword,
         newPassword,
         totpEnabled ? passwordMfaCode.trim() : undefined,
-        reauthToken
+        reauthToken,
+        newWrappedDek
       );
-
-      // Save updated account to IndexedDB
-      await saveAccount({
-        ...account,
-        apiUrlEncrypted: newEncrypted.encrypted,
-        apiUrlSalt: newEncrypted.salt,
-        apiUrlIv: newEncrypted.iv,
-      });
+      if (newWrappedDek && account) {
+        session.setAccount({ ...account, wrappedDek: newWrappedDek });
+      }
 
       setSuccess('Password changed successfully. Please login with your new password.');
 
@@ -673,35 +659,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setError(e.message || 'Password change failed');
     }
     setPasswordChangeLoading(false);
-  };
-
-  // Delete local data only (IndexedDB)
-  const handleDeleteLocalData = async () => {
-    if (!showDeletePrompt) {
-      setShowDeletePrompt('local');
-      return;
-    }
-    setDeleteLoading(true);
-    setError('');
-    try {
-      // Verify PGP passphrase by attempting to decrypt private key
-      const account = await getAccount(fp);
-      if (!account) {
-        throw new Error('Account not found');
-      }
-      await decryptPrivateKey(account.privateKey, deletePassphrase);
-      // Delete from IndexedDB
-      await deleteAccountFromDB(fp);
-      console.info('Clear Local Data: account removed from IndexedDB and sessionStorage', 'fingerprint', fp, 'label', account.label || '(unnamed)');
-      setSuccess('Local data cleared');
-      setShowDeletePrompt(null);
-      setDeletePassphrase(''); setDeletePassword('');
-      setTimeout(() => setSuccess(''), 3000);
-      onLock();
-    } catch (e: any) {
-      setError(e.message || 'Delete failed');
-    }
-    setDeleteLoading(false);
   };
 
   // Delete full account (server + local)
@@ -735,9 +692,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
           reauthToken
         );
       }
-      // Delete from IndexedDB
-      await deleteAccountFromDB(fp);
-      console.info('Permanently Delete Account: server DB + IndexedDB + sessionStorage cleared', 'fingerprint', fp, 'label', account.label || '(unnamed)');
+      session.clear();
       setSuccess('Account permanently deleted');
       setShowDeletePrompt(null);
       setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode('');
@@ -859,6 +814,9 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
               )}
             </div>
             {labelError && <p class="error-msg" style="margin-top: 8px;">{labelError}</p>}
+            <p class="help-text" style="margin-top: 8px; font-size: 12px; color: var(--text-muted);">
+              Optional unique login ID (case-insensitive, no @). You can sign in with this name or your email.
+            </p>
             <div class="settings-row">
               <span class="label-text">Fingerprint</span>
               <span class="value-text" title={fp}>{formatFp(fp)}</span>
@@ -1027,7 +985,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                 <p class="help-text" style="font-size: 12px; margin: 0;">
                   The key and fingerprint stay the same. Other devices and exported
                   backups still use the old passphrase — re-export and update them.
-                  Cancel any active device transfer first.
                 </p>
                 <p class="help-text" data-testid="argon2-note" style="font-size: 12px; margin: 0;">
                   The key is protected with Argon2id (hard to brute-force offline).
@@ -1106,18 +1063,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
           </div>
 
           <SigningSettings />
-
-          {/* Device transfer */}
-          <div class="settings-section">
-            <h3>📱 Device Transfer</h3>
-            <p class="help-text" style="margin-bottom: 12px; font-size: 12px;">
-              Move this account's encrypted PGP key to a new device with a 15-minute link.
-              The server never sees your pairing code or PGP passphrase.
-            </p>
-            <button class="btn btn-sm" onClick={() => setShowKeyTransfer(true)}>
-              Transfer to new device
-            </button>
-          </div>
 
           {/* Data */}
           <div class="settings-section">
@@ -1627,22 +1572,14 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
           <div class="settings-section">
             <h3 style="color: var(--danger);">Danger Zone</h3>
             
-            <div style="margin-bottom: 16px;">
-              <p class="help-text" style="margin-bottom: 8px; font-size: 12px;">
-                🗑️ <strong>Clear Local Data</strong> — Remove stored data from this browser only. Server account remains intact.
-              </p>
-              <button
-                class="btn btn-sm"
-                onClick={handleDeleteLocalData}
-                disabled={deleteLoading}
-              >
-                {showDeletePrompt === 'local' ? '⚠️ Confirm with Passphrase' : 'Clear Local Data'}
-              </button>
-            </div>
+            <p class="help-text" data-testid="no-local-storage-note" style="margin-bottom: 16px; font-size: 12px;">
+              🔒 WebPass stores nothing in this browser (no IndexedDB, localStorage or
+              sessionStorage). Closing the browser or logging out discards the in-memory key.
+            </p>
 
             <div style="border-top: 1px solid var(--border); padding-top: 16px;">
               <p class="help-text" style="margin-bottom: 8px; font-size: 12px; color: var(--danger);">
-                ☠️ <strong>Permanently Delete Account</strong> — Delete everything: local data, server account, database records, and git repository files. This action cannot be undone.
+                ☠️ <strong>Permanently Delete Account</strong> — Delete everything: server account, database records, and git repository files. This action cannot be undone.
               </p>
               <button
                 class={`btn btn-sm btn-danger`}
@@ -1661,14 +1598,12 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         <div class="modal-overlay" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode(''); }}>
           <div class="modal" style="max-width: 400px;" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
-              <h3>{showDeletePrompt === 'local' ? '🗑️ Clear Local Data' : '☠️ Delete Account'}</h3>
+              <h3>☠️ Delete Account</h3>
               <button class="btn btn-ghost btn-icon" onClick={(e) => { e.stopPropagation(); setShowDeletePrompt(null); setDeletePassphrase(''); setDeletePassword(''); setDeleteMfaCode(''); }}>✕</button>
             </div>
             <div class="modal-body">
               <p style="margin-bottom: 16px; font-size: 13px; color: var(--text-muted);">
-                {showDeletePrompt === 'local'
-                  ? 'Enter your PGP passphrase to confirm clearing local data.'
-                  : 'Enter your PGP passphrase to permanently delete your account. This action cannot be undone.'}
+                Enter your PGP passphrase to permanently delete your account. This action cannot be undone.
               </p>
               <div class="field">
                 <label class="label">PGP Passphrase</label>
@@ -1678,8 +1613,8 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                   value={deletePassphrase}
                   onInput={(e) => setDeletePassphrase((e.target as HTMLInputElement).value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && deletePassphrase && (showDeletePrompt === 'local' || deletePassword)) {
-                      showDeletePrompt === 'local' ? handleDeleteLocalData() : handleDeleteFullAccount();
+                    if (e.key === 'Enter' && deletePassphrase && deletePassword) {
+                      handleDeleteFullAccount();
                     }
                   }}
                   placeholder="Enter your PGP passphrase"
@@ -1739,7 +1674,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                 </button>
                 <button
                   class="btn btn-danger"
-                  onClick={() => showDeletePrompt === 'local' ? handleDeleteLocalData() : handleDeleteFullAccount()}
+                  onClick={handleDeleteFullAccount}
                   disabled={!deletePassphrase || (showDeletePrompt === 'full' && !deletePassword) || deleteLoading}
                 >
                   {deleteLoading ? <><span class="spinner" /> Deleting...</> : 'Confirm'}
@@ -1830,8 +1765,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         />
       )}
 
-      {/* Device transfer */}
-      {showKeyTransfer && <KeyTransferModal onClose={() => setShowKeyTransfer(false)} />}
     </div>
   );
 }
