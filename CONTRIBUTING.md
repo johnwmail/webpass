@@ -78,7 +78,7 @@ Feature suggestions are welcome! Please provide:
 ### Backend
 
 ```bash
-# Install Go 1.26+
+# Install Go 1.27+
 go version
 
 # Install dependencies

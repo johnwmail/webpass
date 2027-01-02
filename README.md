@@ -5,7 +5,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 [![CI](https://github.com/johnwmail/webpass/actions/workflows/ci.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/ci.yml)
 [![Integration Tests](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml/badge.svg)](https://github.com/johnwmail/webpass/actions/workflows/integration-test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go)](https://go.dev)
 
 ## ✨ Features
 
@@ -58,7 +58,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 | -------- | --------------------------------------- |
 | Frontend | TypeScript + Preact + Vite             |
 | Crypto   | OpenPGP.js + Web Crypto API (PBKDF2)   |
-| Backend  | Go 1.26 + SQLite (pure-Go, no CGO)     |
+| Backend  | Go 1.27 + SQLite (pure-Go, no CGO)     |
 | Git      | go-git (pure Go, no Git CLI needed)    |
 | Auth     | httpOnly session cookie + CSRF + bcrypt + TOTP/WebAuthn |
 | Testing  | Playwright (88 E2E tests) + Vitest     |
@@ -68,7 +68,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 
 ### Prerequisites
 
-- Go 1.26+
+- Go 1.27+
 - Node.js 24+
 - npm
 - Docker (for container deployment)
