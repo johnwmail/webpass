@@ -1,8 +1,8 @@
 module github.com/johnwmail/webpass
 
-go 1.26.1
+go 1.27.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/go-git/go-git/v5 v5.19.5
