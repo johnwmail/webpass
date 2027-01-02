@@ -331,13 +331,13 @@ CGO_ENABLED=0 GOOS=openbsd GOARCH=amd64 \
   go build -ldflags="-s -w" -o webpass-server ./cmd/srv
 ```
 
-See [DEPLOY-OPENBSD.md](DEPLOY-OPENBSD.md) for the `rc.d` service, dedicated
+See [openbsd/DEPLOY-OPENBSD.md](openbsd/DEPLOY-OPENBSD.md) for the `rc.d` service, dedicated
 user setup, and filesystem paths.
 
 ### Backups
 
 Back up the database and Git repos (paths are the Docker defaults; on OpenBSD
-see [`DEPLOY-OPENBSD.md`](DEPLOY-OPENBSD.md)):
+see [`openbsd/DEPLOY-OPENBSD.md`](openbsd/DEPLOY-OPENBSD.md)):
 
 | What | Where | Notes |
 | ---- | ----- | ----- |
