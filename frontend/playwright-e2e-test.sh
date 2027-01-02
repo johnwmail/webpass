@@ -104,7 +104,7 @@ trap cleanup EXIT INT TERM HUP
 cd "$ROOT_DIR"
 
 if ! command -v go &> /dev/null; then
-    log_error "Go is not installed. Please install Go 1.26+"
+    log_error "Go is not installed. Please install Go 1.27+"
     exit 1
 fi
 
