@@ -32,6 +32,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -45,16 +46,13 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    // Log out and log back in with email + password to exercise login cookies.
+    await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Select account and login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-
-    // Login
     await page.getByRole('button', { name: /Login/i }).click();
-
-    // Wait for successful login
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
 
     // Check that auth cookie is set
@@ -87,6 +85,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -100,13 +99,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Verify cookie exists before logout
     const cookiesBefore = await context.cookies();
@@ -139,6 +132,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -152,13 +146,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
     // Create a test entry
     await page.getByRole('button', { name: 'Entry' }).click();
@@ -179,7 +167,7 @@ test.describe('Cookie Authentication', () => {
     expect(unauth.status()).toBe(401);
 
     // Try to login again - should work with correct password
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
 
@@ -202,6 +190,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -215,16 +204,14 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
-    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
 
-    // Login
-    await page.locator('.account-item').first().click({ timeout: 5000 });
-    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
-    await page.getByRole('button', { name: /Login/i }).click();
-    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
-
-    // Reload the page
+    // Reload the page: cookie restores the account, then the login password
+    // unwraps the in-memory DEK (LUKS-like vault unlock).
     await page.reload();
+    await page.getByRole('heading', { name: 'Unlock Vault' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Unlock Vault/i }).click();
 
     // Should still be logged in (session should persist)
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
@@ -247,6 +234,7 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await fillRegistrationCode(page, testUser.registrationCode);
@@ -260,10 +248,10 @@ test.describe('Cookie Authentication', () => {
     await page.getByRole('button', { name: /Next/i }).last().click();
     await page.getByText('Enable 2FA', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Complete Setup/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
-
-    // Select account
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
 
     // Capture cookies before the failed attempt.
     const cookiesBefore = await context.cookies();

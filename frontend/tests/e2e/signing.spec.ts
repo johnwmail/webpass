@@ -211,53 +211,23 @@ test.describe('Entry signing', () => {
       await page.getByPlaceholder('Enter your PGP passphrase').fill(pgpPassphrase);
       await page.getByRole('button', { name: 'Unlock', exact: true }).click();
     };
-    // IndexedDB account flags of the logged-in account (what makes up "this device").
+    // Account flags now live in memory and are persisted server-side via
+    // GET /api/session (no IndexedDB/localStorage).
     const readFlags = () =>
       page.evaluate(async () => {
-        const fp = (window as any).__webpass.session.fingerprint;
-        const db: IDBDatabase = await new Promise((res, rej) => {
-          const r = indexedDB.open('webpass');
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
-        });
-        const acc: any = await new Promise((res, rej) => {
-          const r = db.transaction('accounts').objectStore('accounts').get(fp);
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
-        });
-        db.close();
+        const acc = (window as any).__webpass.session.account;
         return {
-          signEntries: !!acc.signEntries,
-          strictSigning: !!acc.strictSigning,
-          policyVersion: acc.policyVersion ?? 0,
-          policyStrict: !!acc.policyStrict,
+          signEntries: !!acc?.signEntries,
+          strictSigning: !!acc?.strictSigning,
+          policyVersion: acc?.policyVersion ?? 0,
+          policyStrict: !!acc?.policyStrict,
         };
-      });
-    // Forget every signing setting, as on a browser that has never been configured.
-    const resetDeviceFlags = () =>
-      page.evaluate(async () => {
-        const fp = (window as any).__webpass.session.fingerprint;
-        const db: IDBDatabase = await new Promise((res, rej) => {
-          const r = indexedDB.open('webpass');
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
-        });
-        const acc: any = await new Promise((res, rej) => {
-          const r = db.transaction('accounts').objectStore('accounts').get(fp);
-          r.onsuccess = () => res(r.result);
-          r.onerror = () => rej(r.error);
-        });
-        for (const k of ['signEntries', 'strictSigning', 'policyVersion', 'policyStrict']) delete acc[k];
-        await new Promise<void>((res, rej) => {
-          const tx = db.transaction('accounts', 'readwrite');
-          tx.objectStore('accounts').put(acc);
-          tx.oncomplete = () => res();
-          tx.onerror = () => rej(tx.error);
-        });
-        db.close();
       });
     const reloadToMain = async () => {
       await page.reload();
+      await page.getByRole('heading', { name: 'Unlock Vault' }).waitFor({ timeout: 10000 });
+      await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+      await page.getByRole('button', { name: /Unlock Vault/i }).click();
       await page.getByText('Select an entry or create a new one').waitFor({ timeout: 30000 });
     };
 
@@ -291,9 +261,8 @@ test.describe('Entry signing', () => {
     expect((await readFlags()).policyVersion).toBeGreaterThanOrEqual(1);
     await page.getByRole('button', { name: '✕' }).first().click();
 
-    // Device B: nothing configured locally. After login the signed policy is applied.
-    await resetDeviceFlags();
-    expect(await readFlags()).toMatchObject({ signEntries: false, strictSigning: false, policyStrict: false });
+    // Fresh page load: account settings are restored from the server (nothing
+    // is persisted in the browser) and the signed policy is verified again.
     await reloadToMain();
     await expect
       .poll(readFlags, { timeout: 30000 })

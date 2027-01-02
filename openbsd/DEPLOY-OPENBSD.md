@@ -76,11 +76,13 @@ install -o root -g wheel -m 0755 openbsd/webpass.rc /etc/rc.d/webpass
 install -o root -g _webpass -m 0640 openbsd/webpass.env.example /etc/webpass.env
 ```
 
-Edit `/etc/webpass.env` and at minimum set `JWT_SECRET` to a fresh value:
+Edit `/etc/webpass.env` and set both `JWT_SECRET` and `DATA_ENCRYPTION_KEY` to fresh, independent values:
 
 ```sh
 openssl rand -hex 32
 ```
+
+Keep `DATA_ENCRYPTION_KEY` out of `/var/webpass` backups (store it separately): if the key and DB backup leak together, TOTP at-rest encryption is useless.
 
 The `webpass` rc.d script sources `/etc/webpass.env` as `_webpass`, so the file
 must stay readable by that user (mode `0640`, group `_webpass`). Secrets stay
@@ -159,7 +161,7 @@ Back up **all** of the following together:
 | What | Where | Notes |
 | ---- | ----- | ----- |
 | SQLite database | `/var/webpass/db.sqlite3` (+ `-wal`, `-shm`) | WAL mode: use `sqlite3 ... ".backup"` while the service runs; a plain `cp` of a live WAL database can be inconsistent |
-| `data_encryption.key` | `/var/webpass/data_encryption.key` (or the `DATA_ENCRYPTION_KEY` value in `/etc/webpass.env`) | Encrypts the TOTP secrets. If it is lost, every TOTP secret is undecryptable and 2FA logins stop working |
+| `DATA_ENCRYPTION_KEY` | Environment/secret store (not on disk next to the DB) | Encrypts the TOTP secrets. If it is lost, every TOTP secret is undecryptable and 2FA logins stop working |
 | Git repos | `/var/webpass/git-repos` | Encrypted blobs only; optional if the Git remote holds the data |
 | `/etc/webpass.env` | `/etc/webpass.env` | `JWT_SECRET` and other settings (keep it private) |
 
@@ -174,16 +176,35 @@ install -d -o _webpass -g _webpass -m 0700 $d
 # Consistent online copy of the database (also captures the WAL contents).
 # Run it as _webpass so no root-owned -wal/-shm files appear in /var/webpass:
 doas -u _webpass sqlite3 /var/webpass/db.sqlite3 ".backup $d/db.sqlite3"
-cp -p /var/webpass/data_encryption.key $d/       # store this elsewhere too
 tar -C /var/webpass -czf $d/git-repos.tar.gz git-repos
 ```
 
-- **Upgrade**: install the new binary over `/usr/local/bin/webpass-server` and
-  `rcctl restart webpass`. Schema migrations run automatically on startup and
-  are forward-only — never downgrade a database with an older binary.
+- **Upgrade**: back up the database and `git-repos` first, install the new
+  binary over `/usr/local/bin/webpass-server`, and `rcctl restart webpass`.
+  Schema migrations (including `019-account-identity` and `020-wrapped-dek` for
+  the zero-client-storage/DEK model) run automatically on startup and are
+  forward-only — never downgrade a database with an older binary without
+  restoring both the binary and the pre-upgrade database backup.
+  - **`DATA_ENCRYPTION_KEY` is required for persistent databases.** If the old
+    version used the auto-generated `/var/webpass/data_encryption.key`, put
+    that exact value into `/etc/webpass.env` as `DATA_ENCRYPTION_KEY` before
+    starting the new binary (do not generate a fresh key if TOTP is configured,
+    or existing TOTP secrets become undecryptable). After verifying 2FA logins,
+    remove `/var/webpass/data_encryption.key` and keep the key only in the
+    external secret store / `/etc/webpass.env`.
+  - **Existing web accounts need private-key migration.** In versions before
+    the zero-client-storage model, the PGP private key lived only in the
+    browser's IndexedDB and the server stored no `email`,
+    `encrypted_private_key`, or `wrapped_dek`. The new binary's embedded SPA no
+    longer reads IndexedDB, so have users export their encrypted private key
+    from the old Web UI (Settings → Export Private Key) **before replacing the
+    old binary**, then use the legacy-account migration flow (or a one-time
+    migration tool) to set their login email and upload the key. Entries,
+    TOTP, passkeys and Git config remain in the database, but old
+    IndexedDB-only label/signing settings are not carried over.
 - **Restore**: stop the service, copy `db.sqlite3` (without old `-wal`/`-shm`
-  files), `data_encryption.key` and `git-repos` back into `/var/webpass`
-  (owned by `_webpass`, key mode 0600), then start it.
+  files) and `git-repos` back into `/var/webpass` (owned by `_webpass`), provide
+  the same `DATA_ENCRYPTION_KEY`, then start it.
 
 ## 7. Notes and caveats
 
@@ -202,8 +223,7 @@ Default settings (no configuration required):
 
 Automatically unveiled paths:
 
-- the database directory plus WAL/SHM files, and `data_encryption.key`
-  (unless `DATA_ENCRYPTION_KEY` is set)
+- the database directory plus WAL/SHM files
 - `GIT_REPO_ROOT`
 - the registration code file
 - an optional `STATIC_DIR`

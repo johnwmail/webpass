@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import {
   generateKeyPair,
   getFingerprint,
+  getKeyEmail,
   decryptPrivateKey,
   changePrivateKeyPassphrase,
   importPrivateKey,
@@ -37,6 +38,12 @@ describe('generateKeyPair', () => {
     expect(result.publicKey).toContain('-----BEGIN PGP PUBLIC KEY BLOCK-----');
     expect(result.privateKey).toContain('-----BEGIN PGP PRIVATE KEY BLOCK-----');
     expect(result.fingerprint).toMatch(/^(?:[0-9A-F]{40}|[0-9A-F]{64})$/);
+  }, 30000);
+
+  it('embeds the login email in the PGP user ID and can read it back', async () => {
+    const result = await generateKeyPair('email-passphrase-123', 'User@Example.com');
+    expect(await getKeyEmail(result.publicKey)).toBe('user@example.com');
+    expect(await getKeyEmail(result.privateKey)).toBe('user@example.com');
   }, 30000);
 
   it('generates deterministic fingerprints for same inputs', async () => {

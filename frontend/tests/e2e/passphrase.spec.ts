@@ -130,19 +130,7 @@ test.describe('Change PGP passphrase', () => {
 
     // Turn the stored key into a pre-v0.14 key: same key, iterated S2K protection.
     const armored: string = await page.evaluate(async () => {
-      const fp = (window as any).__webpass.session.fingerprint;
-      const db: IDBDatabase = await new Promise((res, rej) => {
-        const r = indexedDB.open('webpass');
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      });
-      const acc: any = await new Promise((res, rej) => {
-        const r = db.transaction('accounts').objectStore('accounts').get(fp);
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      });
-      db.close();
-      return acc.privateKey as string;
+      return (window as any).__webpass.session.account.privateKey as string;
     });
     const decrypted = await openpgp.decryptKey({
       privateKey: await openpgp.readPrivateKey({ armoredKey: armored }),
@@ -150,25 +138,9 @@ test.describe('Change PGP passphrase', () => {
     });
     const legacy = (await openpgp.encryptKey({ privateKey: decrypted, passphrase })).armor();
     await page.evaluate(async (legacyKey: string) => {
-      const fp = (window as any).__webpass.session.fingerprint;
-      const db: IDBDatabase = await new Promise((res, rej) => {
-        const r = indexedDB.open('webpass');
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      });
-      const acc: any = await new Promise((res, rej) => {
-        const r = db.transaction('accounts').objectStore('accounts').get(fp);
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      });
-      acc.privateKey = legacyKey;
-      await new Promise<void>((res, rej) => {
-        const tx = db.transaction('accounts', 'readwrite');
-        tx.objectStore('accounts').put(acc);
-        tx.oncomplete = () => res();
-        tx.onerror = () => rej(tx.error);
-      });
-      db.close();
+      const session = (window as any).__webpass.session;
+      await session.api.updateKey(legacyKey);
+      session.setAccount({ ...session.account, privateKey: legacyKey });
     }, legacy);
 
     await page.getByRole('button', { name: /Settings/i }).click();

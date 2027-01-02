@@ -46,9 +46,11 @@ jobs:
             rm -rf "$WORK"
             mkdir -p "$WORK" "$WORK/tmp" "$WORK/extra"
             JWT_SECRET=$(openssl rand -hex 32)
+            DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)
             TMPDIR="$WORK/tmp" \
             OPENBSD_PLEDGE_PROMISES="stdio rpath wpath cpath inet dns unix flock fattr" \
             OPENBSD_UNVEIL_EXTRA_PATHS="$WORK/extra:rwc" \
+            DATA_ENCRYPTION_KEY="$DATA_ENCRYPTION_KEY" \
             DB_PATH="$WORK/db.sqlite3" \
             GIT_REPO_ROOT="$WORK/git-repos" \
             REGISTRATION_ENABLED=true \

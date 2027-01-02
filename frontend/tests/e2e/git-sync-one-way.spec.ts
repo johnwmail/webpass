@@ -143,6 +143,9 @@ test.describe('Git Sync - One-Way Sync Behavior', () => {
     // Step 2: delete Entry One locally, add Entry Two + Entry Three, push again.
     await deleteEntryViaSession(page, pathOne);
     await page.reload();
+    await page.getByRole('heading', { name: 'Unlock Vault' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Unlock Vault/i }).click();
     await page.getByText('Select an entry or create a new one').waitFor({ timeout: 10000 });
 
     await createEntry(page, 'FolderTwo', entryTwoName, 'PasswordTwo123!');

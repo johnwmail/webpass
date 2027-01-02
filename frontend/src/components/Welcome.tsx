@@ -1,10 +1,8 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
-import type { Account } from '../types';
-import { listAccounts, getAccount, aesDecryptWithFallback, aesEncrypt, saveAccount } from '../lib/storage';
 import { ApiClient } from '../lib/api';
-import { session } from '../lib/session';
+import { session, accountFromSessionData, defaultApiUrl } from '../lib/session';
 import { Footer } from './Footer';
-import { Lock, Key, Shield } from 'lucide-preact';
+import { Shield } from 'lucide-preact';
 import { startAuthentication } from '@simplewebauthn/browser';
 
 interface Props {
@@ -13,19 +11,19 @@ interface Props {
 }
 
 export function Welcome({ onSetup, onLogin }: Props) {
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [selectedFp, setSelectedFp] = useState<string | null>(null);
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [needs2fa, setNeeds2fa] = useState(false);
   const [totpEnabled, setTotpEnabled] = useState(true);
   const [webauthnEnabled, setWebauthnEnabled] = useState(false);
-  const [pendingApiUrl, setPendingApiUrl] = useState<string | null>(null);
+  const [pendingFingerprint, setPendingFingerprint] = useState<string | null>(null);
+  const [client, setClient] = useState<ApiClient | null>(null);
+  const [apiUrl, setApiUrl] = useState(defaultApiUrl);
   const [useRecovery, setUseRecovery] = useState(false);
   const [recoveryCode, setRecoveryCode] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [loadingAccounts, setLoadingAccounts] = useState(true);
 
   // The 2FA fields only appear after the password step succeeds, so focus has
   // to be moved explicitly; otherwise the cursor stays on the Login button.
@@ -39,89 +37,51 @@ export function Welcome({ onSetup, onLogin }: Props) {
     input?.select();
   }, [needs2fa, totpEnabled, useRecovery]);
 
-  useEffect(() => {
-    listAccounts()
-      .then((accs) => {
-        setAccounts(accs);
-        if (accs.length === 1) setSelectedFp(accs[0].fingerprint);
-      })
-      .catch(() => { })
-      .finally(() => setLoadingAccounts(false));
-  }, []);
-
-  const formatFp = (fp: string) => {
-    const upper = fp.toUpperCase();
-    return upper.replace(/(.{4})/g, '$1 ').trim();
+  const loginErrorMessage = (err: any, fallback: string) => {
+    const msg = err?.message || fallback;
+    return /invalid credentials/i.test(msg) ? 'Wrong password' : msg;
   };
 
-  const formatFpShort = (fp: string) => {
-    const upper = fp.toUpperCase();
-    return upper.slice(0, 8);
+  const finishLogin = async (api: ApiClient, apiBase: string, loginPassword: string, expiresAt?: number) => {
+    api.authenticated = true;
+    const data = await api.getSession();
+    if (!data.encrypted_private_key) {
+      throw new Error('This account has no wrapped PGP key on the server yet. Import or register the key in Setup.');
+    }
+    session.activate({
+      apiUrl: apiBase,
+      account: accountFromSessionData(data),
+      expiresAt: expiresAt ?? data.expires_at ?? null,
+    });
+    await session.ensureVault(loginPassword);
+    onLogin();
   };
 
   const handlePasskeyLogin = async () => {
-    if (!selectedFp || !password || !pendingApiUrl) return;
+    if (!client || !password || !pendingFingerprint) return;
     setLoading(true);
     setError('');
     try {
-      const api = new ApiClient(pendingApiUrl);
-      api.fingerprint = selectedFp;
-      const begin = await api.webauthnLoginBegin(password);
+      const begin = await client.webauthnLoginBegin(password);
       const assertion = await startAuthentication({ optionsJSON: begin.options as any });
-      const result = await api.webauthnLoginFinish(begin.challenge_id, assertion);
-      const account = await getAccount(selectedFp);
-      session.activate({
-        fingerprint: selectedFp,
-        apiUrl: pendingApiUrl,
-        publicKey: account?.publicKey || '',
-        expiresAt: result.expires_at ?? null,
-      });
-      onLogin();
+      const result = await client.webauthnLoginFinish(begin.challenge_id, assertion);
+      await finishLogin(client, client.baseUrl, password, result.expires_at);
     } catch (e: any) {
-      setError(e.message || 'Passkey login failed');
+      setError(loginErrorMessage(e, 'Passkey login failed'));
     }
     setLoading(false);
   };
 
   const handleLogin = async (e: Event) => {
     e.preventDefault();
-    if (!selectedFp || !password) return;
+    if (!email.trim() || !password) return;
 
     setError('');
     setLoading(true);
 
     try {
-      const account = await getAccount(selectedFp);
-      if (!account) throw new Error('Account not found');
-
-      let apiUrl: string;
-      try {
-        const decrypted = await aesDecryptWithFallback(
-          account.apiUrlEncrypted,
-          password,
-          account.apiUrlSalt,
-          account.apiUrlIv
-        );
-        apiUrl = decrypted.plaintext;
-
-        // Transparently upgrade accounts encrypted with the old 100k KDF.
-        if (decrypted.usedLegacyIterations) {
-          const upgraded = await aesEncrypt(apiUrl, password);
-          await saveAccount({
-            ...account,
-            apiUrlEncrypted: upgraded.encrypted,
-            apiUrlSalt: upgraded.salt,
-            apiUrlIv: upgraded.iv,
-          });
-        }
-      } catch {
-        throw new Error('Wrong password');
-      }
-
-      const api = new ApiClient(apiUrl);
-      api.fingerprint = selectedFp;
-
       if (needs2fa) {
+        if (!client || !pendingFingerprint) throw new Error('Login failed');
         let result: { expires_at?: number };
         if (useRecovery) {
           if (!recoveryCode) {
@@ -129,43 +89,34 @@ export function Welcome({ onSetup, onLogin }: Props) {
             setLoading(false);
             return;
           }
-          result = await api.loginRecovery(password, recoveryCode);
+          result = await client.loginRecovery(password, recoveryCode);
         } else {
           if (!totpCode) {
             setError('Enter your 2FA code');
             setLoading(false);
             return;
           }
-          result = await api.login2fa(password, totpCode);
+          result = await client.login2fa(password, totpCode);
         }
-        session.activate({
-          fingerprint: selectedFp,
-          apiUrl,
-          publicKey: account.publicKey,
-          expiresAt: result.expires_at ?? null,
-        });
-        onLogin();
-        return;
+        await finishLogin(client, client.baseUrl, password, result.expires_at);
       } else {
-        const result = await api.login(password);
+        const base = (apiUrl.trim() || defaultApiUrl()).replace(/\/+$/, '');
+        const api = new ApiClient(base);
+        const result = await api.loginByIdentifier(email.trim(), password);
+        api.fingerprint = result.fingerprint;
         if (result.requires_2fa) {
+          setClient(api);
+          setPendingFingerprint(result.fingerprint);
           setNeeds2fa(true);
           setTotpEnabled(result.totp !== false);
           setWebauthnEnabled(!!result.webauthn);
-          setPendingApiUrl(apiUrl);
           setLoading(false);
           return;
         }
-        session.activate({
-          fingerprint: selectedFp,
-          apiUrl,
-          publicKey: account.publicKey,
-          expiresAt: result.expires_at ?? null,
-        });
-        onLogin();
+        await finishLogin(api, base, password, result.expires_at);
       }
     } catch (err: any) {
-      setError(err.message || 'Login failed');
+      setError(loginErrorMessage(err, 'Login failed'));
     }
     setLoading(false);
   };
@@ -194,168 +145,157 @@ export function Welcome({ onSetup, onLogin }: Props) {
 
         <div class="card">
           <form onSubmit={handleLogin}>
-            {accounts.length > 0 && (
-              <div class="field">
-                <label class="label">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                    <Key size={14} /> Select Account
-                  </span>
-                </label>
-                {accounts.map((acc) => (
-                  <div
-                    key={acc.fingerprint}
-                    class={`account-item ${selectedFp === acc.fingerprint ? 'selected' : ''}`}
-                    onClick={() => {
-                      setSelectedFp(acc.fingerprint);
-                      setNeeds2fa(false);
-                      setTotpCode('');
-                      setUseRecovery(false);
-                      setRecoveryCode('');
-                      setPendingApiUrl(null);
-                      setWebauthnEnabled(false);
-                      setTotpEnabled(true);
-                      setError('');
-                    }}
-                  >
-                    <Shield size={18} style={{ color: 'var(--accent)' }} />
-                    <span class="fp">
-                      {acc.label ? `${acc.label} (${formatFpShort(acc.fingerprint)})` : formatFp(acc.fingerprint)}
-                    </span>
-                    {selectedFp === acc.fingerprint && (
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" style={{ color: 'var(--success)' }}>
-                        <polyline points="20 6 9 17 4 12" />
-                      </svg>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
+            <div class="notice notice-info" style="margin-bottom: 16px; font-size: 12px;">
+              <Shield size={16} style={{ flexShrink: 0 }} />
+              <span>Nothing is stored in this browser. Your key and settings are loaded into memory for this session only.</span>
+            </div>
 
-            {loadingAccounts ? (
-              <div class="field">
-                <div class="skeleton skeleton-title" style="width: 40%" />
-                <div class="skeleton skeleton-text" style="width: 100%" />
-                <div class="skeleton skeleton-text" style="width: 85%" />
-              </div>
-            ) : accounts.length === 0 ? (
-              <div style="text-align: center; padding: 24px 0; color: var(--text-muted);">
-                <div style={{ marginBottom: '16px', opacity: 0.5 }}>
-                  <Lock size={48} style={{ margin: '0 auto' }} />
-                </div>
-                <p style="margin-bottom: 20px; font-size: 14px;">No accounts found. Create one to get started.</p>
-                <button type="button" class="btn btn-primary btn-block" onClick={onSetup}>
-                  Get Started →
-                </button>
-              </div>
-            ) : (
-              <>
-                <div class="field">
-                  <label class="label">Password</label>
+            <div class="field">
+              <label class="label">Login Email</label>
+              <input
+                class="input"
+                type="text"
+                inputMode="email"
+                value={email}
+                onInput={(e) => {
+                  setEmail((e.target as HTMLInputElement).value);
+                  setError('');
+                  if (needs2fa) {
+                    setNeeds2fa(false);
+                    setPendingFingerprint(null);
+                    setClient(null);
+                    setTotpCode('');
+                    setRecoveryCode('');
+                  }
+                }}
+                placeholder="you@example.com"
+                autocomplete="username"
+                disabled={loading || needs2fa}
+              />
+            </div>
+
+            <div class="field">
+              <label class="label">Password</label>
+              <input
+                class="input"
+                type="password"
+                value={password}
+                onInput={(e) => {
+                  setPassword((e.target as HTMLInputElement).value);
+                  setError('');
+                }}
+                placeholder="Enter your login password"
+                autocomplete="current-password"
+                disabled={loading}
+              />
+            </div>
+
+            {!needs2fa && (
+              <details style="margin-bottom: 12px;">
+                <summary style="cursor: pointer; color: var(--text-muted); font-size: 12px;">Server settings</summary>
+                <div class="field" style="margin-top: 8px;">
+                  <label class="label">Server URL</label>
                   <input
-                    class="input"
-                    type="password"
-                    value={password}
-                    onInput={(e) => {
-                      setPassword((e.target as HTMLInputElement).value);
-                      setError('');
-                    }}
-                    placeholder="Enter your login password"
-                    autocomplete="current-password"
-                    disabled={!selectedFp}
+                    class="input input-mono"
+                    type="url"
+                    value={apiUrl}
+                    onInput={(e) => setApiUrl((e.target as HTMLInputElement).value)}
+                    placeholder="https://webpass.example.com"
+                    disabled={loading}
                   />
                 </div>
-
-                {needs2fa && (
-                  <div class="field">
-                    {webauthnEnabled && (
-                      <>
-                        <button
-                          type="button"
-                          class="btn btn-primary btn-block"
-                          onClick={handlePasskeyLogin}
-                          disabled={loading}
-                        >
-                          {loading ? 'Waiting for passkey...' : '🔐 Use Face ID / passkey'}
-                        </button>
-                        {totpEnabled && (
-                          <p style="text-align: center; color: var(--text-muted); font-size: 12px; margin: 10px 0;">
-                            or enter your authenticator code
-                          </p>
-                        )}
-                      </>
-                    )}
-                    {totpEnabled && (
-                      <>
-                        <label class="label">{useRecovery ? 'Recovery Code' : '2FA Code'}</label>
-                        {useRecovery ? (
-                          <input
-                            key="recovery-code"
-                            class="input input-mono"
-                            type="text"
-                            ref={recoveryInputRef}
-                            value={recoveryCode}
-                            onInput={(e) => {
-                              setRecoveryCode((e.target as HTMLInputElement).value);
-                              setError('');
-                            }}
-                            placeholder="XXXX-XXXX-XXXX-XXXX"
-                            autocomplete="one-time-code"
-                          />
-                        ) : (
-                          <input
-                            key="totp-code"
-                            class="input input-mono"
-                            type="text"
-                            ref={totpInputRef}
-                            value={totpCode}
-                            onInput={(e) => {
-                              setTotpCode((e.target as HTMLInputElement).value);
-                              setError('');
-                            }}
-                            placeholder="6-digit code"
-                            autocomplete="one-time-code"
-                            maxLength={6}
-                            inputMode="numeric"
-                            pattern="[0-9]*"
-                          />
-                        )}
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          style="margin-top: 8px;"
-                          onClick={() => {
-                            setUseRecovery(!useRecovery);
-                            setError('');
-                          }}
-                        >
-                          {useRecovery ? 'Use authenticator code' : 'Use a recovery code'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {error && <p class="error-msg">{error}</p>}
-
-                <div style="display: flex; gap: 10px; margin-top: 12px;">
-                  <button
-                    type="submit"
-                    class="btn btn-primary"
-                    style="flex: 1;"
-                    disabled={!selectedFp || !password || loading || (needs2fa && (!totpEnabled || (useRecovery ? !recoveryCode : !totpCode)))}
-                  >
-                    {loading ? (
-                      <><span class="spinner" /> Logging in...</>
-                    ) : needs2fa ? 'Verify' : (
-                      <><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '6px' }}><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4" /><polyline points="10 17 15 12 10 7" /><line x1="15" y1="12" x2="3" y2="12" /></svg> Login</>
-                    )}
-                  </button>
-                  <button type="button" class="btn" onClick={onSetup}>
-                    Setup →
-                  </button>
-                </div>
-              </>
+              </details>
             )}
+
+            {needs2fa && (
+              <div class="field">
+                {webauthnEnabled && (
+                  <>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-block"
+                      onClick={handlePasskeyLogin}
+                      disabled={loading}
+                    >
+                      {loading ? 'Waiting for passkey...' : '🔐 Use Face ID / passkey'}
+                    </button>
+                    {totpEnabled && (
+                      <p style="text-align: center; color: var(--text-muted); font-size: 12px; margin: 10px 0;">
+                        or enter your authenticator code
+                      </p>
+                    )}
+                  </>
+                )}
+                {totpEnabled && (
+                  <>
+                    <label class="label">{useRecovery ? 'Recovery Code' : '2FA Code'}</label>
+                    {useRecovery ? (
+                      <input
+                        key="recovery-code"
+                        class="input input-mono"
+                        type="text"
+                        ref={recoveryInputRef}
+                        value={recoveryCode}
+                        onInput={(e) => {
+                          setRecoveryCode((e.target as HTMLInputElement).value);
+                          setError('');
+                        }}
+                        placeholder="XXXX-XXXX-XXXX-XXXX"
+                        autocomplete="one-time-code"
+                      />
+                    ) : (
+                      <input
+                        key="totp-code"
+                        class="input input-mono"
+                        type="text"
+                        ref={totpInputRef}
+                        value={totpCode}
+                        onInput={(e) => {
+                          setTotpCode((e.target as HTMLInputElement).value);
+                          setError('');
+                        }}
+                        placeholder="6-digit code"
+                        autocomplete="one-time-code"
+                        maxLength={6}
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      style="margin-top: 8px;"
+                      onClick={() => {
+                        setUseRecovery(!useRecovery);
+                        setError('');
+                      }}
+                    >
+                      {useRecovery ? 'Use authenticator code' : 'Use a recovery code'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {error && <p class="error-msg">{error}</p>}
+
+            <div style="display: flex; gap: 10px; margin-top: 12px;">
+              <button
+                type="submit"
+                class="btn btn-primary"
+                style="flex: 1;"
+                disabled={!email.trim() || !password || loading || (needs2fa && (!totpEnabled || (useRecovery ? !recoveryCode : !totpCode)))}
+              >
+                {loading ? (
+                  <><span class="spinner" /> Logging in...</>
+                ) : needs2fa ? 'Verify' : (
+                  <><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '6px' }}><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4" /><polyline points="10 17 15 12 10 7" /><line x1="15" y1="12" x2="3" y2="12" /></svg> Login</>
+                )}
+              </button>
+              <button type="button" class="btn" onClick={onSetup}>
+                Get Started →
+              </button>
+            </div>
           </form>
         </div>
       </div>

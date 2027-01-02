@@ -42,6 +42,7 @@ test.describe('Registration - Protected Mode', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await page.getByPlaceholder('6-digit code from admin (if required)').fill('000000');
@@ -70,6 +71,7 @@ test.describe('Registration - Protected Mode', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(`setup-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`);
     await page.getByPlaceholder('Choose a strong password').fill('test-password');
     await page.getByPlaceholder('Confirm your password').fill('test-password');
     const codeInput = page.getByPlaceholder('6-digit code from admin (if required)');
@@ -86,6 +88,7 @@ test.describe('Registration - Protected Mode', () => {
     await page.getByRole('button', { name: /Next/i }).first().click();
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
+    await page.getByPlaceholder('you@example.com').fill(`setup-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`);
     await page.getByPlaceholder('Choose a strong password').fill('test-password');
     await page.getByPlaceholder('Confirm your password').fill('test-password');
     const codeInput = page.getByPlaceholder('6-digit code from admin (if required)');

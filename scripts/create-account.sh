@@ -27,7 +27,7 @@
 #   --gpg-key KEY         Use a key from the local GnuPG keyring
 #   --private-key FILE    Use an existing armored/binary private key file
 #   --name NAME           OpenPGP user ID name when generating (default: WebPass User)
-#   --email EMAIL         Optional OpenPGP user ID email when generating
+#   --email EMAIL         Login email / OpenPGP user ID email (derived from the key if omitted)
 #   --code CODE           Registration code for protected mode
 #   --out-dir DIR         Where to write the keys (default: current directory)
 #   -h, --help            Show this help
@@ -214,6 +214,17 @@ export_keys() {
 	}
 }
 
+# derive_email HOMEDIR FINGERPRINT — read the email from the key's user ID.
+derive_email() {
+	local homedir="$1" fpr="$2"
+	local args=()
+	[[ -n "$homedir" ]] && args+=(--homedir "$homedir")
+	gpg "${args[@]}" --batch --with-colons --list-keys "$fpr" 2>/dev/null |
+		awk -F: '/^uid:/ {print $10; exit}' |
+		sed -n 's/.*<\([^>]*@[^>]*\)>.*/\1/p' |
+		tr '[:upper:]' '[:lower:]'
+}
+
 if [[ -n "$PRIVATE_KEY_FILE" ]]; then
 	printf 'Importing private key %s ...\n' "$PRIVATE_KEY_FILE"
 	gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/webpass-gnupg.XXXXXX")
@@ -243,6 +254,11 @@ elif [[ -n "$GPG_KEY" ]]; then
 	[[ -n "$fingerprint" ]] || die "no secret key matching '$GPG_KEY' in the local GnuPG keyring"
 	export_keys "" "$fingerprint"
 else
+	if [[ -z "$EMAIL" ]]; then
+		read -rsp "Login email for the new PGP key: " EMAIL || die "aborted"
+		printf '\n'
+	fi
+	[[ -n "$EMAIL" ]] || die "--email or WEBPASS_EMAIL is required when generating a new key"
 	printf 'Generating OpenPGP key (ed25519/cv25519) ...\n'
 	gpg_home=$(mktemp -d "${TMPDIR:-/tmp}/webpass-gnupg.XXXXXX")
 	chmod 700 "$gpg_home"
@@ -265,6 +281,16 @@ else
 	export_keys "$gpg_home" "$fingerprint"
 fi
 
+if [[ -z "$EMAIL" ]]; then
+	if [[ -n "$gpg_home" ]]; then
+		EMAIL=$(derive_email "$gpg_home" "$fingerprint")
+	else
+		EMAIL=$(derive_email "" "$fingerprint")
+	fi
+fi
+[[ -n "$EMAIL" ]] || die "could not determine the key email; pass --email EMAIL"
+EMAIL=$(printf '%s' "$EMAIL" | tr '[:upper:]' '[:lower:]')
+
 mkdir -p "$OUT_DIR"
 public_file="$OUT_DIR/webpass-$fingerprint.public.asc"
 private_file="$OUT_DIR/webpass-$fingerprint.private.asc"
@@ -277,7 +303,8 @@ printf 'Registering account %s ...\n' "$fingerprint"
 # Read secrets from files rather than jq's argv so they do not show up in ps.
 printf '%s' "$LOGIN_PASSWORD" >"$workdir/login_password"
 payload=$(jq -n --rawfile pw "$workdir/login_password" --rawfile pub "$public_file" \
-	--arg fp "$fingerprint" '{password: $pw, public_key: $pub, fingerprint: $fp}')
+	--rawfile priv "$private_file" --arg fp "$fingerprint" --arg email "$EMAIL" \
+	'{password: $pw, public_key: $pub, fingerprint: $fp, email: $email, encrypted_private_key: $priv}')
 
 # Registration and login require the double-submit CSRF token alongside the
 # cookie jar. Fetch a CSRF cookie first.
@@ -301,8 +328,8 @@ case "$http_code" in
 esac
 
 printf 'Verifying login ...\n'
-login_payload=$(jq -n --rawfile pw "$workdir/login_password" '{password: $pw}')
-login_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api/$fingerprint/login"
+login_payload=$(jq -n --rawfile pw "$workdir/login_password" --arg email "$EMAIL" '{email: $email, password: $pw}')
+login_args=(-sS --max-time 30 -c "$cookie_jar" -b "$cookie_jar" -X POST "$BASE_URL/api/login"
 	-H 'Content-Type: application/json' -H "X-CSRF-Token: $csrf")
 login_response=$(curl "${login_args[@]}" --data-binary "$login_payload" -w $'\n%{http_code}')
 login_code="${login_response##*$'\n'}"
@@ -314,6 +341,7 @@ cat <<EOF
 Account created.
 
   Server      : $BASE_URL
+  Login email : $EMAIL
   Fingerprint : $fingerprint
   Public key  : $public_file
   Private key : $private_file

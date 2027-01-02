@@ -20,7 +20,7 @@ const json = (body: unknown): Response =>
 const binary = (): Response => new Response(new Uint8Array([1, 2, 3]));
 
 const authError = (status: 401 | 403): Response =>
-  new Response(JSON.stringify({ error: 'nope' }), {
+  new Response(JSON.stringify({ error: status === 401 ? 'unauthorized' : 'nope' }), {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
@@ -136,6 +136,29 @@ describe.each(cases)('$name', ({ call, ok }) => {
   });
 });
 
+
+describe('reauth 401 is not treated as session expiry', () => {
+  it('keeps the session when a sensitive action rejects the current password', async () => {
+    const api = new ApiClient('http://localhost');
+    api.fingerprint = 'TESTFP';
+    api.authenticated = true;
+    const onExpired = vi.fn();
+    window.addEventListener('session-expired', onExpired);
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'invalid current password' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    await expect(api.changePassword('wrong-password', 'new-password-123')).rejects.toThrow(
+      /invalid current password/i
+    );
+
+    expect(onExpired).not.toHaveBeenCalled();
+    window.removeEventListener('session-expired', onExpired);
+  });
+});
 
 describe('gitMerge conflict response', () => {
   it('returns the 409 conflict plan as data instead of throwing', async () => {

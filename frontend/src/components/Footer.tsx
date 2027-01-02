@@ -15,18 +15,10 @@ function getAutoTheme(): 'ocean' | 'daylight' {
 }
 
 export function Footer({ onSessionExpired }: Props) {
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
-    // Load saved mode or default to auto
-    const saved = localStorage.getItem('webpass-theme-mode') as ThemeMode;
-    return saved || 'auto';
-  });
+  // Theme choice is kept in memory only: no localStorage persistence.
+  const [themeMode, setThemeMode] = useState<ThemeMode>('auto');
 
-  const [currentTheme, setCurrentTheme] = useState<'ocean' | 'daylight'>(() => {
-    // Load saved manual theme or get auto theme
-    const saved = localStorage.getItem('webpass-theme');
-    if (saved === 'ocean' || saved === 'daylight') return saved;
-    return getAutoTheme();
-  });
+  const [currentTheme, setCurrentTheme] = useState<'ocean' | 'daylight'>(() => getAutoTheme());
 
   const [localTime, setLocalTime] = useState<string>(() => {
     const now = new Date();
@@ -56,11 +48,6 @@ export function Footer({ onSessionExpired }: Props) {
     
     setCurrentTheme(theme);
     document.documentElement.setAttribute('data-theme', theme);
-    
-    if (themeMode !== 'auto') {
-      localStorage.setItem('webpass-theme', theme);
-    }
-    localStorage.setItem('webpass-theme-mode', themeMode);
   }, [themeMode]);
 
   const toggleTheme = () => {

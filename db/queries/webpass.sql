@@ -1,9 +1,13 @@
 -- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version)
-VALUES (?, ?, ?, ?, ?);
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetUser :one
 SELECT * FROM users WHERE fingerprint = ?;
+
+-- name: GetUserByEmail :one
+SELECT * FROM users
+WHERE email <> '' AND lower(email) = lower(?);
 
 -- name: ListEntries :many
 SELECT id, fingerprint, path, created, updated
@@ -47,6 +51,25 @@ WHERE fingerprint = ?;
 -- name: UpdatePassword :exec
 UPDATE users
 SET password_hash = ?
+WHERE fingerprint = ?;
+
+-- name: UpdateUserWrappedDek :exec
+UPDATE users
+SET wrapped_dek = ?
+WHERE fingerprint = ?;
+
+-- name: UpdateUserPrivateKey :exec
+UPDATE users
+SET encrypted_private_key = ?
+WHERE fingerprint = ?;
+
+-- name: UpdateUserSettings :exec
+UPDATE users
+SET label = ?,
+    sign_entries = ?,
+    strict_signing = ?,
+    policy_version = ?,
+    policy_strict = ?
 WHERE fingerprint = ?;
 
 -- name: ListEntriesContent :many

@@ -48,11 +48,10 @@ type Server struct {
 	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
 	GitService     *GitService
 	Registration   *RegistrationService
-	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter     *RateLimiter      // per-account budget for git push/pull
-	policyLimiter  *RateLimiter      // per-account budget for policy updates
-	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop         chan struct{}     // closed on shutdown to stop background loops
+	RateLimiter    *RateLimiter  // rate limiter for auth endpoints
+	gitLimiter     *RateLimiter  // per-account budget for git push/pull
+	policyLimiter  *RateLimiter  // per-account budget for policy updates
+	bgStop         chan struct{} // closed on shutdown to stop background loops
 	bgOnce         sync.Once
 	hardLimit      time.Duration // hard limit (max session time)
 	softLimit      time.Duration // soft limit (browser closed detection)
@@ -83,9 +82,6 @@ func (s *Server) CloseDB() error {
 			s.policyLimiter.Stop()
 		}
 	})
-	if s.KeyTransfers != nil {
-		s.KeyTransfers.Close()
-	}
 	if s.DB != nil {
 		return s.DB.Close()
 	}
@@ -198,9 +194,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 	s.gitLimiter = newRateLimiter(gitSyncRateLimit(), gitSyncRateWindow)
 	s.policyLimiter = newRateLimiter(policyRateLimit(), policyRateWindow)
 
-	// Temporary key transfers live in memory only (never written to disk).
-	s.KeyTransfers = NewKeyTransferStore()
-
 	s.bgStop = make(chan struct{})
 	go s.auditPruneLoop(s.bgStop)
 
@@ -216,6 +209,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Rate-limited routes (authentication endpoints)
 	mux.HandleFunc("POST /api", s.rateLimitMiddleware(s.handleCreateUser))
+	mux.HandleFunc("POST /api/login", s.rateLimitMiddleware(s.handleLoginByIdentifier))
 	mux.HandleFunc("POST /api/{fingerprint}/login", s.rateLimitMiddleware(s.handleLogin))
 	mux.HandleFunc("POST /api/{fingerprint}/login/2fa", s.rateLimitMiddleware(s.handleLogin2FA))
 	mux.HandleFunc("POST /api/{fingerprint}/login/webauthn/begin", s.rateLimitMiddleware(s.handleLoginWebAuthnBegin))
@@ -225,6 +219,11 @@ func (s *Server) Handler() http.Handler {
 
 	// Authenticated routes. Endpoints that re-check the current password are
 	// additionally limited (failures only) so a stolen session cannot guess it.
+	mux.HandleFunc("GET /api/session", s.handleSession)
+	mux.HandleFunc("GET /api/{fingerprint}/key", s.requireAuth(s.handleGetKey))
+	mux.HandleFunc("PUT /api/{fingerprint}/key", s.requireAuth(s.handlePutKey))
+	mux.HandleFunc("PUT /api/{fingerprint}/dek", s.requireAuth(s.handlePutDek))
+	mux.HandleFunc("PUT /api/{fingerprint}/settings", s.requireAuth(s.handlePutSettings))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/setup", s.requireAuth(s.reauthRateLimit(s.handleTOTPSetup)))
 	mux.HandleFunc("POST /api/{fingerprint}/totp/confirm", s.requireAuth(s.reauthRateLimit(s.handleTOTPConfirm)))
 	mux.HandleFunc("GET /api/{fingerprint}/totp/status", s.requireAuth(s.handleTOTPStatus))
@@ -236,16 +235,6 @@ func (s *Server) Handler() http.Handler {
 	// Step-up passkey assertion used before sensitive MFA changes.
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthBegin)))
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/finish", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthFinish)))
-	// Temporary, client-encrypted key transfer between devices. Authenticate
-	// first so unauthenticated requests cannot exhaust a victim's budget.
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/envelope", s.requireAuth(s.rateLimitMiddleware(s.handleFetchKeyTransferEnvelope)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/request", s.requireAuth(s.rateLimitMiddleware(s.handleRequestKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/approve", s.requireAuth(s.rateLimitMiddleware(s.handleApproveKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/deny", s.requireAuth(s.rateLimitMiddleware(s.handleDenyKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/redeem", s.requireAuth(s.rateLimitMiddleware(s.handleRedeemKeyTransfer)))
-	mux.HandleFunc("DELETE /api/{fingerprint}/key-transfer", s.requireAuth(s.handleRevokeKeyTransfer))
-	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/status", s.requireAuth(s.handleKeyTransferStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/policy", s.requireAuth(s.handleGetPolicy))
 	mux.HandleFunc("PUT /api/{fingerprint}/policy", s.requireAuth(s.policyLimit(s.handlePutPolicy)))
 	mux.HandleFunc("GET /api/{fingerprint}/entries", s.requireAuth(s.handleListEntries))
@@ -302,8 +291,8 @@ func (s *Server) Handler() http.Handler {
 	// Serve frontend files if an embedded or on-disk filesystem is configured.
 	// StaticFS (embedded assets) is used when set; otherwise StaticDir (an
 	// on-disk override for local development and E2E tests) is used.
-	// The UI is one page at / and uses hash routes (for example /#/transfer),
-	// so missing paths are 404 rather than index.html.
+	// The UI is one page at / that uses hash routes, so missing paths are 404
+	// rather than index.html.
 	staticFS := s.StaticFS
 	if staticFS == nil && s.StaticDir != "" {
 		staticFS = os.DirFS(s.StaticDir)
@@ -620,11 +609,10 @@ const csrfTokenHeader = "X-CSRF-Token"
 // csrfTokenCookie is the name of the cookie holding the CSRF token
 const csrfTokenCookie = "webpass_csrf"
 
-// csrfTokenCookieMaxAge keeps the double-submit token alive across a long
-// browser session. It is not an authentication credential; the auth cookie
-// keeps its own, shorter lifetime. The SPA stays on one page while the auth
-// session expires and needs a fresh-enough CSRF token for the next login.
-const csrfTokenCookieMaxAge = 24 * time.Hour
+// Both auth and CSRF cookies are session cookies (no Max-Age/Expires): the
+// browser stores nothing persistently for WebPass. Closing the browser drops
+// them; a reload within the same browser session restores state from the
+// server via GET /api/session.
 
 // generateCSRFToken creates a random CSRF token
 func generateCSRFToken() string {
@@ -652,7 +640,6 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 					HttpOnly: false,
 					Secure:   true,
 					SameSite: s.cookieSameSite(),
-					MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 				}
 				http.SetCookie(w, &cookie)
 			}
@@ -959,18 +946,6 @@ func rateLimitScope(path string) string {
 		// These endpoints verify the login password; share the login budget
 		// so they cannot multiply password-guessing attempts.
 		return "login"
-	case strings.HasSuffix(path, "/key-transfer/envelope"):
-		return "keytransferfetch"
-	case strings.HasSuffix(path, "/key-transfer/request"):
-		return "keytransferrequest"
-	case strings.HasSuffix(path, "/key-transfer/approve"):
-		return "keytransferapprove"
-	case strings.HasSuffix(path, "/key-transfer/deny"):
-		return "keytransferdeny"
-	case strings.HasSuffix(path, "/key-transfer/redeem"):
-		return "keytransferredeem"
-	case strings.HasSuffix(path, "/key-transfer"):
-		return "keytransfer"
 	case strings.HasSuffix(path, "/login/webauthn/begin"), strings.HasSuffix(path, "/login/webauthn/finish"):
 		// begin verifies the login password; share the login budget with the
 		// other password-checking endpoints. finish has no password check but
@@ -1159,7 +1134,6 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, token str
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: s.cookieSameSite(),
-		MaxAge:   int(s.hardLimit.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
 }
@@ -1279,9 +1253,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Password    string `json:"password"`
-		PublicKey   string `json:"public_key"`
-		Fingerprint string `json:"fingerprint"`
+		Password            string `json:"password"`
+		PublicKey           string `json:"public_key"`
+		Fingerprint         string `json:"fingerprint"`
+		Email               string `json:"email"`
+		EncryptedPrivateKey string `json:"encrypted_private_key"`
+		WrappedDek          string `json:"wrapped_dek"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1293,6 +1270,35 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validatePassword(body.Password); err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// New clients register with a login email and the wrapped private key so
+	// the browser never needs local persistence. Legacy API clients that omit
+	// both are still accepted; supplying only one is rejected.
+	var normEmail string
+	if body.Email != "" || body.EncryptedPrivateKey != "" {
+		if body.Email == "" || body.EncryptedPrivateKey == "" {
+			jsonError(w, "email and encrypted_private_key are required together", http.StatusBadRequest)
+			return
+		}
+		var err error
+		normEmail, err = normalizeEmail(body.Email)
+		if err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := validateWrappedPrivateKey(body.EncryptedPrivateKey); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.WrappedDek != "" {
+			if err := validateWrappedDek(body.WrappedDek); err != nil {
+				jsonError(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+	} else if body.WrappedDek != "" {
+		jsonError(w, "wrapped_dek requires email and encrypted_private_key", http.StatusBadRequest)
 		return
 	}
 
@@ -1312,6 +1318,19 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		if !s.Registration.ValidateCode(code) {
 			slog.Warn("registration rejected: invalid code", "fingerprint", body.Fingerprint)
 			jsonError(w, "invalid or expired registration code", http.StatusUnauthorized)
+			return
+		}
+	}
+
+	if normEmail != "" {
+		// Check uniqueness only after the registration code so a protected
+		// server does not reveal whether an email is registered.
+		if _, err := s.Q.GetUserByEmail(r.Context(), normEmail); err == nil {
+			jsonError(w, "email already exists", http.StatusConflict)
+			return
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("lookup email before registration", "error", err)
+			jsonError(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -1340,12 +1359,19 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Q.CreateUser(r.Context(), dbgen.CreateUserParams{
-		Fingerprint:    fp,
-		PasswordHash:   string(hash),
-		PublicKey:      body.PublicKey,
-		GpgID:          &fp,
-		SessionVersion: sessionVersion,
+		Fingerprint:         fp,
+		PasswordHash:        string(hash),
+		PublicKey:           body.PublicKey,
+		GpgID:               &fp,
+		SessionVersion:      sessionVersion,
+		Email:               normEmail,
+		EncryptedPrivateKey: body.EncryptedPrivateKey,
+		WrappedDek:          body.WrappedDek,
 	}); err != nil {
+		if strings.Contains(err.Error(), "idx_users_email_lower") {
+			jsonError(w, "email already exists", http.StatusConflict)
+			return
+		}
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			jsonError(w, "user already exists", http.StatusConflict)
 			return
@@ -1589,7 +1615,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: false,
 		Secure:   true,
 		SameSite: s.cookieSameSite(),
-		MaxAge:   int(csrfTokenCookieMaxAge.Seconds()),
 	}
 	http.SetCookie(w, &cookie)
 	if s.frontendOrigin != "" {
@@ -2092,7 +2117,6 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.KeyTransfers.DeleteForUser(fp)
 
 	s.audit(r, fp, "account_delete", "")
 
@@ -2137,6 +2161,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		WrappedDek      string `json:"wrapped_dek"`
 		CurrentCode     string `json:"current_code"`
 		MFAReauthToken  string `json:"mfa_reauth_token"`
 	}
@@ -2155,6 +2180,13 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		logFailure("password_policy: " + err.Error())
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if body.WrappedDek != "" {
+		if err := validateWrappedDek(body.WrappedDek); err != nil {
+			logFailure("invalid_wrapped_dek")
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Get user to verify current password
@@ -2185,12 +2217,39 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password
-	if err := s.Q.UpdatePassword(r.Context(), dbgen.UpdatePasswordParams{
+	// Update password (and the rewritten DEK wrapper, when provided) atomically.
+	tx, err := s.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		slog.Error("password change: begin tx failed", "fingerprint", fp, "error", err)
+		logFailure("update_error")
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	qtx := s.Q.WithTx(tx)
+	if err := qtx.UpdatePassword(r.Context(), dbgen.UpdatePasswordParams{
 		PasswordHash: string(newHash),
 		Fingerprint:  fp,
 	}); err != nil {
+		_ = tx.Rollback()
 		slog.Error("password change: update failed", "fingerprint", fp, "error", err)
+		logFailure("update_error")
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if body.WrappedDek != "" {
+		if err := qtx.UpdateUserWrappedDek(r.Context(), dbgen.UpdateUserWrappedDekParams{
+			WrappedDek:  body.WrappedDek,
+			Fingerprint: fp,
+		}); err != nil {
+			_ = tx.Rollback()
+			slog.Error("password change: update wrapped dek failed", "fingerprint", fp, "error", err)
+			logFailure("update_error")
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Error("password change: commit failed", "fingerprint", fp, "error", err)
 		logFailure("update_error")
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return

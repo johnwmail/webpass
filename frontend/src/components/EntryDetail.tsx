@@ -1,7 +1,6 @@
 import { useState, useCallback, useEffect } from 'preact/hooks';
 import { useEntry } from '../hooks/useEntry';
 import { PassphrasePrompt } from './PassphrasePrompt';
-import { ReencryptDialog } from './ReencryptDialog';
 import { OTPDisplay } from './OTPDisplay';
 import { session } from '../lib/session';
 import { Lock, Eye, EyeOff, Copy, Check, Edit2, Trash2 } from 'lucide-preact';
@@ -18,7 +17,6 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
   const {
     state,
     handleDecrypt,
-    handleReencryptComplete,
     copyPassword,
     handleDelete,
     cancelDelete,
@@ -67,16 +65,6 @@ export function EntryDetail({ path, onEdit, onDelete }: Props) {
           message="Decrypt this entry to view its contents."
           onSubmit={handlePassphraseSubmit}
           onCancel={() => setShowPassphrasePrompt(false)}
-        />
-      )}
-
-      {state.needsReencrypt && (
-        <ReencryptDialog
-          entryPath={path}
-          onReencryptComplete={handleReencryptComplete}
-          onCancel={() => {
-            setShowPassphrasePrompt(false);
-          }}
         />
       )}
 

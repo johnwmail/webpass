@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestCSRFRequiredForAllStateChangingEndpoints(t *testing.T) {
@@ -72,7 +71,7 @@ func TestCSRFRequiredForAllStateChangingEndpoints(t *testing.T) {
 				expiredAuth = true
 			}
 		case "webpass_csrf":
-			if c.Value != "" && c.Value != csrf && c.MaxAge == int(csrfTokenCookieMaxAge.Seconds()) {
+			if c.Value != "" && c.Value != csrf && c.MaxAge == 0 {
 				rotatedCSRF = true
 			}
 		}
@@ -81,7 +80,7 @@ func TestCSRFRequiredForAllStateChangingEndpoints(t *testing.T) {
 		t.Fatal("logout should expire the auth cookie")
 	}
 	if !rotatedCSRF {
-		t.Fatal("logout should rotate the CSRF cookie with a 24h lifetime")
+		t.Fatal("logout should rotate the session-only CSRF cookie")
 	}
 }
 
@@ -97,8 +96,8 @@ func TestCSRFCookieLifetime(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	for _, c := range resp.Cookies() {
 		if c.Name == csrfTokenCookie {
-			if c.MaxAge != int((24 * time.Hour).Seconds()) {
-				t.Fatalf("CSRF cookie MaxAge = %d, want 86400", c.MaxAge)
+			if c.MaxAge != 0 {
+				t.Fatalf("CSRF cookie MaxAge = %d, want 0 (session cookie)", c.MaxAge)
 			}
 			if !c.Secure || c.SameSite != http.SameSiteStrictMode {
 				t.Fatalf("CSRF cookie flags = Secure:%v SameSite:%v", c.Secure, c.SameSite)

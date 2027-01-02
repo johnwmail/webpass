@@ -56,7 +56,7 @@ test.describe('Passkeys (WebAuthn)', () => {
     await page.getByRole('button', { name: /Lock Session/i }).click();
     await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
 
-    await page.locator('.account-item').first().click({ timeout: 5000 });
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Enter your login password').fill(testUser.password);
     await page.getByRole('button', { name: /Login/i }).click();
 

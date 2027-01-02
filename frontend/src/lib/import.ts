@@ -54,7 +54,7 @@ export type ImportProgressCallback = (progress: ImportProgress) => void;
  * Flow:
  * 1. Extract tar.gz
  * 2. Decrypt each .gpg file with imported private key
- * 3. Re-encrypt with account public key
+ * 3. Re-encrypt with account public key and seal with the account DEK
  * 4. Return array of entries for upload
  * 
  * @param archiveFile - The tar.gz file to import

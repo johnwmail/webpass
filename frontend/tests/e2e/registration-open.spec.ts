@@ -43,6 +43,7 @@ test.describe('Registration - Open Mode', () => {
     await page.getByText('Step 2 of 4: Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     await expect(page.getByPlaceholder('6-digit code from admin (if required)')).toBeVisible();
+    await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
     await page.getByRole('button', { name: 'Next' }).click();

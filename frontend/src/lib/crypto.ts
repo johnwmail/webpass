@@ -29,19 +29,22 @@ async function argon2Config() {
 }
 
 /** Generate new ECC Curve25519 keypair, protected with the passphrase (Argon2id) */
-export async function generateKeyPair(passphrase: string): Promise<{
+export async function generateKeyPair(passphrase: string, email?: string): Promise<{
   publicKey: string;
   privateKey: string;
   fingerprint: string;
 }> {
   const config = await argon2Config();
   const openpgp = await getOpenPGP();
+  const userID = email?.trim()
+    ? { name: 'WebPass User', email: email.trim().toLowerCase() }
+    : { name: 'WebPass User' };
   const { privateKey, publicKey } = await openpgp.generateKey({
     type: 'ecc',
     // openpgp.js 6.3.x only exposes the legacy curve name in its public
     // types/API; v6 curve25519 key generation is not available yet upstream.
     curve: 'curve25519Legacy',
-    userIDs: [{ name: 'WebPass User' }],
+    userIDs: [userID],
     passphrase,
     format: 'armored',
     config,
@@ -53,29 +56,39 @@ export async function generateKeyPair(passphrase: string): Promise<{
   return { publicKey, privateKey, fingerprint };
 }
 
+/**
+ * Read the email address embedded in a PGP key's primary user ID.
+ * Returns null when the key has no email (older WebPass keys).
+ */
+export async function getKeyEmail(keyData: string | Uint8Array): Promise<string | null> {
+  const openpgp = await getOpenPGP();
+  const isPrivate =
+    typeof keyData === 'string'
+      ? keyData.includes('BEGIN PGP PRIVATE KEY')
+      : (() => {
+          const text = new TextDecoder().decode(keyData.slice(0, 64));
+          return text.includes('PRIVATE KEY');
+        })();
+  const key =
+    typeof keyData === 'string'
+      ? isPrivate
+        ? await openpgp.readPrivateKey({ armoredKey: keyData })
+        : await openpgp.readKey({ armoredKey: keyData })
+      : isPrivate
+        ? await openpgp.readPrivateKey({ binaryKey: keyData })
+        : await openpgp.readKey({ binaryKey: keyData });
+  for (const uid of key.getUserIDs()) {
+    const match = uid.match(/<([^<>\s]+@[^<>\s]+)>/);
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
+}
+
 /** Read fingerprint from armored public key */
 export async function getFingerprint(armoredPublicKey: string): Promise<string> {
   const openpgp = await getOpenPGP();
   const key = await openpgp.readKey({ armoredKey: armoredPublicKey });
   return key.getFingerprint().toUpperCase();
-}
-
-/**
- * Read a private key's fingerprint and public key without decrypting it.
- * Used by the device-transfer import, which must not ask for the PGP passphrase.
- */
-export async function getPrivateKeyInfo(
-  keyData: string | Uint8Array
-): Promise<{ fingerprint: string; publicKey: string }> {
-  const openpgp = await getOpenPGP();
-  const key =
-    typeof keyData === 'string'
-      ? await openpgp.readPrivateKey({ armoredKey: keyData })
-      : await openpgp.readPrivateKey({ binaryKey: keyData });
-  return {
-    fingerprint: key.getFingerprint().toUpperCase(),
-    publicKey: key.toPublic().armor(),
-  };
 }
 
 /** Decrypt private key with passphrase */
@@ -448,20 +461,12 @@ export async function decryptBinary(
   }
 }
 
-/** Encrypt text with a recipient's public key (for encrypt tool) */
-export async function encryptForRecipient(
-  text: string,
-  recipientPublicKeyArmored: string
-): Promise<string> {
-  return encryptText(text, recipientPublicKeyArmored);
-}
-
 // ---------------------------------------------------------------------------
 // PBKDF2 + AES-GCM helpers (not used for PAT - PAT uses PGP-only encryption)
 // ---------------------------------------------------------------------------
 
 /** Derive AES key from password using PBKDF2 */
-export async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+export async function deriveKey(password: string, salt: Uint8Array, iterations = 600000): Promise<CryptoKey> {
   const enc = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
@@ -475,7 +480,7 @@ export async function deriveKey(password: string, salt: Uint8Array): Promise<Cry
     {
       name: 'PBKDF2',
       salt: salt.buffer as ArrayBuffer,
-      iterations: 600000,
+      iterations,
       hash: 'SHA-256',
     },
     keyMaterial,
