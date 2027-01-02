@@ -170,8 +170,7 @@ password-change request).
 
 - The **login password is separate** and is not changed.
 - **Other devices** and previously exported `.asc` backups still use the old
-  passphrase. Re-export the private key and update them, or use device transfer.
-- Cancel any active device transfer first.
+  passphrase. Re-export the private key and update them.
 - The key is locked after the change; unlock it again with the new passphrase.
 - **Always Argon2id**: new keys and every passphrase change use the RFC 9580
   Argon2id string-to-key (AEAD-protected), which is far more expensive to
@@ -233,42 +232,6 @@ edited entries**, each saved entry is signed with your private key
   stored on the server so you can inspect it offline with `gpg --decrypt`.
 - Signed entries remain normal OpenPGP messages: `gpg`/`pass` can still decrypt
   them (and `gpg` will verify the signature).
-
-### Transfer an account to a new device
-
-1. On the old device open **Settings → Device Transfer**, enter a temporary
-   pairing code twice and press **Create 15-minute link**.
-2. On the new device scan the QR code or open the displayed link, log in, and
-   enter the **same pairing code**. The client downloads the ciphertext (the
-   link's one-time token is required) and verifies the pairing code locally;
-   it then sends a pairing-code proof.
-3. The old device shows the requesting device's **IP and User-Agent** and only
-   enables **Approve** after verifying the proof locally. Press **Approve** (or
-   **Deny**).
-4. The encrypted private key is imported. You will be asked for your PGP
-   passphrase only when you unlock an entry on the new device.
-
-Protocol v2 uses three secrets, none of which the server ever sees:
-
-- the **pairing code** you choose (typed on both devices);
-- a random **link secret** carried in the link's URL fragment (`#/transfer?…&k=…`;
-  browsers never send fragments to servers). It is mixed into the key
-  derivation, so the pairing code cannot be brute-forced offline from the
-  ciphertext the server holds;
-- an **approval secret** that stays in the old device's tab. Only its SHA-256 is
-  uploaded, and approve/deny must present it, so another logged-in session
-  cannot approve a pending request.
-
-The already passphrase-protected private key is wrapped with PBKDF2-SHA256
-(600k) → HKDF-SHA256 into separate AES-256-GCM and HMAC keys. The server keeps
-the ciphertext **in memory only** for 15 minutes (single-use,
-fingerprint-bound); it is **never written to disk** and a server restart
-invalidates active transfers. Treat the link as sensitive: it contains the
-one-time token and the link secret.
-
-> **Compatibility:** v2 is not compatible with v1 links/envelopes. Update both
-> the server and every client (including a Cloudflare Pages frontend), then
-> create a new link.
 
 ##  Deployment
 
@@ -578,19 +541,6 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 | GET    | `/api/{fingerprint}/policy`      | Cookie | Account policy: signed blob + version (`null` if none) |
 | PUT    | `/api/{fingerprint}/policy`      | Cookie | Store a newer client-signed policy (`{version, policy}`; version must increase) |
 
-### Device Transfer
-
-| Method | Path                                        | Auth | Description                                      |
-| ------ | ------------------------------------------- | ---- | ------------------------------------------------ |
-| POST   | `/api/{fingerprint}/key-transfer`           | Cookie | Create a 15-minute transfer (`envelope`, `approval_hash`) |
-| POST   | `/api/{fingerprint}/key-transfer/envelope`  | Cookie | Fetch ciphertext (body: one-time link `token`)   |
-| POST   | `/api/{fingerprint}/key-transfer/request`   | Cookie | Send the pairing-code proof and request approval |
-| POST   | `/api/{fingerprint}/key-transfer/approve`   | Cookie | Approve the requesting device (`approval_secret`) |
-| POST   | `/api/{fingerprint}/key-transfer/deny`      | Cookie | Deny the requesting device (`approval_secret`)   |
-| POST   | `/api/{fingerprint}/key-transfer/redeem`    | Cookie | Redeem after approval (single-use)               |
-| DELETE | `/api/{fingerprint}/key-transfer`           | Cookie | Revoke the active transfer                       |
-| GET    | `/api/{fingerprint}/key-transfer/status`    | Cookie | Status, requesting IP/User-Agent and proof       |
-
 ### TOTP Setup
 
 | Method | Path                              | Auth  | Description                                      |
@@ -653,7 +603,6 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 - **2FA recovery codes** — 10 one-time codes generated when 2FA is enabled; hashes stored, reusable codes consumed atomically
 - **Passkeys / WebAuthn** — Face ID, Touch ID and security keys as a second factor; password is still required first, TOTP and recovery codes remain as fallback
 - **PGP passphrase rotation** — client-side re-wrap of the same key; fingerprint/entries/server unchanged; other devices and exported backups must be updated
-- **Encrypted device transfer (v2)** — pairing code + random link secret (URL fragment) derive the keys client-side (PBKDF2 → HKDF); the ciphertext is held **in server memory only** for 15 minutes (never written to disk) and is only released to the holder of the one-time link token; single-use link/QR; the target device proves the code with an HMAC proof; approve/deny need a secret only the source device holds; the source device shows the requesting IP/User-Agent before enabling Approve; the server never sees the pairing code, link secret or PGP passphrase
 - **Optional entry signing** — OpenPGP signatures (sign-then-encrypt) let the client detect entries forged or swapped by the server or Git remote; an invalid signature blocks the entry; optional strict mode also blocks unsigned entries (downgrade protection), per device or enforced on all devices through a PGP-signed, versioned account policy the server cannot forge or roll back
 - **Trusted proxy model** — `X-Forwarded-For`/`X-Real-IP` and `X-Forwarded-Proto` are honoured only from `TRUSTED_PROXIES`; `REQUIRE_HTTPS` without it logs a warning
 - **Bounded growth** — audit log retention/pruning (`AUDIT_RETENTION_DAYS`, `AUDIT_MAX_ROWS_PER_ACCOUNT`), shallow size-limited git clones (`GIT_MAX_REPO_MB`), per-account push/pull budget (`GIT_SYNC_RATE_LIMIT`)

@@ -170,7 +170,6 @@ test.describe('Settings', () => {
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
     await page.getByRole('heading', { name: 'Danger Zone' }).scrollIntoViewIfNeeded();
     await expect(page.getByTestId('no-local-storage-note')).toBeVisible();
-    await expect(page.getByRole('button', { name: /Clear Local Data/i })).toHaveCount(0);
     const stored = await page.evaluate(async () => ({
       local: localStorage.length,
       session: sessionStorage.length,

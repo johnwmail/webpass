@@ -3,9 +3,7 @@ import { session } from './lib/session';
 import { Welcome } from './components/Welcome';
 import { Setup } from './components/Setup';
 import { MainApp } from './components/MainApp';
-import { TransferRestore } from './components/TransferRestore';
 import { VaultUnlock } from './components/VaultUnlock';
-import { parseTransferHash, type TransferLink } from './lib/keyTransfer';
 
 // Expose the session ONLY for E2E tests (e.g. to override the auto-lock
 // timeout): build with `VITE_E2E=true`. Production builds never expose it, so
@@ -16,23 +14,11 @@ if (typeof window !== 'undefined' && (import.meta.env.VITE_E2E === 'true' || imp
 
 type Route = 'welcome' | 'setup' | 'main';
 
-type TransferParams = TransferLink;
-
-function parseTransferParams(): TransferParams | null {
-  if (typeof window === 'undefined') return null;
-  return parseTransferHash(window.location.hash, window.location.origin);
-}
-
-function clearTransferHash(): void {
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
-}
-
 export function App() {
   const [route, setRoute] = useState<Route>(
     session.isActive() ? 'main' : 'welcome'
   );
-  const [transferParams, setTransferParams] = useState<TransferParams | null>(parseTransferParams);
-  const [restoring, setRestoring] = useState(!session.isActive() && !parseTransferParams());
+  const [restoring, setRestoring] = useState(!session.isActive());
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -82,26 +68,6 @@ export function App() {
     window.addEventListener('session-expired', handler);
     return () => window.removeEventListener('session-expired', handler);
   }, [goToWelcome]);
-
-  if (transferParams) {
-    return (
-      <div class="route-view">
-        <TransferRestore
-          {...transferParams}
-          onComplete={() => {
-            clearTransferHash();
-            setTransferParams(null);
-            setRoute('main');
-          }}
-          onCancel={() => {
-            clearTransferHash();
-            setTransferParams(null);
-            setRoute(session.isActive() ? 'main' : 'welcome');
-          }}
-        />
-      </div>
-    );
-  }
 
   if (restoring) {
     return <div class="route-view"><div class="loading"><span class="spinner" /> Restoring session...</div></div>;

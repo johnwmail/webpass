@@ -274,8 +274,8 @@ func (s *Server) handlePutDek(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]string{"status": "updated"})
 }
 
-// PUT /api/{fingerprint}/settings — persist account settings that used to be
-// stored in the browser's IndexedDB (label and entry-signing flags).
+// PUT /api/{fingerprint}/settings — persist account settings (label and
+// entry-signing flags) so they can be restored into memory by /api/session.
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	fp := r.PathValue("fingerprint")
 	var body struct {

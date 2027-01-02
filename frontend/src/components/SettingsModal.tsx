@@ -9,7 +9,6 @@ import { startRegistration, startAuthentication } from '@simplewebauthn/browser'
 import QRCode from 'qrcode';
 import { GitSync } from './GitSync';
 import { ImportDialog } from './ImportDialog';
-import { KeyTransferModal } from './KeyTransferModal';
 import { SigningSettings } from './SigningSettings';
 import { VERSION as FRONTEND_VERSION, COMMIT as FRONTEND_COMMIT, BUILD_TIME as FRONTEND_BUILD_TIME } from '../lib/version';
 
@@ -74,7 +73,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
 
   // Import state
   const [showImport, setShowImport] = useState(false);
-  const [showKeyTransfer, setShowKeyTransfer] = useState(false);
 
   // Git sync state
   const [showGitSync, setShowGitSync] = useState(false);
@@ -986,7 +984,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
                 <p class="help-text" style="font-size: 12px; margin: 0;">
                   The key and fingerprint stay the same. Other devices and exported
                   backups still use the old passphrase — re-export and update them.
-                  Cancel any active device transfer first.
                 </p>
                 <p class="help-text" data-testid="argon2-note" style="font-size: 12px; margin: 0;">
                   The key is protected with Argon2id (hard to brute-force offline).
@@ -1065,18 +1062,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
           </div>
 
           <SigningSettings />
-
-          {/* Device transfer */}
-          <div class="settings-section">
-            <h3>📱 Device Transfer</h3>
-            <p class="help-text" style="margin-bottom: 12px; font-size: 12px;">
-              Move this account's encrypted PGP key to a new device with a 15-minute link.
-              The server never sees your pairing code or PGP passphrase.
-            </p>
-            <button class="btn btn-sm" onClick={() => setShowKeyTransfer(true)}>
-              Transfer to new device
-            </button>
-          </div>
 
           {/* Data */}
           <div class="settings-section">
@@ -1779,8 +1764,6 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         />
       )}
 
-      {/* Device transfer */}
-      {showKeyTransfer && <KeyTransferModal onClose={() => setShowKeyTransfer(false)} />}
     </div>
   );
 }

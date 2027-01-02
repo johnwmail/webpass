@@ -1515,6 +1515,13 @@ func authCookieValue(resp *http.Response) string {
 	return ""
 }
 
+func loginToken(t *testing.T, ts *httptest.Server, fp, password string) string {
+	t.Helper()
+	resp := doReq(t, ts, "POST", "/api/"+fp+"/login", fmt.Sprintf(`{"password":%q}`, password), "")
+	expectStatus(t, resp, http.StatusOK)
+	return loginCookie(t, resp)
+}
+
 // loginCookie returns the webpass_auth cookie value from a successful login
 // response and closes its body.
 func loginCookie(t *testing.T, resp *http.Response) string {

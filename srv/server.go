@@ -48,11 +48,10 @@ type Server struct {
 	StaticFS       fs.FS  // embedded frontend filesystem (optional; preferred over StaticDir)
 	GitService     *GitService
 	Registration   *RegistrationService
-	RateLimiter    *RateLimiter      // rate limiter for auth endpoints
-	gitLimiter     *RateLimiter      // per-account budget for git push/pull
-	policyLimiter  *RateLimiter      // per-account budget for policy updates
-	KeyTransfers   *keyTransferStore // temporary in-memory PGP key transfers
-	bgStop         chan struct{}     // closed on shutdown to stop background loops
+	RateLimiter    *RateLimiter  // rate limiter for auth endpoints
+	gitLimiter     *RateLimiter  // per-account budget for git push/pull
+	policyLimiter  *RateLimiter  // per-account budget for policy updates
+	bgStop         chan struct{} // closed on shutdown to stop background loops
 	bgOnce         sync.Once
 	hardLimit      time.Duration // hard limit (max session time)
 	softLimit      time.Duration // soft limit (browser closed detection)
@@ -83,9 +82,6 @@ func (s *Server) CloseDB() error {
 			s.policyLimiter.Stop()
 		}
 	})
-	if s.KeyTransfers != nil {
-		s.KeyTransfers.Close()
-	}
 	if s.DB != nil {
 		return s.DB.Close()
 	}
@@ -198,9 +194,6 @@ func New(dbPath string, jwtKey []byte, hardLimitMin int, softLimitMin int) (*Ser
 	s.gitLimiter = newRateLimiter(gitSyncRateLimit(), gitSyncRateWindow)
 	s.policyLimiter = newRateLimiter(policyRateLimit(), policyRateWindow)
 
-	// Temporary key transfers live in memory only (never written to disk).
-	s.KeyTransfers = NewKeyTransferStore()
-
 	s.bgStop = make(chan struct{})
 	go s.auditPruneLoop(s.bgStop)
 
@@ -242,16 +235,6 @@ func (s *Server) Handler() http.Handler {
 	// Step-up passkey assertion used before sensitive MFA changes.
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/begin", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthBegin)))
 	mux.HandleFunc("POST /api/{fingerprint}/webauthn/reauth/finish", s.requireAuth(s.reauthRateLimit(s.handleWebAuthnReauthFinish)))
-	// Temporary, client-encrypted key transfer between devices. Authenticate
-	// first so unauthenticated requests cannot exhaust a victim's budget.
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer", s.requireAuth(s.rateLimitMiddleware(s.handleCreateKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/envelope", s.requireAuth(s.rateLimitMiddleware(s.handleFetchKeyTransferEnvelope)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/request", s.requireAuth(s.rateLimitMiddleware(s.handleRequestKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/approve", s.requireAuth(s.rateLimitMiddleware(s.handleApproveKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/deny", s.requireAuth(s.rateLimitMiddleware(s.handleDenyKeyTransfer)))
-	mux.HandleFunc("POST /api/{fingerprint}/key-transfer/redeem", s.requireAuth(s.rateLimitMiddleware(s.handleRedeemKeyTransfer)))
-	mux.HandleFunc("DELETE /api/{fingerprint}/key-transfer", s.requireAuth(s.handleRevokeKeyTransfer))
-	mux.HandleFunc("GET /api/{fingerprint}/key-transfer/status", s.requireAuth(s.handleKeyTransferStatus))
 	mux.HandleFunc("GET /api/{fingerprint}/policy", s.requireAuth(s.handleGetPolicy))
 	mux.HandleFunc("PUT /api/{fingerprint}/policy", s.requireAuth(s.policyLimit(s.handlePutPolicy)))
 	mux.HandleFunc("GET /api/{fingerprint}/entries", s.requireAuth(s.handleListEntries))
@@ -963,18 +946,6 @@ func rateLimitScope(path string) string {
 		// These endpoints verify the login password; share the login budget
 		// so they cannot multiply password-guessing attempts.
 		return "login"
-	case strings.HasSuffix(path, "/key-transfer/envelope"):
-		return "keytransferfetch"
-	case strings.HasSuffix(path, "/key-transfer/request"):
-		return "keytransferrequest"
-	case strings.HasSuffix(path, "/key-transfer/approve"):
-		return "keytransferapprove"
-	case strings.HasSuffix(path, "/key-transfer/deny"):
-		return "keytransferdeny"
-	case strings.HasSuffix(path, "/key-transfer/redeem"):
-		return "keytransferredeem"
-	case strings.HasSuffix(path, "/key-transfer"):
-		return "keytransfer"
 	case strings.HasSuffix(path, "/login/webauthn/begin"), strings.HasSuffix(path, "/login/webauthn/finish"):
 		// begin verifies the login password; share the login budget with the
 		// other password-checking endpoints. finish has no password check but
@@ -2146,7 +2117,6 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.KeyTransfers.DeleteForUser(fp)
 
 	s.audit(r, fp, "account_delete", "")
 

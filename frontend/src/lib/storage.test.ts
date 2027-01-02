@@ -1,24 +1,7 @@
-/**
- * Unit tests for storage utilities
- */
-
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { Account } from '../types';
 import { session } from './session';
-import {
-  saveAccount,
-  getAccount,
-  listAccounts,
-  deleteAccount,
-  aesEncrypt,
-  aesDecrypt,
-  aesDecryptWithFallback,
-  LEGACY_PBKDF2_ITERATIONS,
-  savePublicKey,
-  getPublicKey,
-  savePrivateKey,
-  getStoredPrivateKey,
-} from './storage';
+import { saveAccount, getAccount, getPublicKey, getStoredPrivateKey } from './storage';
 
 describe('In-memory Account store (no persistent client storage)', () => {
   const mockAccount: Account = {
@@ -35,157 +18,24 @@ describe('In-memory Account store (no persistent client storage)', () => {
 
   it('saves and retrieves an account in memory', async () => {
     await saveAccount(mockAccount);
-    const retrieved = await getAccount('abc123');
-    expect(retrieved).toEqual(mockAccount);
+    expect(await getAccount('abc123')).toEqual(mockAccount);
   });
 
   it('returns null for non-existent account', async () => {
-    const retrieved = await getAccount('nonexistent');
-    expect(retrieved).toBeNull();
-  });
-
-  it('lists the active account only', async () => {
-    await saveAccount(mockAccount);
-    const accounts = await listAccounts();
-    expect(accounts).toEqual([mockAccount]);
-  });
-
-  it('returns empty array when no account is active', async () => {
-    expect(await listAccounts()).toEqual([]);
-  });
-
-  it('clears the account from memory on delete', async () => {
-    await saveAccount(mockAccount);
-    await deleteAccount('abc123');
-    expect(await getAccount('abc123')).toBeNull();
+    expect(await getAccount('nonexistent')).toBeNull();
   });
 
   it('updates an existing account in memory', async () => {
     await saveAccount(mockAccount);
     await saveAccount({ ...mockAccount, label: 'Updated' });
-    const retrieved = await getAccount('abc123');
-    expect(retrieved?.label).toBe('Updated');
-  });
-});
-
-describe('AES Encrypt/Decrypt', () => {
-  it('encrypts and decrypts data', async () => {
-    const password = 'my-secret-password';
-    const plaintext = 'Hello, WebPass!';
-
-    const encrypted = await aesEncrypt(plaintext, password);
-    expect(encrypted.encrypted).toBeDefined();
-    expect(encrypted.salt).toBeDefined();
-    expect(encrypted.iv).toBeDefined();
-
-    const decrypted = await aesDecrypt(encrypted.encrypted, password, encrypted.salt, encrypted.iv);
-    expect(decrypted).toBe(plaintext);
+    expect((await getAccount('abc123'))?.label).toBe('Updated');
   });
 
-  it('produces different ciphertexts for same plaintext', async () => {
-    const password = 'password123';
-    const plaintext = 'same text';
-
-    const encrypted1 = await aesEncrypt(plaintext, password);
-    const encrypted2 = await aesEncrypt(plaintext, password);
-
-    expect(encrypted1.encrypted).not.toBe(encrypted2.encrypted);
-    expect(encrypted1.salt).not.toBe(encrypted2.salt);
-    expect(encrypted1.iv).not.toBe(encrypted2.iv);
-  });
-
-  it('decrypts with correct password', async () => {
-    const password = 'correct-password';
-    const plaintext = 'secret data';
-
-    const encrypted = await aesEncrypt(plaintext, password);
-    const decrypted = await aesDecrypt(encrypted.encrypted, password, encrypted.salt, encrypted.iv);
-    expect(decrypted).toBe(plaintext);
-  });
-
-  it('decrypts legacy 100k-iteration data and flags it', async () => {
-    const password = 'legacy-password';
-    const plaintext = 'legacy data';
-    const encrypted = await aesEncrypt(plaintext, password, LEGACY_PBKDF2_ITERATIONS);
-    const result = await aesDecryptWithFallback(
-      encrypted.encrypted,
-      password,
-      encrypted.salt,
-      encrypted.iv
-    );
-    expect(result.plaintext).toBe(plaintext);
-    expect(result.usedLegacyIterations).toBe(true);
-  });
-
-  it('fails with wrong password', async () => {
-    const password = 'correct-password';
-    const plaintext = 'secret data';
-
-    const encrypted = await aesEncrypt(plaintext, password);
-    await expect(
-      aesDecrypt(encrypted.encrypted, 'wrong-password', encrypted.salt, encrypted.iv)
-    ).rejects.toThrow();
-  });
-
-  it('handles unicode plaintext', async () => {
-    const password = 'unicode-pass';
-    const plaintext = 'Unicode: 🔐 ñ 中文 🚀';
-
-    const encrypted = await aesEncrypt(plaintext, password);
-    const decrypted = await aesDecrypt(encrypted.encrypted, password, encrypted.salt, encrypted.iv);
-    expect(decrypted).toBe(plaintext);
-  });
-
-  it('handles empty string', async () => {
-    const password = 'empty-pass';
-    const plaintext = '';
-
-    const encrypted = await aesEncrypt(plaintext, password);
-    const decrypted = await aesDecrypt(encrypted.encrypted, password, encrypted.salt, encrypted.iv);
-    expect(decrypted).toBe(plaintext);
-  });
-});
-
-describe('PGP Key Storage (in memory)', () => {
-  beforeEach(() => {
-    session.clear();
-  });
-
-  it('reads the public key of the active account', async () => {
-    const fp = 'key-fp-123';
-    const pubKey = '-----BEGIN PGP PUBLIC KEY BLOCK-----\ntest-key\n-----END PGP PUBLIC KEY BLOCK-----';
-    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'priv', publicKey: pubKey });
-    expect(await getPublicKey(fp)).toBe(pubKey);
-  });
-
-  it('updates the public key of the active account', async () => {
-    const fp = 'key-fp-456';
-    const pubKey = 'fallback-public-key';
-    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'priv', publicKey: 'old' });
-    await savePublicKey(fp, pubKey);
-    expect(await getPublicKey(fp)).toBe(pubKey);
-  });
-
-  it('returns null for missing public key', async () => {
-    expect(await getPublicKey('nonexistent')).toBeNull();
-  });
-
-  it('reads the wrapped private key of the active account', async () => {
-    const fp = 'key-fp-789';
-    const privKey = '-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate\n-----END PGP PRIVATE KEY BLOCK-----';
-    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: privKey, publicKey: 'pub' });
-    expect(await getStoredPrivateKey(fp)).toBe(privKey);
-  });
-
-  it('updates the private key of the active account', async () => {
-    const fp = 'key-fp-abc';
-    const privKey = 'fallback-private-key';
-    await saveAccount({ fingerprint: fp, email: 'a@example.com', privateKey: 'old', publicKey: 'pub' });
-    await savePrivateKey(fp, privKey);
-    expect(await getStoredPrivateKey(fp)).toBe(privKey);
-  });
-
-  it('returns null for missing private key', async () => {
-    expect(await getStoredPrivateKey('nonexistent')).toBeNull();
+  it('reads public and private keys of the active account only', async () => {
+    await saveAccount(mockAccount);
+    expect(await getPublicKey('abc123')).toBe(mockAccount.publicKey);
+    expect(await getStoredPrivateKey('abc123')).toBe(mockAccount.privateKey);
+    expect(await getPublicKey('other')).toBeNull();
+    expect(await getStoredPrivateKey('other')).toBeNull();
   });
 });

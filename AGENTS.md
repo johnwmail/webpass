@@ -32,10 +32,7 @@ WebPass is a zero-knowledge password manager with:
 │   ├── src/            # Preact components + logic
 │   │   ├── lib/vault.ts              # LUKS-like DEK wrapping/sealing (PBKDF2 600k + AES-GCM)
 │   │   ├── lib/entryCrypto.ts        # Legacy DEK-envelope compatibility + raw PGP pass-through
-│   │   ├── lib/keyTransfer.ts        # Pairing-code + link-secret envelope crypto (v2)
 │   │   ├── lib/policy.ts             # Signed account policy: sign/verify, sync after login, publish
-│   │   ├── components/KeyTransferModal.tsx  # Source device transfer UI
-│   │   ├── components/TransferRestore.tsx   # New device restore UI
 │   │   └── components/SigningSettings.tsx   # Entry signing, strict mode + sign-all
 │   ├── index.html
 │   ├── embed.go        # //go:embed all:dist — embeds built SPA into the binary
@@ -228,46 +225,6 @@ Manual push/pull sync to any Git repository (GitHub, GitLab, Gitea):
 
 See [GITSYNC.md](GITSYNC.md) for full documentation.
 
-## Device Transfer (encrypted key handoff, protocol v2)
-
-Temporary, client-encrypted PGP key transfer between devices:
-
-- Source device: the user enters a **pairing code** (masked, never displayed,
- never sent to the server). The client also generates a random **link secret**
- (16 bytes, URL fragment of the link/QR, never sent to the server) and a random
- **approval secret** (kept in the source tab; only its SHA-256 is uploaded).
- The already passphrase-protected private key is encrypted with
- PBKDF2-SHA256 (600k, input = pairing code + link secret) → HKDF-SHA256 into
- separate AES-256-GCM (encryption) and HMAC (pairing proof) keys, and the
- envelope (`version: 2`) is uploaded with `approval_hash`.
-- The server keeps the ciphertext **in memory only** for **15 minutes**, bound
- to the account fingerprint, and clears it on redeem/expiry/deny. It is never
- written to disk; a server restart invalidates active transfers.
- (Migration 015 drops the old `key_transfers` table.) It never sees the pairing
- code, link secret, approval secret or PGP passphrase.
-- The source device displays a QR code **and** the link (for desktops without a
- camera). The target device logs in, enters the same pairing code, **fetches
- the envelope with the one-time link token** (a bare login is not enough),
- and **verifies the code locally**.
-- The target device sends an HMAC **pairing proof**; the source device verifies
- it locally, shows the requesting **IP / User-Agent / time**, and only then
- enables **Approve**. Approve/Deny must present the **approval secret**, so
- another session of the same account cannot approve. Revoke (`DELETE`) stays
- open to any session of the account.
-- After approval the target device redeems (single-use) and imports the key.
- The PGP passphrase is only requested when unlocking entries.
-- v1 envelopes/links (no `k=` fragment, flat create body, `GET …/envelope`) are
- rejected. Code: `srv/keytransfer*.go`, `frontend/src/lib/keyTransfer.ts`.
-
-Endpoints: `POST /api/{fp}/key-transfer` (`{envelope, approval_hash}`),
-`POST /api/{fp}/key-transfer/envelope` (`{token}`),
-`POST /api/{fp}/key-transfer/request`,
-`POST /api/{fp}/key-transfer/approve` (`{approval_secret}`),
-`POST /api/{fp}/key-transfer/deny` (`{approval_secret}`),
-`POST /api/{fp}/key-transfer/redeem`,
-`DELETE /api/{fp}/key-transfer`,
-`GET /api/{fp}/key-transfer/status`.
-
 ## Entry Signing (opt-in integrity)
 
 - Entries are encrypted to the public key, which the server and a Git remote
@@ -354,7 +311,7 @@ client-side re-wrap:
 - Clear the cached private key after the change (the next unlock uses the new
   passphrase).
 - Other devices and previously exported `.asc` backups still use the old
-  passphrase; re-export/update them. Cancel active device transfers first.
+  passphrase; re-export/update them.
 
 ## Zero Client-Side Persistence & Email Login ID
 
