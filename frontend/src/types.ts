@@ -49,13 +49,3 @@ export interface EntryContent {
   password: string;
   notes: string;
 }
-
-// Session state (in memory only; never persisted)
-export interface SessionState {
-  fingerprint: string | null;
-  expiresAt: number | null;
-  /** Epoch ms of this tab's last API request (idle-limit display only). */
-  lastActivity?: number | null;
-  apiUrl: string | null;
-  publicKey: string | null;
-}

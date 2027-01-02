@@ -256,34 +256,6 @@ export class ApiClient {
     return res.json();
   }
 
-  /** GET /api/:fingerprint — check if user exists */
-  async checkUserExists(fingerprint: string): Promise<{ exists: boolean; public_key?: string }> {
-    const res = await fetch(this.url(`/api/${fingerprint}`), {
-      credentials: 'include', // Send/receive cookies
-    });
-    if (res.status === 404) {
-      throw new Error(`User not found (${res.status})`);
-    }
-    if (!res.ok) {
-      // Try to parse JSON error, fallback to text for HTML responses
-      const text = await res.text().catch(() => '');
-      let errMsg = `Request failed (${res.status})`;
-      try {
-        const err = JSON.parse(text);
-        errMsg = err.error || errMsg;
-      } catch {
-        // Response was not JSON (e.g., HTML error page)
-        if (res.status === 404) {
-          errMsg = 'User not found';
-        } else if (res.status === 401) {
-          errMsg = 'Unauthorized';
-        }
-      }
-      throw new Error(errMsg);
-    }
-    return res.json();
-  }
-
   /** POST /api/login — login with the PGP key email (login ID) */
   async loginByIdentifier(
     email: string,
@@ -893,28 +865,6 @@ export class ApiClient {
     );
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     return res.blob();
-  }
-
-  /** POST /api/:fp/import */
-  async importArchive(file: File | Blob): Promise<{ imported: number }> {
-    const res = await this.guardedFetch(
-      this.url(`/api/${this.fingerprint}/import`),
-      {
-        method: 'POST',
-        headers: {
-          ...this.headers(true),
-          'Content-Type': 'application/gzip',
-        },
-        credentials: 'include',
-        body: file,
-      }
-    );
-    if (!res.ok) {
-      const errorText = await res.text().catch(() => 'unknown');
-      throw new Error(`Import failed (${res.status})`);
-    }
-    const result = await res.json();
-    return result;
   }
 
   /** POST /api/:fp/import — batch import with JSON array */

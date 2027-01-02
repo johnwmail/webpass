@@ -216,12 +216,6 @@ class Session {
     return this._dek;
   }
 
-  setDek(dek: Uint8Array): void {
-    this._dek = dek;
-    this._vaultUnlocked = true;
-    this._notify();
-  }
-
   /**
    * Unlock the LUKS-like master key with the login password: unwrap the DEK,
    * then unseal the PGP private key (which stays protected by the PGP

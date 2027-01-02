@@ -121,10 +121,6 @@ describe('ApiClient', () => {
       expect(typeof client.exportAll).toBe('function');
     });
 
-    it('should have importArchive method', () => {
-      expect(typeof client.importArchive).toBe('function');
-    });
-
     it('should have getGitStatus method', () => {
       expect(typeof client.getGitStatus).toBe('function');
     });

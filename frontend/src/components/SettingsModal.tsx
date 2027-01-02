@@ -586,7 +586,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
       setKeyProtection('argon2');
       setShowUpgradeProtection(false);
       setUpgradePassphrase('');
-      setSuccess('Key protection upgraded to Argon2id. Your passphrase is unchanged; other devices and exported backups still use the old protection until you re-export or re-transfer the key.');
+      setSuccess('Key protection upgraded to Argon2id. Your passphrase is unchanged; previously exported backups still use the old protection until you re-export the key.');
       setTimeout(() => setSuccess(''), 8000);
     } catch (e: any) {
       const msg = e?.message || 'Failed to upgrade key protection';

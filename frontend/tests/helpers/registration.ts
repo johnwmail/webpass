@@ -141,11 +141,8 @@ export async function registerAndLogin(
 }
 
 export async function simulateFreshBrowser(page: Page): Promise<void> {
-  await page.evaluate(async () => {
-    indexedDB.deleteDatabase('webpass');
-    localStorage.clear();
-    sessionStorage.clear();
-  });
+  // Zero client-side persistence: reloading after logout starts from the
+  // Welcome screen with nothing to clear in browser storage.
   await page.goto('/');
   await page.getByRole('button', { name: /Get Started/i }).waitFor({ timeout: 10000 });
 }

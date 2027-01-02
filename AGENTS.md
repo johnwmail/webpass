@@ -17,7 +17,6 @@ WebPass is a zero-knowledge password manager with:
 │   ├── server.go        # HTTP handlers + auth/CSRF middleware
 │   ├── account.go       # Email login ID, /api/session, wrapped key/DEK + settings
 │   ├── git.go           # Git sync service (push, pull, reset)
-│   ├── keytransfer.go   # Temporary client-encrypted key transfer
 │   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
 │   └── registration.go  # TOTP-based registration code validation
 ├── db/
@@ -242,11 +241,11 @@ See [GITSYNC.md](GITSYNC.md) for full documentation.
  works in strict mode.
 - `lib/signing.ts` exports `isSigningEnabled(account)`, which treats either flag
  as on, so a strict device always signs its own saves (import included).
-- Import and re-encrypt also sign when signing is enabled
+- Import also signs when signing is enabled
  (`processImport(..., signingKey)`). If the key is locked
  they ask for the account passphrase instead of writing an unsigned entry.
 - Saving with signing on needs the unlocked key (passphrase prompt otherwise);
- enabling strict mode, "Sign all entries", import and re-encrypt also prompt
+ enabling strict mode, "Sign all entries" and import also prompt
  when the key is locked.
 - Settings → Entry Signing (`SigningSettings.tsx`) has the signing toggle, the
  strict toggle (`data-testid="strict-signing-toggle"`) and "Sign all entries"
@@ -319,9 +318,9 @@ client-side re-wrap:
 - **LUKS-like master key**: every new client account generates a random 32-byte account DEK. `users.wrapped_dek` stores `PBKDF2-SHA256(600k, login password) -> AES-256-GCM` encryption of the DEK. `users.encrypted_private_key` stores the PGP-passphrase-protected (Argon2id) armored private key sealed with the DEK (`WPD1:<base64>`).
 - **DEK-sealed blob**: only the PGP private key is sealed with the DEK (`WPD1:<base64>` around the armored PGP-passphrase-protected key). Entries remain raw PGP messages encrypted to the account public key; git PAT/SSH blobs remain raw PGP; label is plaintext; account policy is signed cleartext.
 - **Unlock path**: login password unwraps the DEK (`GET /api/session` gives `wrapped_dek`); the DEK unseals the PGP private key; the PGP passphrase decrypts the private key (Argon2id); the private key decrypts raw PGP entries. Raw PGP entries are useless without the private key, so double-protecting the private key (login password + PGP passphrase) protects the whole vault. Writing a new unsigned entry uses only the public key; signing needs the unlocked private key.
-- After a page reload the cookie restores the account metadata, but the DEK is not in memory; `VaultUnlock.tsx` asks for the login password once to unwrap the DEK. Fresh login/Setup/Transfer unlock it immediately with the password entered there.
+- After a page reload the cookie restores the account metadata, but the DEK is not in memory; `VaultUnlock.tsx` asks for the login password once to unwrap the DEK. Fresh login/Setup unlock it immediately with the password entered there.
 - Password change re-wraps the DEK with the new login password client-side and sends it with `POST /api/{fp}/password` (`wrapped_dek`), updated atomically. `PUT /api/{fp}/dek` can replace the wrapper separately. PGP passphrase change re-seals only the private key blob (DEK/public key unchanged).
-- Legacy accounts without `wrapped_dek` are migrated on web login (`session.ensureVault`): a fresh DEK is wrapped with the login password and the existing armored key is sealed; old PGP entries stay readable via the legacy fallback.
+- Legacy accounts without `wrapped_dek` are migrated on web login (`session.ensureVault`): a fresh DEK is wrapped with the login password and the existing armored key is sealed; existing raw PGP entries remain readable.
 - Server metadata that must remain server-readable (email, password hash, public key, fingerprint, TOTP secret under `DATA_ENCRYPTION_KEY`, audit IP/UA, entry path/folder names, label, signed-policy payload, git repo URL/branch) is not DEK-sealed. Path metadata is intentionally still clear for API routing/listing/Git sync.
 - Git sync remote entries are raw PGP `.gpg` blobs (pass/gpg compatible); export/import use the raw PGP `.gpg` format.
 - `users.label`, `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
@@ -333,7 +332,7 @@ client-side re-wrap:
 - Never log passwords, tokens, or encrypted content
 - Only trust forwarded headers (`X-Forwarded-*`) from `TRUSTED_PROXIES`
 - Never expose test hooks (`window.__webpass`) in production builds (`VITE_E2E` only)
-- Secret fields (PGP passphrase, pairing/transfer codes, PAT, SSH key passphrase)
+- Secret fields (PGP passphrase, PAT, SSH key passphrase)
  use `autocomplete="one-time-code"` plus `data-lpignore` / `data-bwignore` /
  `data-1p-ignore`; only the login password uses `current-password` /
  `new-password`. Preact needs the lowercase attribute (`autoComplete` renders as

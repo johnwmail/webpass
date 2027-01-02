@@ -291,8 +291,8 @@ func (s *Server) Handler() http.Handler {
 	// Serve frontend files if an embedded or on-disk filesystem is configured.
 	// StaticFS (embedded assets) is used when set; otherwise StaticDir (an
 	// on-disk override for local development and E2E tests) is used.
-	// The UI is one page at / and uses hash routes (for example /#/transfer),
-	// so missing paths are 404 rather than index.html.
+	// The UI is one page at / that uses hash routes, so missing paths are 404
+	// rather than index.html.
 	staticFS := s.StaticFS
 	if staticFS == nil && s.StaticDir != "" {
 		staticFS = os.DirFS(s.StaticDir)

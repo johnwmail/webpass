@@ -397,7 +397,6 @@ there is no new database migration. Things to check:
 
 | Change | Who is affected | What to do |
 | ------ | --------------- | ---------- |
-| Device transfer protocol v2 | Active transfers / old links | Create a new link; v1 links are rejected (they only live 15 minutes anyway) |
 | `X-Forwarded-Proto` only trusted from `TRUSTED_PROXIES` | `REQUIRE_HTTPS` or cookie-auth behind a proxy **without** `TRUSTED_PROXIES` | Set `TRUSTED_PROXIES` to the proxy address (a startup warning tells you) |
 | `docker-compose.yml` binds `127.0.0.1` | Direct LAN access to the published port | Use a reverse proxy, or set `BIND_ADDRESS=0.0.0.0` |
 | Git clones are shallow and size-limited | Remotes larger than 512 MiB | Raise `GIT_MAX_REPO_MB` |
@@ -406,9 +405,9 @@ there is no new database migration. Things to check:
 | Registration code lock-out | Many failed guesses (30/hour, all clients) | Wait, or raise `REGISTRATION_MAX_FAILURES` |
 | Entry signing, strict signing | Nobody unless enabled | Opt-in under Settings |
 
-Rollback to v0.10.x needs no database restore for this release, but v2
-transfers and signed entries created meanwhile are not understood by the old
-client (signed entries still decrypt with it; the signature is just ignored).
+Rollback to v0.10.x needs no database restore for this release, but signed
+entries created meanwhile are not understood by the old client (signed entries
+still decrypt with it; the signature is just ignored).
 A key protected with Argon2id cannot be unlocked by a client older than the
 release that introduced the Argon2id option (its CSP blocks WebAssembly), so do
 not roll back past it once keys have been created or upgraded.
