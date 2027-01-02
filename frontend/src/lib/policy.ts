@@ -1,5 +1,4 @@
 import { session } from './session';
-import { openEntryString } from './entryCrypto';
 import { getAccount, saveAccount } from './storage';
 import { signCleartext, verifyCleartext, type PrivateKey } from './crypto';
 import { PolicyConflictError } from './api';
@@ -212,9 +211,7 @@ export function syncAccountPolicy(): Promise<PolicyOutcome | null> {
     try {
       account = await getAccount(fp);
       if (!account) return null;
-      const server = await api.getPolicy();
-      const policy = server.policy ? await openEntryString(server.policy) : null;
-      const outcome = await evaluatePolicy(account, { version: server.version, policy });
+      const outcome = await evaluatePolicy(account, await api.getPolicy());
       if (outcome.kind === 'applied') {
         // Merge into a fresh copy so a concurrent settings change is not lost,
         // and never move policyVersion backwards if another tab published.

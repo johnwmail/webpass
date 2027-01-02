@@ -239,12 +239,8 @@ class Session {
     if (isSealedString(innerPrivateKey)) {
       innerPrivateKey = await openString(innerPrivateKey, dek);
     }
-    let label = this.account.label;
-    if (label && isSealedString(label)) {
-      label = await openString(label, dek);
-    }
     this._dek = dek;
-    this.account = { ...this.account, privateKey: innerPrivateKey, label };
+    this.account = { ...this.account, privateKey: innerPrivateKey };
     this._vaultUnlocked = true;
     this._notify();
   }
@@ -386,16 +382,6 @@ class Session {
     this._privateKey = null;
     this._clearKeyTimer();
     this._notify();
-  }
-
-  getState() {
-    return {
-      fingerprint: this.fingerprint,
-      expiresAt: this.expiresAt,
-      lastActivity: this.lastActivityAt,
-      apiUrl: this.api?.baseUrl || null,
-      publicKey: this.publicKey,
-    };
   }
 
   subscribe(fn: () => void): () => void {

@@ -137,7 +137,7 @@ up: without them the encrypted vault cannot be recovered. Run
 
 ### Import a pass(1) password store
 
-The client-side export archive is pass-compatible. If the account uses the
+The export archive is pass-compatible. If the account uses the
 **same key** as your `pass` store, import the encrypted entries directly:
 
 ```bash

@@ -1,8 +1,6 @@
 import { useState, useRef, useEffect } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount, saveAccount } from '../lib/storage';
-import { openEntryString } from '../lib/entryCrypto';
-import { exportAllEntries } from '../lib/export';
 import { wrapDekWithPassword, unwrapDekWithPassword } from '../lib/vault';
 import { decryptPAT, decryptPrivateKey, changePrivateKeyPassphrase, upgradeKeyProtection, getKeyProtection, type KeyProtection } from '../lib/crypto';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
@@ -224,7 +222,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
     setError('');
     try {
       if (!session.api) throw new Error('Not logged in');
-      const blob = await exportAllEntries();
+      const blob = await session.api.exportAll();
       downloadBlob(blob, 'password-store.tar.gz');
       setSuccess('Export complete');
       setTimeout(() => setSuccess(''), 3000);
@@ -263,7 +261,7 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
         session.setCachedPrivateKey(decryptedKey);
       }
       
-      const decryptedPAT = await decryptPAT(await openEntryString(config.encrypted_pat), decryptedKey);
+      const decryptedPAT = await decryptPAT(config.encrypted_pat, decryptedKey);
       return decryptedPAT;
     } catch (e: any) {
       throw new Error('Failed to decrypt PAT: ' + (e.message || 'Unknown error'));

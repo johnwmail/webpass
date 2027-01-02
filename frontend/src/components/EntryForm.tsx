@@ -1,13 +1,11 @@
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { openEntryBlob, sealEntryBlob } from '../lib/entryCrypto';
-import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, WrongKeyError, type PrivateKey } from '../lib/crypto';
+import { decryptPrivateKey, decryptBinaryVerified, encryptBinary, type PrivateKey } from '../lib/crypto';
 import { awaitPolicySync } from '../lib/policy';
 import { isSigningEnabled } from '../lib/signing';
 import { parseOTPURI, getTOTPErrorHint, splitEntryContent, buildEntryContent } from '../lib/otp';
 import { PassphrasePrompt } from './PassphrasePrompt';
-import { ReencryptDialog } from './ReencryptDialog';
 import { GeneratorModal } from './GeneratorModal';
 import { Lock, Sparkles, Save, X } from 'lucide-preact';
 import { useKeyLock } from '../hooks/useKeyLock';
@@ -28,7 +26,6 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
   const [showGenerator, setShowGenerator] = useState(false);
   const [showPassphrasePrompt, setShowPassphrasePrompt] = useState(false);
   const [showSignPrompt, setShowSignPrompt] = useState(false);
-  const [showReencryptDialog, setShowReencryptDialog] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -41,7 +38,6 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
     setNotes('');
     setNeedsDecryptForEdit(true);
     setShowPassphrasePrompt(false);
-    setShowReencryptDialog(false);
     setError('');
   });
 
@@ -62,8 +58,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
         session.setCachedPrivateKey(privateKey);
       }
 
-      const rawBlob = await session.api.getEntry(editPath!);
-      const encrypted = await openEntryBlob(rawBlob);
+      const encrypted = await session.api.getEntry(editPath!);
       const account = await getAccount(fp);
       if (!account) throw new Error('Account not found');
       // A present-but-invalid signature blocks editing. Unsigned entries can be
@@ -77,12 +72,7 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
       setNotes(parsed.notes);
       setNeedsDecryptForEdit(false);
     } catch (e: any) {
-      if (e instanceof WrongKeyError) {
-        // Entry was encrypted with different key - show re-encrypt dialog
-        setShowReencryptDialog(true);
-      } else {
-        setError(e.message || 'Decryption failed');
-      }
+      setError(e.message || 'Decryption failed');
     }
     setLoading(false);
   }, [editPath]);
@@ -138,14 +128,14 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
         }
       }
 
-      const sealed = await sealEntryBlob(await encryptBinary(content, account.publicKey, signingKey));
+      const encrypted = await encryptBinary(content, account.publicKey, signingKey);
       const fullPath = folder ? `${folder.replace(/\/+$/, '')}/${name}` : name;
 
       if (editPath && editPath !== fullPath) {
         await session.api.moveEntry(editPath, fullPath);
       }
 
-      await session.api.putEntry(fullPath, sealed);
+      await session.api.putEntry(fullPath, encrypted);
       onSave();
     } catch (e: any) {
       setError(e.message || 'Save failed');
@@ -187,24 +177,6 @@ export function EntryForm({ editPath, folderPrefix, onSave, onCancel }: Props) {
             void handleSave(p);
           }}
           onCancel={() => setShowSignPrompt(false)}
-        />
-      )}
-
-      {showReencryptDialog && (
-        <ReencryptDialog
-          entryPath={editPath!}
-          onReencryptComplete={() => {
-            setShowReencryptDialog(false);
-            // Clear state and trigger re-decrypt with current key
-            setNeedsDecryptForEdit(true);
-            setError('');
-            // Show passphrase prompt to decrypt with current key
-            setShowPassphrasePrompt(true);
-          }}
-          onCancel={() => {
-            setShowReencryptDialog(false);
-            setError('Entry encrypted with different key. Cannot decrypt for editing.');
-          }}
         />
       )}
 

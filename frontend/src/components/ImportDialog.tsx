@@ -1,7 +1,6 @@
 import { useState, useRef } from 'preact/hooks';
 import { session } from '../lib/session';
 import { getAccount } from '../lib/storage';
-import { sealEntryBlob } from '../lib/entryCrypto';
 import { importPrivateKey, decryptPrivateKey, clearSensitiveData, type PrivateKey } from '../lib/crypto';
 import { isSigningEnabled } from '../lib/signing';
 import { importArchive, type ImportProgress } from '../lib/import';
@@ -101,8 +100,7 @@ export function ImportDialog({ onClose, onSuccess }: Props) {
         session.api,
         fp,
         setProgress,
-        signingKey,
-        sealEntryBlob
+        signingKey
       );
 
       // Step 3: Clear private key from memory

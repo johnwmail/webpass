@@ -11,8 +11,6 @@ import type * as openpgp from 'openpgp';
 import { extractTarGz, type TarEntry } from './tar';
 import { decryptBinary, encryptBinary, clearSensitiveData } from './crypto';
 
-export type EntrySealer = (data: Uint8Array) => Promise<Uint8Array>;
-
 /**
  * Convert Uint8Array to base64 string
  * Backend supports both base64 and armored PGP, but base64 is preferred
@@ -71,8 +69,7 @@ export async function processImport(
   privateKey: openpgp.PrivateKey,
   accountPublicKey: string,
   onProgress?: ImportProgressCallback,
-  signingKey?: openpgp.PrivateKey,
-  sealEntries?: EntrySealer
+  signingKey?: openpgp.PrivateKey
 ): Promise<ImportEntry[]> {
   let extractedEntries: TarEntry[] = [];
   let passphraseForCleanup: string | null = null;
@@ -111,8 +108,7 @@ export async function processImport(
 
         // Re-encrypt with account public key. With signing enabled this also
         // signs, so strictly-checked devices can open the imported entries.
-        const pgpEncrypted = await encryptBinary(plaintext, accountPublicKey, signingKey);
-        const encrypted = sealEntries ? await sealEntries(pgpEncrypted) : pgpEncrypted;
+        const encrypted = await encryptBinary(plaintext, accountPublicKey, signingKey);
 
         // Convert to base64 for JSON transport (backend expects base64-encoded binary)
         const base64Content = arrayBufferToBase64(encrypted);
@@ -245,8 +241,7 @@ export async function importArchive(
   },
   fingerprint: string,
   onProgress?: ImportProgressCallback,
-  signingKey?: openpgp.PrivateKey,
-  sealEntries?: EntrySealer
+  signingKey?: openpgp.PrivateKey
 ): Promise<ImportResult> {
   // Process: extract, decrypt, re-encrypt
   const entries = await processImport(
@@ -254,8 +249,7 @@ export async function importArchive(
     privateKey,
     accountPublicKey,
     onProgress,
-    signingKey,
-    sealEntries
+    signingKey
   );
 
   // Upload to server

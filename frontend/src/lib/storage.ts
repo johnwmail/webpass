@@ -1,6 +1,5 @@
 import type { Account } from '../types';
 import { session } from './session';
-import { openEntryString } from './entryCrypto';
 
 /**
  * Account "storage" is memory-only. There is no IndexedDB, localStorage or
@@ -37,13 +36,9 @@ export async function saveAccount(account: Account): Promise<void> {
         policy_version: account.policyVersion ?? 0,
         policy_strict: !!account.policyStrict,
       });
-      let label = account.label;
-      if (data.label) {
-        label = await openEntryString(data.label);
-      }
       session.setAccount({
         ...account,
-        label: label || undefined,
+        label: data.label || undefined,
         signEntries: !!data.sign_entries,
         strictSigning: !!data.strict_signing,
         policyVersion: data.policy_version ?? 0,
