@@ -15,7 +15,7 @@ WebPass is a zero-knowledge password manager with:
 ├── cmd/srv/main.go      # Binary entrypoint
 ├── srv/
 │   ├── server.go        # HTTP handlers + auth/CSRF middleware
-│   ├── account.go       # Email login ID, /api/session, wrapped key/DEK + settings
+│   ├── account.go       # Email/account-name login IDs, /api/session, wrapped key/DEK + settings
 │   ├── git.go           # Git sync service (push, pull, reset)
 │   ├── policy.go        # Account policy store (opaque client-signed blob, monotonic version)
 │   └── registration.go  # TOTP-based registration code validation
@@ -132,8 +132,8 @@ cd db && sqlc generate
 
 ## Authentication Flow
 
-1. **Setup**: User creates account → PGP keypair generated with the login email in its user ID → public key, bcrypt hash, unique lower-cased `email` and the passphrase-protected (Argon2id) wrapped private key are stored server-side via `POST /api`
-2. **Login**: `POST /api/login` verifies the password against the unique PGP key email (login ID) and returns the key `fingerprint`; a session-only httpOnly cookie is set. Password checks share a per-IP and per-identifier rate-limit budget
+1. **Setup**: User creates account → PGP keypair generated with the login email in its user ID → public key, bcrypt hash, unique lower-cased `email`, optional unique account name (`label`), and the passphrase-protected (Argon2id) wrapped private key are stored server-side via `POST /api`
+2. **Login**: `POST /api/login` resolves the identifier (email, optional case-insensitive unique account name, or legacy fingerprint fallback), verifies the password and returns the key `fingerprint`; a session-only httpOnly cookie is set. Password checks share a per-IP and per-identifier rate-limit budget
 3. **2FA** (optional): TOTP/recovery/passkey required after password verification; the fingerprint from step 2 identifies the account
 4. **Session restore**: `GET /api/session` returns email, public key, wrapped private key, label and signing flags into memory after reload. The browser writes no IndexedDB/localStorage/sessionStorage data; theme is memory-only; logout/page close discards everything
 5. **Cookies**: auth (`webpass_auth`, HttpOnly, Path=/api) and CSRF (`webpass_csrf`, Path=/) cookies are session-only (no Max-Age). All state-changing endpoints require the `X-CSRF-Token` header
@@ -313,8 +313,8 @@ client-side re-wrap:
 
 ## Zero Client-Side Persistence & Email Login ID
 
-- `users.email` is unique (case-insensitive partial index) and is the human login ID; `users.fingerprint` remains the PGP key identity used by all `/api/{fingerprint}/...` routes and Git sync.
-- New PGP keys embed the login email in their user ID (`generateKeyPair(passphrase, email)`); Setup validates imported keys have the matching email. Login accepts the email or, for legacy accounts, a fingerprint fallback.
+- `users.email` is required and unique (case-insensitive partial index); `users.label` is an optional unique account name (case-insensitive partial index, no `@`) that can also be used as a login ID. `users.fingerprint` remains the PGP key identity used by all `/api/{fingerprint}/...` routes and Git sync.
+- New PGP keys embed the login email in their user ID (`generateKeyPair(passphrase, email)`); Setup validates imported keys have the matching email. Login accepts email, the unique account name (`users.label`), or a legacy fingerprint fallback.
 - **LUKS-like master key**: every new client account generates a random 32-byte account DEK. `users.wrapped_dek` stores `PBKDF2-SHA256(600k, login password) -> AES-256-GCM` encryption of the DEK. `users.encrypted_private_key` stores the PGP-passphrase-protected (Argon2id) armored private key sealed with the DEK (`WPD1:<base64>`).
 - **DEK-sealed blob**: only the PGP private key is sealed with the DEK (`WPD1:<base64>` around the armored PGP-passphrase-protected key). Entries remain raw PGP messages encrypted to the account public key; git PAT/SSH blobs remain raw PGP; label is plaintext; account policy is signed cleartext.
 - **Unlock path**: login password unwraps the DEK (`GET /api/session` gives `wrapped_dek`); the DEK unseals the PGP private key; the PGP passphrase decrypts the private key (Argon2id); the private key decrypts raw PGP entries. Raw PGP entries are useless without the private key, so double-protecting the private key (login password + PGP passphrase) protects the whole vault. Writing a new unsigned entry uses only the public key; signing needs the unlocked private key.
@@ -323,7 +323,7 @@ client-side re-wrap:
 - Legacy accounts without `wrapped_dek` are migrated on web login (`session.ensureVault`): a fresh DEK is wrapped with the login password and the existing armored key is sealed; existing raw PGP entries remain readable.
 - Server metadata that must remain server-readable (email, password hash, public key, fingerprint, TOTP secret under `DATA_ENCRYPTION_KEY`, audit IP/UA, entry path/folder names, label, signed-policy payload, git repo URL/branch) is not DEK-sealed. Path metadata is intentionally still clear for API routing/listing/Git sync.
 - Git sync remote entries are raw PGP `.gpg` blobs (pass/gpg compatible); export/import use the raw PGP `.gpg` format.
-- `users.label`, `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
+- `users.label` (account name / alternate login ID), `sign_entries`, `strict_signing`, `policy_version`, `policy_strict` mirror account settings on the server for `GET /api/session`; no account data is persisted in the browser. Client `storage.ts` account helpers operate on session memory and sync changes with `PUT /api/{fp}/key` / `PUT /api/{fp}/settings`.
 - `client` 401 handling: `ApiClient.guardedFetch` only dispatches `session-expired` when the server's 401 error is a session-ending one (`unauthorized`/session expired/revoked); re-auth failures such as `invalid current password` return to the caller without logging out.
 - `policy.ts` treats the last verified signed policy as authoritative: if the server-side settings mirror is tampered with (e.g. strict mode disabled while the signed policy still says strict), `evaluatePolicy` re-applies the strict/signing flags.
 

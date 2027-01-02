@@ -43,8 +43,8 @@ func (q *Queries) ClaimTOTPStep(ctx context.Context, arg ClaimTOTPStepParams) (i
 }
 
 const createUser = `-- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek, label)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateUserParams struct {
@@ -56,6 +56,7 @@ type CreateUserParams struct {
 	Email               string  `json:"email"`
 	EncryptedPrivateKey string  `json:"encrypted_private_key"`
 	WrappedDek          string  `json:"wrapped_dek"`
+	Label               string  `json:"label"`
 }
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
@@ -68,6 +69,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 		arg.Email,
 		arg.EncryptedPrivateKey,
 		arg.WrappedDek,
+		arg.Label,
 	)
 	return err
 }
@@ -176,6 +178,38 @@ WHERE email <> '' AND lower(email) = lower(?)
 
 func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (User, error) {
 	row := q.db.QueryRowContext(ctx, getUserByEmail, lower)
+	var i User
+	err := row.Scan(
+		&i.Fingerprint,
+		&i.PasswordHash,
+		&i.PublicKey,
+		&i.TotpSecret,
+		&i.TotpEnabled,
+		&i.Created,
+		&i.LoginTime,
+		&i.LastActivity,
+		&i.GpgID,
+		&i.SessionVersion,
+		&i.LastTotpStep,
+		&i.Email,
+		&i.EncryptedPrivateKey,
+		&i.Label,
+		&i.SignEntries,
+		&i.StrictSigning,
+		&i.PolicyVersion,
+		&i.PolicyStrict,
+		&i.WrappedDek,
+	)
+	return i, err
+}
+
+const getUserByLabel = `-- name: GetUserByLabel :one
+SELECT fingerprint, password_hash, public_key, totp_secret, totp_enabled, created, login_time, last_activity, gpg_id, session_version, last_totp_step, email, encrypted_private_key, label, sign_entries, strict_signing, policy_version, policy_strict, wrapped_dek FROM users
+WHERE label <> '' AND lower(label) = lower(?)
+`
+
+func (q *Queries) GetUserByLabel(ctx context.Context, lower string) (User, error) {
+	row := q.db.QueryRowContext(ctx, getUserByLabel, lower)
 	var i User
 	err := row.Scan(
 		&i.Fingerprint,

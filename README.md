@@ -11,7 +11,7 @@ A web-based password manager with zero-knowledge architecture. All cryptography 
 
 - **Client-side encryption** — PGP encryption/decryption in the browser with OpenPGP.js
 - **Zero-knowledge architecture** — Server never sees plaintext passwords or private keys
-- **Multi-user support** — Login ID is the PGP key email (unique); the PGP key fingerprint remains the key identity
+- **Multi-user support** — Login ID is the unique PGP key email or an optional unique account name; the PGP key fingerprint remains the key identity
 - **Two-factor authentication** — Optional TOTP (2FA) for server access
 - **Import/Export** — Compatible with standard `.password-store` directory format (pass CLI compatible)
 - **Password generator** — Configurable random password generation
@@ -375,6 +375,15 @@ never remove or rename. Upgrading from older versions (e.g. `v0.4.6`) to latest 
 binary will fail to scan rows if new columns were added. To downgrade, restore both
 the binary and the database from backup.
 
+### Account name login (migration 021)
+
+`users.label` is an optional, case-insensitive unique login ID in addition to the
+login email; `@` is reserved for emails. Migration `021-account-name-login` trims
+labels, clears labels containing `@` and clears duplicate names (keeping one
+account per name). Affected users can still sign in with their email and choose a
+new unique account name in Settings. Setup, Settings and login accept the account
+name; the PGP fingerprint remains unchanged.
+
 ### Upgrading from v0.11.x
 
 Replace the binary (the embedded SPA comes with it). Nothing needs preparing:
@@ -523,7 +532,7 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 | Method | Path                              | Auth  | Description                                      |
 | ------ | --------------------------------- | ----- | ------------------------------------------------ |
 | POST   | `/api`                            | No    | Create user (`email` + wrapped key; CSRF required) |
-| POST   | `/api/login`                      | No    | Login by PGP key email → sets session cookie or 2FA challenge (returns `fingerprint`) |
+| POST   | `/api/login`                      | No    | Login by email or unique account name → sets session cookie or 2FA challenge (returns `fingerprint`) |
 | GET    | `/api/{fingerprint}`              | No    | Get public user info                             |
 | GET    | `/api/session`                    | Cookie | Restore account + wrapped key + wrapped DEK + settings into memory after reload |
 | PUT    | `/api/{fingerprint}/dek`          | Cookie | Replace the login-password-wrapped DEK (password change) |
@@ -591,7 +600,7 @@ All endpoints require the httpOnly session cookie (and the `X-CSRF-Token` header
 - **LUKS-like master key + PGP passphrase** — A random account DEK is wrapped with the login password (`PBKDF2-SHA256 600k -> AES-256-GCM`, `wrapped_dek`). The DEK seals the PGP-passphrase-protected (Argon2id) private key, so the private key needs both login password (to unwrap DEK) and PGP passphrase; the server never receives the DEK or PGP passphrase. Entries, git credentials and exports remain raw PGP encrypted to the public key — without the private key they are useless
 - **Server-readable metadata** — Auth fields (email, password hash, public key, fingerprint), TOTP secrets (`DATA_ENCRYPTION_KEY`), audit IP/UA, entry path/folder names, label and signed policy payload remain server-readable; entry contents are PGP ciphertext and the private key blob is DEK-sealed
 - **Server stores only encrypted blobs** — Database leak reveals no plaintext entries; wrapped private keys still require the PGP passphrase
-- **Login by unique PGP key email** — Email is the human login ID; the key fingerprint stays the API/key identity. Passwords are bcrypt-verified server-side with timing-equalised failures
+- **Login by unique email or account name** — Email is required and unique; an optional case-insensitive unique account name (no `@`, stored in `users.label`) can also be used to sign in. The key fingerprint stays the API/key identity. Passwords are bcrypt-verified server-side with timing-equalised failures
 - **Session limits** — JWT expiry enforced server-side: a hard limit (`SESSION_HARDLIMIT_MINUTES`, default 30) and an inactivity limit (`SESSION_SOFTLIMIT_MINUTES`, default 5: a session that makes no API request for that long is rejected and must log in again)
 - **PGP key auto-lock** — Private key automatically locked after `PGP_KEY_TIMEOUT_SECONDS` seconds of inactivity (default 30; `0` disables caching entirely); the decrypted key is only kept in memory
 - **Same-origin by default** — cookies are always host-only and `Secure` (auth cookie also `HttpOnly`), `SameSite=Strict` by default. Optional `FRONTEND_ORIGIN` allows one exact split frontend origin with CORS + `SameSite=None` + CSRF header bootstrap; serving the frontend and API from the same origin (reverse proxy) is recommended

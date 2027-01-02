@@ -110,18 +110,23 @@ func validateWrappedDek(raw string) error {
 	return nil
 }
 
-// validateAccountLabel normalizes an account label (optional friendly name).
+// validateAccountLabel normalizes the optional account name. The account
+// name is also a case-insensitive unique login ID (stored in users.label), so
+// '@' is reserved for email login IDs.
 func validateAccountLabel(raw string) (string, error) {
 	label := strings.TrimSpace(raw)
 	if len(label) > maxAccountLabelLength {
-		return "", fmt.Errorf("label is too long")
+		return "", fmt.Errorf("account name is too long")
 	}
 	if !utf8.ValidString(label) {
-		return "", fmt.Errorf("label must be valid UTF-8")
+		return "", fmt.Errorf("account name must be valid UTF-8")
+	}
+	if strings.Contains(label, "@") {
+		return "", fmt.Errorf("account name must not contain @")
 	}
 	for _, r := range label {
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("label contains control characters")
+			return "", fmt.Errorf("account name contains control characters")
 		}
 	}
 	return label, nil
@@ -307,6 +312,18 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if label != "" {
+			other, lookupErr := s.Q.GetUserByLabel(r.Context(), label)
+			if lookupErr == nil && other.Fingerprint != fp {
+				jsonError(w, "account name already exists", http.StatusConflict)
+				return
+			}
+			if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+				slog.Error("lookup account name", "fingerprint", fp, "error", lookupErr)
+				jsonError(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+		}
 	}
 	signEntries := user.SignEntries != 0
 	if body.SignEntries != nil {
@@ -362,6 +379,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		PolicyStrict:  boolInt(policyStrict),
 		Fingerprint:   fp,
 	}); err != nil {
+		if strings.Contains(err.Error(), "idx_users_label_lower") {
+			jsonError(w, "account name already exists", http.StatusConflict)
+			return
+		}
 		slog.Error("update user settings", "fingerprint", fp, "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
@@ -374,8 +395,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, accountResponse(user))
 }
 
-// lookupUserForLogin resolves an email (or, for legacy accounts without an
-// email, a fingerprint) to its account.
+// lookupUserForLogin resolves a login identifier:
+//   - a value containing '@' is the account email
+//   - an existing fingerprint remains accepted for legacy/API clients
+//   - otherwise an optional unique account name (users.label) is matched
+//     case-insensitively
 func (s *Server) lookupUserForLogin(r *http.Request, identifier string) (dbgen.User, error) {
 	raw := strings.TrimSpace(identifier)
 	if raw == "" {
@@ -390,17 +414,23 @@ func (s *Server) lookupUserForLogin(r *http.Request, identifier string) (dbgen.U
 	}
 	// Legacy accounts created before email login IDs still have email = '';
 	// allow their fingerprint as a fallback identifier.
-	if err := validateFingerprint(raw); err != nil {
-		return dbgen.User{}, sql.ErrNoRows
+	if err := validateFingerprint(raw); err == nil {
+		user, err := s.Q.GetUser(r.Context(), raw)
+		if err == nil {
+			return user, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return dbgen.User{}, err
+		}
 	}
-	return s.Q.GetUser(r.Context(), raw)
+	return s.Q.GetUserByLabel(r.Context(), raw)
 }
 
-// POST /api/login — login with the PGP key email (login ID) and password.
+// POST /api/login — login with the email or account name and password.
 //
 // Fingerprint stays the key identity used by all /api/{fingerprint}/...
-// routes; this endpoint resolves email -> fingerprint and returns it (plus
-// whether a second factor is required) after verifying the password.
+// routes; this endpoint resolves email/account name -> fingerprint and returns
+// it (plus whether a second factor is required) after verifying the password.
 func (s *Server) handleLoginByIdentifier(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Email    string `json:"email"`
@@ -411,7 +441,7 @@ func (s *Server) handleLoginByIdentifier(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if strings.TrimSpace(body.Email) == "" || body.Password == "" {
-		jsonError(w, "email and password required", http.StatusBadRequest)
+		jsonError(w, "email/account name and password required", http.StatusBadRequest)
 		return
 	}
 

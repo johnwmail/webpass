@@ -193,6 +193,7 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
           email: normalizedEmail,
           encryptedPrivateKey: sealedPrivateKey,
           wrappedDek,
+          label: accountName.trim() || undefined,
           registrationCode: registrationCode || undefined,
         });
         loginResult = await api.loginByIdentifier(normalizedEmail, loginPassword);
@@ -270,9 +271,6 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
         return;
       }
 
-      if (accountName.trim()) {
-        await api.updateSettings({ label: accountName.trim() });
-      }
       setSetupApi(api);
       setStep(4);
     } catch (e: any) {
@@ -320,7 +318,8 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
 
   const canProceedStep1 = apiUrl.trim().length > 0;
   const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
-  const canProceedStep2 = emailValid && loginPassword.length >= 1 && loginPassword === loginPasswordConfirm;
+  const accountNameValid = !accountName.includes('@');
+  const canProceedStep2 = emailValid && accountNameValid && loginPassword.length >= 1 && loginPassword === loginPasswordConfirm;
   const canProceedStep3 = keyReady;
 
   const handleStep1Next = async () => {
@@ -432,8 +431,9 @@ export function Setup({ onComplete, onCancel, onAuthenticated }: Props) {
                   autocomplete="off"
                 />
                 <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
-                  A friendly name to help you identify this account. You can leave it blank to use the fingerprint.
+                  Optional unique login ID. You can sign in with this name or your email; it cannot contain @.
                 </p>
+                {!accountNameValid && <p class="error-msg">Account name must not contain @</p>}
               </div>
               <div class="field">
                 <label class="label">Login Password</label>

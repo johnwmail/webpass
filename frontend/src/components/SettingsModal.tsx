@@ -814,6 +814,9 @@ export function SettingsModal({ onClose, onLock, onEntriesChanged }: Props) {
               )}
             </div>
             {labelError && <p class="error-msg" style="margin-top: 8px;">{labelError}</p>}
+            <p class="help-text" style="margin-top: 8px; font-size: 12px; color: var(--text-muted);">
+              Optional unique login ID (case-insensitive, no @). You can sign in with this name or your email.
+            </p>
             <div class="settings-row">
               <span class="label-text">Fingerprint</span>
               <span class="value-text" title={fp}>{formatFp(fp)}</span>

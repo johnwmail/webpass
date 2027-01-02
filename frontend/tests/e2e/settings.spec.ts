@@ -257,7 +257,7 @@ test.describe('Settings', () => {
     await expect(input).toBeFocused();
 
     // Enter account name
-    await input.fill('test-account@example.com');
+    await input.fill('test-account');
 
     // Click save button (checkmark)
     await page.getByRole('button', { name: '✓' }).click();
@@ -266,7 +266,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('test-account@example.com')).toBeVisible();
+    await expect(page.getByText('test-account')).toBeVisible();
 
     // Close and reopen settings to verify persistence
     await page.getByRole('button', { name: '✕' }).click();
@@ -276,7 +276,7 @@ test.describe('Settings', () => {
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
 
     // Verify account name persists
-    await expect(page.getByText('test-account@example.com')).toBeVisible();
+    await expect(page.getByText('test-account')).toBeVisible();
   });
 
   test('edit account name - cancel with escape key', async ({ page }) => {
@@ -293,7 +293,7 @@ test.describe('Settings', () => {
     // Enter account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('should-not-save@example.com');
+    await input.fill('should-not-save');
 
     // Press Escape to cancel
     await input.press('Escape');
@@ -317,7 +317,7 @@ test.describe('Settings', () => {
     // Enter account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('keyboard-user@example.com');
+    await input.fill('keyboard-user');
 
     // Press Enter to save
     await input.press('Enter');
@@ -326,7 +326,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('keyboard-user@example.com')).toBeVisible();
+    await expect(page.getByText('keyboard-user')).toBeVisible();
   });
 
   test('edit existing account name', async ({ page }) => {
@@ -341,7 +341,7 @@ test.describe('Settings', () => {
     await page.getByText('Choose Password', { exact: false }).waitFor({ timeout: 5000 });
 
     // Step 2: Enter account name and password
-    await page.getByPlaceholder('e.g., Personal, Work, etc.').fill('original-name@example.com');
+    await page.getByPlaceholder('e.g., Personal, Work, etc.').fill('original-name');
     await page.getByPlaceholder('you@example.com').fill(testUser.email || '');
     await page.getByPlaceholder('Choose a strong password').fill(testUser.password);
     await page.getByPlaceholder('Confirm your password').fill(testUser.password);
@@ -363,7 +363,7 @@ test.describe('Settings', () => {
     await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
 
     // Verify original account name is displayed
-    await expect(page.getByText('original-name@example.com')).toBeVisible();
+    await expect(page.getByText('original-name')).toBeVisible();
 
     // Click edit button
     await page.getByRole('button', { name: /Edit account name/i }).click();
@@ -371,7 +371,7 @@ test.describe('Settings', () => {
     // Change account name
     const input = page.getByPlaceholder('Enter account name');
     await expect(input).toBeVisible();
-    await input.fill('updated-name@example.com');
+    await input.fill('updated-name');
 
     // Click save
     await page.getByRole('button', { name: '✓' }).click();
@@ -380,7 +380,7 @@ test.describe('Settings', () => {
     await page.getByText('Account name updated').waitFor({ timeout: 5000 });
 
     // Account name should be updated
-    await expect(page.getByText('updated-name@example.com')).toBeVisible();
+    await expect(page.getByText('updated-name')).toBeVisible();
   });
 
   test('full account deletion', async ({ page }) => {
