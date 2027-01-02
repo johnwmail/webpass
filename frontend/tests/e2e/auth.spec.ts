@@ -8,6 +8,7 @@ import { generateTestUser } from '../helpers/test-data';
 import { fillRegistrationCode } from '../helpers/ui';
 import type { TestUser } from '../helpers/api';
 import { apiDeleteAccount } from '../helpers/api';
+import { registerAndLogin } from '../helpers/registration';
 
 test.describe('Authentication', () => {
   let testUser: TestUser;
@@ -417,6 +418,28 @@ test.describe('Authentication', () => {
     // Verify session memory was cleared and login is required again.
     await expect(page.getByPlaceholder('you@example.com')).toBeVisible();
     expect(await page.evaluate(() => (window as any).__webpass.session.isActive())).toBe(false);
+  });
+
+  test('login with account name is case-insensitive', async ({ page }) => {
+    testUser = await generateTestUser();
+    const accountName = `vault-login-${Date.now()}`;
+    await registerAndLogin(page, testUser);
+
+    await page.getByRole('button', { name: /Settings/i }).click();
+    await page.getByText('Settings', { exact: false }).waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: /Edit account name/i }).click();
+    await page.getByPlaceholder('Enter account name').fill(accountName);
+    await page.getByRole('button', { name: '✓' }).click();
+    await page.getByText('Account name updated').waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: '✕' }).click();
+    await page.waitForSelector('.modal-overlay', { state: 'hidden', timeout: 5000 });
+
+    await page.getByRole('button', { name: 'Lock Session' }).click();
+    await page.getByRole('heading', { name: 'WebPass' }).waitFor({ timeout: 10000 });
+    await page.getByPlaceholder('you@example.com').fill(accountName.toUpperCase());
+    await page.getByPlaceholder('Enter your login password').fill(testUser.password);
+    await page.getByRole('button', { name: /Login/i }).click();
+    await page.getByText('Select an entry or create a new one').waitFor({ timeout: 20000 });
   });
 
 });

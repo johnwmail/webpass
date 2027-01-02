@@ -1259,6 +1259,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Email               string `json:"email"`
 		EncryptedPrivateKey string `json:"encrypted_private_key"`
 		WrappedDek          string `json:"wrapped_dek"`
+		Label               string `json:"label"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, "invalid json", http.StatusBadRequest)
@@ -1269,6 +1270,11 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validatePassword(body.Password); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	label, err := validateAccountLabel(body.Label)
+	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1334,6 +1340,16 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if label != "" {
+		if _, err := s.Q.GetUserByLabel(r.Context(), label); err == nil {
+			jsonError(w, "account name already exists", http.StatusConflict)
+			return
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("lookup account name before registration", "error", err)
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	fp := body.Fingerprint
 	if fp == "" {
@@ -1367,7 +1383,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Email:               normEmail,
 		EncryptedPrivateKey: body.EncryptedPrivateKey,
 		WrappedDek:          body.WrappedDek,
+		Label:               label,
 	}); err != nil {
+		if strings.Contains(err.Error(), "idx_users_label_lower") {
+			jsonError(w, "account name already exists", http.StatusConflict)
+			return
+		}
 		if strings.Contains(err.Error(), "idx_users_email_lower") {
 			jsonError(w, "email already exists", http.StatusConflict)
 			return

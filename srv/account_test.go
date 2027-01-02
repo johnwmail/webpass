@@ -339,3 +339,86 @@ func TestWrappedDekEndpoints(t *testing.T) {
 		t.Fatalf("wrapped_dek after password change = %v", sess["wrapped_dek"])
 	}
 }
+
+func TestAccountNameLoginAndUniqueness(t *testing.T) {
+	t.Setenv("RATE_LIMIT_ATTEMPTS", "100")
+	s := newTestServer(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	csrf := getCSRFToken(t, ts)
+	register := func(fp, email, label string) *http.Response {
+		body := fmt.Sprintf(`{"password":"password1234","public_key":"pk-%s","fingerprint":%q,"email":%q,"encrypted_private_key":%q,"wrapped_dek":%q,"label":%q}`,
+			fp, fp, email, testWrappedKey, validWrappedDek('N'), label)
+		return doReqWithCSRF(t, ts, "POST", "/api", body, "", csrf)
+	}
+
+	resp := register("namefp1", "name1@example.com", "Personal")
+	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
+
+	// Account names are unique case-insensitively.
+	resp = register("namefp2", "name2@example.com", "personal")
+	expectStatus(t, resp, http.StatusConflict)
+	_ = resp.Body.Close()
+
+	// '@' is reserved for email login IDs.
+	resp = register("namefp3", "name3@example.com", "bad@name")
+	expectStatus(t, resp, http.StatusBadRequest)
+	_ = resp.Body.Close()
+
+	// Login by account name (case-insensitive, surrounding spaces ignored).
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"  PERSONAL ","password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusOK)
+	var login map[string]any
+	decodeJSON(t, resp, &login)
+	if login["fingerprint"] != "namefp1" || login["email"] != "name1@example.com" {
+		t.Fatalf("account name login = %v", login)
+	}
+	token := loginCookie(t, resp)
+
+	// Renaming the account changes the login name; old name stops working.
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/namefp1/settings",
+		`{"label":"Work Vault"}`, token, csrf)
+	expectStatus(t, resp, http.StatusOK)
+	_ = resp.Body.Close()
+
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"personal","password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusUnauthorized)
+	_ = resp.Body.Close()
+
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"work vault","password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusOK)
+	decodeJSON(t, resp, &login)
+	if login["fingerprint"] != "namefp1" {
+		t.Fatalf("renamed account login = %v", login)
+	}
+	_ = resp.Body.Close()
+
+	// Another account cannot take the same name at registration or on update.
+	resp = register("namefp4", "name4@example.com", "WORK VAULT")
+	expectStatus(t, resp, http.StatusConflict)
+	_ = resp.Body.Close()
+
+	resp = register("namefp5", "name5@example.com", "Other")
+	expectStatus(t, resp, http.StatusCreated)
+	_ = resp.Body.Close()
+	otherToken := loginToken(t, ts, "namefp5", "password1234")
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/namefp5/settings",
+		`{"label":"work vault"}`, otherToken, csrf)
+	expectStatus(t, resp, http.StatusConflict)
+	_ = resp.Body.Close()
+
+	// Clearing the account name falls back to email login only.
+	resp = doReqWithCSRF(t, ts, "PUT", "/api/namefp1/settings",
+		`{"label":""}`, token, csrf)
+	expectStatus(t, resp, http.StatusOK)
+	_ = resp.Body.Close()
+	resp = doReqWithCSRF(t, ts, "POST", "/api/login",
+		`{"email":"work vault","password":"password1234"}`, "", csrf)
+	expectStatus(t, resp, http.StatusUnauthorized)
+	_ = resp.Body.Close()
+}

@@ -151,11 +151,11 @@ export function Welcome({ onSetup, onLogin }: Props) {
             </div>
 
             <div class="field">
-              <label class="label">Login Email</label>
+              <label class="label">Login Email or Account Name</label>
               <input
                 class="input"
                 type="text"
-                inputMode="email"
+                inputMode="text"
                 value={email}
                 onInput={(e) => {
                   setEmail((e.target as HTMLInputElement).value);
@@ -172,6 +172,9 @@ export function Welcome({ onSetup, onLogin }: Props) {
                 autocomplete="username"
                 disabled={loading || needs2fa}
               />
+              <p class="help-text" style="margin-top: 6px; font-size: 12px; color: var(--text-muted);">
+                Enter your login email, or your account name if you set one.
+              </p>
             </div>
 
             <div class="field">

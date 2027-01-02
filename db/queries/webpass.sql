@@ -1,6 +1,6 @@
 -- name: CreateUser :exec
-INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO users (fingerprint, password_hash, public_key, gpg_id, session_version, email, encrypted_private_key, wrapped_dek, label)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetUser :one
 SELECT * FROM users WHERE fingerprint = ?;
@@ -8,6 +8,10 @@ SELECT * FROM users WHERE fingerprint = ?;
 -- name: GetUserByEmail :one
 SELECT * FROM users
 WHERE email <> '' AND lower(email) = lower(?);
+
+-- name: GetUserByLabel :one
+SELECT * FROM users
+WHERE label <> '' AND lower(label) = lower(?);
 
 -- name: ListEntries :many
 SELECT id, fingerprint, path, created, updated

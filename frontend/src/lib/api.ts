@@ -217,6 +217,7 @@ export class ApiClient {
     email?: string;
     encryptedPrivateKey?: string;
     wrappedDek?: string;
+    label?: string;
     registrationCode?: string;
   }): Promise<{ fingerprint: string }> {
     const headers = this.headers();
@@ -234,6 +235,7 @@ export class ApiClient {
         ...(params.email ? { email: params.email } : {}),
         ...(params.encryptedPrivateKey ? { encrypted_private_key: params.encryptedPrivateKey } : {}),
         ...(params.wrappedDek ? { wrapped_dek: params.wrappedDek } : {}),
+        ...(params.label ? { label: params.label } : {}),
       }),
     });
     if (!res.ok) {
@@ -256,7 +258,7 @@ export class ApiClient {
     return res.json();
   }
 
-  /** POST /api/login — login with the PGP key email (login ID) */
+  /** POST /api/login — login with the login email or account name */
   async loginByIdentifier(
     email: string,
     password: string

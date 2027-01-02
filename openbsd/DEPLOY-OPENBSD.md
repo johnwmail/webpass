@@ -192,16 +192,6 @@ tar -C /var/webpass -czf $d/git-repos.tar.gz git-repos
     or existing TOTP secrets become undecryptable). After verifying 2FA logins,
     remove `/var/webpass/data_encryption.key` and keep the key only in the
     external secret store / `/etc/webpass.env`.
-  - **Existing web accounts need private-key migration.** In versions before
-    the zero-client-storage model, the PGP private key lived only in the
-    browser's IndexedDB and the server stored no `email`,
-    `encrypted_private_key`, or `wrapped_dek`. The new binary's embedded SPA no
-    longer reads IndexedDB, so have users export their encrypted private key
-    from the old Web UI (Settings → Export Private Key) **before replacing the
-    old binary**, then use the legacy-account migration flow (or a one-time
-    migration tool) to set their login email and upload the key. Entries,
-    TOTP, passkeys and Git config remain in the database, but old
-    IndexedDB-only label/signing settings are not carried over.
 - **Restore**: stop the service, copy `db.sqlite3` (without old `-wal`/`-shm`
   files) and `git-repos` back into `/var/webpass` (owned by `_webpass`), provide
   the same `DATA_ENCRYPTION_KEY`, then start it.
